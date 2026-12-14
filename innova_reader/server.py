@@ -1,8 +1,9 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Five tools, no arbitrary SQL: paged menu, menu search, form/report field
-lookup, verified Cosecha definition inspection and opt-in bounded Cosecha
-execution. Run with ``--demo`` for the synthetic catalog.
+Eight tools, no arbitrary SQL: paged menu, menu search, form/report field
+lookup, verified Cosecha definition inspection, opt-in bounded Cosecha
+execution, and read-only SQL Server table, column and approximate row-count
+metadata. Run with ``--demo`` for the synthetic catalog.
 """
 
 from __future__ import annotations
@@ -13,10 +14,11 @@ from typing import Annotated, Any, Callable, Protocol, Sequence
 from mcp.server.mcpserver import MCPServer
 from pydantic import BeforeValidator
 
-from . import __version__, catalog, cosecha
+from . import __version__, catalog, cosecha, sql_catalog
 from .adapter import CatalogUnavailable, QueryResult, SqlCatalog
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
+from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 INSTRUCTIONS = (
     "Read-only historical Innova catalog (historico_magallanes). "
@@ -25,11 +27,14 @@ INSTRUCTIONS = (
     "form item identified by guiitem (or by guinode) and its report fields, "
     "cosecha_definition to inspect the verified item 285 Cosecha filters and "
     "SQL hash metadata, and cosecha_run to execute the verified item 285 "
-    "SELECT with validated parameterized filters and row bounds. Embedded SQL "
-    "is never executed except through cosecha_run after local env opt-in "
-    "(INNOVA_COSECHA_RUN); cosecha_run never returns SQL text, and cosecha SQL "
-    "text is only returned by cosecha_definition with local env opt-in plus an "
-    "explicit request."
+    "SELECT with validated parameterized filters and row bounds. "
+    "Use sql_tables, sql_columns and sql_count for bounded read-only SQL "
+    "Server schema metadata; sql_count returns an approximate row count from "
+    "sys.partitions, not an exact COUNT(*). There is no arbitrary SQL "
+    "endpoint. Embedded SQL is never executed except through cosecha_run "
+    "after local env opt-in (INNOVA_COSECHA_RUN); cosecha_run never returns "
+    "SQL text, and cosecha SQL text is only returned by cosecha_definition "
+    "with local env opt-in plus an explicit request."
 )
 
 
@@ -46,6 +51,19 @@ class Source(Protocol):
     def menu(self) -> Sequence[Node]: ...
 
     def form(self, guiitem: int | None) -> Sequence[Node]: ...
+
+    def sql_tables(
+        self,
+        *,
+        schema: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> tuple[list[SqlTable], bool]: ...
+
+    def sql_columns(self, *, schema: str, table: str) -> list[SqlColumn]: ...
+
+    def sql_count(self, *, schema: str, table: str) -> SqlRowCount | None: ...
 
     def execute_readonly(
         self, statement: str, params: Sequence[Any] = (), *, max_rows: int = 100
@@ -70,6 +88,22 @@ class _Unconfigured:
         raise CatalogUnavailable(self._detail)
 
     def form(self, guiitem: int | None) -> Sequence[Node]:
+        raise CatalogUnavailable(self._detail)
+
+    def sql_tables(
+        self,
+        *,
+        schema: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> tuple[list[SqlTable], bool]:
+        raise CatalogUnavailable(self._detail)
+
+    def sql_columns(self, *, schema: str, table: str) -> list[SqlColumn]:
+        raise CatalogUnavailable(self._detail)
+
+    def sql_count(self, *, schema: str, table: str) -> SqlRowCount | None:
         raise CatalogUnavailable(self._detail)
 
     def execute_readonly(
@@ -248,6 +282,89 @@ def build_server(source: Source) -> MCPServer:
             }
 
         return safe(execute)
+
+    @server.tool(
+        description=(
+            "Page read-only SQL Server table metadata from sys.tables with "
+            "optional schema and table-name filters. Metadata only; there is "
+            "no arbitrary SQL endpoint."
+        )
+    )
+    def sql_tables(
+        query: str | None = None,
+        schema: str | None = None,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = sql_catalog.DEFAULT_TABLES_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = sql_catalog.parse_tables_request(
+                query=query, schema=schema, page=page, page_size=page_size
+            )
+        except sql_catalog.SqlCatalogError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            tables, has_more = source.sql_tables(
+                schema=request.schema,
+                query=request.query,
+                page=request.page,
+                page_size=request.page_size,
+            )
+            return sql_catalog.tables_view(tables, request, has_more=has_more)
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Read read-only SQL Server column metadata for one table from "
+            "sys.columns, with bounded pagination."
+        )
+    )
+    def sql_columns(
+        table: str,
+        schema: str = sql_catalog.DEFAULT_SCHEMA,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = sql_catalog.DEFAULT_COLUMNS_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = sql_catalog.parse_columns_request(
+                schema=schema, table=table, page=page, page_size=page_size
+            )
+        except sql_catalog.SqlCatalogError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            columns = source.sql_columns(schema=request.schema, table=request.table)
+            try:
+                return sql_catalog.columns_view(columns, request)
+            except sql_catalog.SqlCatalogError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Return an approximate row count for one table from "
+            "sys.partitions (index_id IN (0, 1)), not an exact COUNT(*)."
+        )
+    )
+    def sql_count(
+        table: str,
+        schema: str = sql_catalog.DEFAULT_SCHEMA,
+    ) -> dict:
+        try:
+            target = sql_catalog.parse_table_target(schema=schema, table=table)
+        except sql_catalog.SqlCatalogError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            row_count = source.sql_count(schema=target.schema, table=target.table)
+            try:
+                return sql_catalog.count_view(row_count, target)
+            except sql_catalog.SqlCatalogError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+
+        return safe(action)
 
     return server
 

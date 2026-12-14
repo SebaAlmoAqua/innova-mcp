@@ -14,13 +14,20 @@ flowchart TD
     B --> E["form_lookup: inspect shared forms"]
     B --> L["cosecha_definition: verified item 285 metadata"]
     B --> M["cosecha_run: opt-in bounded historical SELECT"]
+    B --> R["sql_tables: page table metadata"]
+    B --> S["sql_columns: table column metadata"]
+    B --> T["sql_count: approximate row count"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
     L --> N["Cosecha verification: pinned SHA-256, filters, disclosure gate"]
     M --> N
+    R --> U["SQL catalog validation: identifiers, filters, bounded paging"]
+    S --> U
+    T --> U
     F --> G{"Configured source"}
     N --> G
+    U --> G
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
@@ -65,6 +72,12 @@ root, select the virtual environment's Python executable and pass
    `INNOVA_COSECHA_RUN` truthy, pass a server-local registration window such as
    `{"start":"2026-11-24T01:00","end":"2026-11-24T02:00"}` and/or a positive
    `lot`, plus an optional `max_rows` (default `100`, maximum `500`).
+6. Call `sql_tables` to page synthetic table metadata, optionally filtered by
+   `schema` and case-insensitive `query` over table names.
+7. Call `sql_columns` with `{"table":"demo_lots"}` to page column metadata from
+   the synthetic catalog.
+8. Call `sql_count` with `{"table":"demo_lots"}` for an approximate row count
+   from `sys.partitions`.
 
 ## Safety boundaries
 
@@ -83,6 +96,43 @@ applies the connection and query timeouts. Responses and errors never include
 SQL text, even when SQL disclosure is enabled. The historical query uses
 `NOLOCK`: it is not a transactional snapshot and does not guarantee UI parity.
 Demo mode refuses historical execution.
+
+`sql_tables`, `sql_columns` and `sql_count` are metadata-only. There is **no**
+arbitrary SQL endpoint; the separate `sql-mcp` server remains independent.
+Each tool validates identifiers, filters and pagination before reading the
+source and runs only fixed `?`-parameterized statements with the shared
+connection and query timeouts. `sql_count` reads approximate counts from
+`sys.partitions` (`index_id IN (0, 1)`), never `COUNT(*)`, and labels the
+result with `approximate: true`, `source: "sys.partitions"` and a warning.
+Errors are redacted and never echo server names or SQL text.
+
+## SQL Server catalog metadata
+
+- `sql_tables(query?, schema?, page=1, page_size=25)` pages non-system tables
+  from `sys.tables` joined only to `sys.schemas` (never `sys.partitions`). The
+  optional `query` is trimmed, limited to 128 characters without control
+  characters, and matched case-insensitively as a table-name substring with
+  `LIKE` wildcards escaped. `schema` is an exact identifier filter. Results are
+  ordered by schema and table, fetched with `page_size + 1` rows to compute
+  `has_more`, and returned as `items` of `{schema, table, full_name}`.
+- `sql_columns(table, schema="dbo", page=1, page_size=100)` reads
+  `sys.columns` joined to `sys.tables`, `sys.schemas` and `sys.types` in one
+  bounded `fetchmany(1025)` per read and pages the result in pure Python.
+  Each column reports `position`, `name`, `data_type`, `max_length`,
+  `precision`, `scale`, `nullable` and `is_identity`. Unknown tables return
+  `table_not_found`.
+- `sql_count(table, schema="dbo")` sums `sys.partitions.rows` for heap or
+  clustered indexes (`index_id IN (0, 1)`), returning `approx_rows`,
+  `approximate: true`, `source: "sys.partitions"` and the approximation
+  warning. Unknown tables return `table_not_found`.
+
+Identifiers must match `^[A-Za-z_][A-Za-z0-9_]*\Z` and be at most 128
+characters. `page` is at least 1 and `page_size` is between 1 and 200. Invalid
+requests map to `invalid_identifier`, `invalid_query` or `invalid_pagination`
+before any source read; unavailable catalogs map to `catalog_unavailable`.
+Demo mode serves deterministic synthetic tables (`dbo.base_guiitems`,
+`dbo.base_guinodes`, `dbo.demo_lots`, `dbo.demo_orders`, `rpt.demo_summary`)
+with invented columns and counts; no production rows are embedded.
 
 
 ## Catalog model
@@ -193,26 +243,32 @@ disclosure gating by environment plus explicit request, typed query filter and
 limit validation, raw-hash-before-NBSP normalization, scanner handling of
 comments/strings/placeholders, parameterized binding, bounded read-only
 execution with truncation, JSON-safe cell serialization, error redaction,
-demo execution refusal, and a bounded end-to-end stdio handshake
-(`initialize`, `tools/list`, `tools/call`) against `--demo` with timed reads,
-tool discovery and disabled-runner refusal plus process cleanup.
+demo execution refusal, SQL catalog identifier/query/pagination validation
+and `LIKE` escaping, bounded `sys.tables`/`sys.columns`/`sys.partitions`
+adapter queries without `sys.partitions` in table listings or `COUNT(*)` in
+counts, parameter-before-source checks, approximate count views, demo catalog
+metadata, and a bounded end-to-end stdio handshake (`initialize`, `tools/list`,
+`tools/call`) against `--demo` with timed reads, tool discovery, SQL metadata
+round-trips and disabled-runner refusal plus process cleanup.
 
 The tests never open a database connection.
 
 ## Layout
 
 ```
-innova_reader/catalog.py   pure tree, search, paging and XtraSerializer parsing
-innova_reader/cosecha.py   pure verified Cosecha parser, preparation and opt-in gates
-innova_reader/adapter.py   read-only pyodbc seam, fixed and bounded historical reads
-innova_reader/demo.py      synthetic catalog for --demo and tests
-innova_reader/server.py    MCP stdio server and tool contracts
-tests/                     unit, adapter and stdio integration checks
+innova_reader/catalog.py      pure tree, search, paging and XtraSerializer parsing
+innova_reader/cosecha.py      pure verified Cosecha parser, preparation and opt-in gates
+innova_reader/sql_catalog.py  pure SQL metadata validation, escaping and response views
+innova_reader/adapter.py      read-only pyodbc seam, fixed and bounded historical reads
+innova_reader/demo.py         synthetic catalog for --demo and tests
+innova_reader/server.py       MCP stdio server and tool contracts
+tests/                        unit, adapter and stdio integration checks
 ```
 
 ## Out of scope
 
 Arbitrary SQL, operational records (lots, catches, weights), live device
 actions, writes, exports and schema changes are deferred until each is
-validated separately. This tool is a catalog reader with one verified,
-bounded historical Cosecha query, not an Innova client.
+validated separately. This tool is a catalog reader with read-only schema
+metadata tools and one verified, bounded historical Cosecha query, not an
+Innova client or a general SQL console.

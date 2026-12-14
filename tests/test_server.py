@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from innova_reader import catalog, cosecha
+from innova_reader import catalog, cosecha, sql_catalog
 from innova_reader.adapter import CatalogUnavailable, QueryResult
 from innova_reader.catalog import Node
 from innova_reader.demo import DemoCatalog, demo_nodes
@@ -58,6 +58,9 @@ def test_lists_only_the_catalog_tools():
         "form_lookup",
         "cosecha_definition",
         "cosecha_run",
+        "sql_tables",
+        "sql_columns",
+        "sql_count",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
@@ -67,6 +70,22 @@ def test_lists_only_the_catalog_tools():
         "end",
         "lot",
         "max_rows",
+    }
+    assert set(tools["sql_tables"].input_schema["properties"]) == {
+        "query",
+        "schema",
+        "page",
+        "page_size",
+    }
+    assert set(tools["sql_columns"].input_schema["properties"]) == {
+        "table",
+        "schema",
+        "page",
+        "page_size",
+    }
+    assert set(tools["sql_count"].input_schema["properties"]) == {
+        "table",
+        "schema",
     }
 
 
@@ -623,3 +642,180 @@ def test_unconfigured_source_exposes_two_stage_methods_as_catalog_unavailable():
 
     payload = counting_call(source, "menu_list", {})
     assert payload["error"] == "catalog_unavailable"
+
+
+class SqlCountingCatalog:
+    """Source stand-in recording SQL catalog reads and returning fixtures."""
+
+    def __init__(self):
+        self.tables = [sql_catalog.SqlTable("dbo", "demo_lots")]
+        self.columns = [
+            sql_catalog.SqlColumn(1, "lot", "int", 4, 10, 0, False, True)
+        ]
+        self.row_count = sql_catalog.SqlRowCount("dbo", "demo_lots", 42)
+        self.calls = []
+
+    def menu(self):
+        return demo_nodes()
+
+    def form(self, guiitem):
+        return ()
+
+    def sql_tables(self, *, schema=None, query=None, page=1, page_size=25):
+        self.calls.append(("sql_tables", schema, query, page, page_size))
+        return (list(self.tables), False)
+
+    def sql_columns(self, *, schema, table):
+        self.calls.append(("sql_columns", schema, table))
+        return list(self.columns)
+
+    def sql_count(self, *, schema, table):
+        self.calls.append(("sql_count", schema, table))
+        return self.row_count
+
+
+def test_sql_tables_tool_pages_and_filters_the_demo_catalog():
+    payload = call("sql_tables", {"page": 1, "page_size": 2})
+
+    assert [item["full_name"] for item in payload["items"]] == [
+        "dbo.base_guiitems",
+        "dbo.base_guinodes",
+    ]
+    assert payload["returned"] == 2
+    assert payload["has_more"] is True
+    assert payload["schema"] is None
+    assert payload["query"] is None
+
+    filtered = call("sql_tables", {"query": "DEMO", "schema": "dbo"})
+
+    assert [item["table"] for item in filtered["items"]] == [
+        "demo_lots",
+        "demo_orders",
+    ]
+    assert filtered["returned"] == 2
+    assert filtered["has_more"] is False
+    assert filtered["schema"] == "dbo"
+    assert filtered["query"] == "DEMO"
+
+
+def test_sql_columns_tool_pages_demo_column_metadata():
+    first = call("sql_columns", {"table": "demo_lots", "page": 1, "page_size": 2})
+
+    assert first["schema"] == "dbo"
+    assert first["table"] == "demo_lots"
+    assert first["full_name"] == "dbo.demo_lots"
+    assert first["page"] == 1
+    assert first["page_size"] == 2
+    assert first["total"] == 4
+    assert [column["name"] for column in first["columns"]] == ["lot", "regtime"]
+    assert first["columns"][0]["position"] == 1
+    assert first["columns"][0]["is_identity"] is True
+    assert first["has_more"] is True
+
+    second = call("sql_columns", {"table": "demo_lots", "page": 2, "page_size": 2})
+
+    assert [column["name"] for column in second["columns"]] == [
+        "species",
+        "net_weight_kg",
+    ]
+    assert second["has_more"] is False
+
+
+def test_sql_count_tool_reports_approximate_partition_count():
+    payload = call("sql_count", {"table": "demo_lots"})
+
+    assert payload == {
+        "schema": "dbo",
+        "table": "demo_lots",
+        "full_name": "dbo.demo_lots",
+        "approx_rows": 900,
+        "approximate": True,
+        "source": "sys.partitions",
+        "warning": sql_catalog.APPROX_COUNT_WARNING,
+    }
+
+
+@pytest.mark.parametrize(
+    "name, arguments, code",
+    [
+        ("sql_tables", {"schema": "dbo; DROP TABLE x"}, "invalid_identifier"),
+        ("sql_tables", {"query": "bad\x00query"}, "invalid_query"),
+        ("sql_tables", {"query": "x" * 129}, "invalid_query"),
+        ("sql_tables", {"page": 0}, "invalid_pagination"),
+        ("sql_tables", {"page": True}, "invalid_pagination"),
+        ("sql_tables", {"page_size": 201}, "invalid_pagination"),
+        ("sql_tables", {"page_size": True}, "invalid_pagination"),
+        ("sql_columns", {"table": "bad table"}, "invalid_identifier"),
+        ("sql_columns", {"table": "demo_lots", "page": 0}, "invalid_pagination"),
+        ("sql_columns", {"table": "demo_lots", "page_size": True}, "invalid_pagination"),
+        ("sql_count", {"table": "dbo.demo_lots"}, "invalid_identifier"),
+    ],
+)
+def test_sql_tools_validate_parameters_before_touching_source(
+    name, arguments, code
+):
+    source = SqlCountingCatalog()
+
+    payload = counting_call(source, name, arguments)
+
+    assert payload["error"] == code
+    assert source.calls == []
+
+
+def test_sql_tools_report_table_not_found():
+    columns = call("sql_columns", {"table": "missing_table"})
+    count = call("sql_count", {"table": "missing_table"})
+
+    assert columns["error"] == "table_not_found"
+    assert "dbo.missing_table" in columns["detail"]
+    assert count["error"] == "table_not_found"
+    assert "dbo.missing_table" in count["detail"]
+
+
+def test_sql_tools_pass_validated_requests_to_source():
+    source = SqlCountingCatalog()
+
+    tables = counting_call(
+        source, "sql_tables", {"query": "  demo  ", "page": 2, "page_size": 5}
+    )
+    assert source.calls == [("sql_tables", None, "demo", 2, 5)]
+    assert tables["page"] == 2
+    assert tables["page_size"] == 5
+    assert tables["query"] == "demo"
+    assert tables["items"][0]["full_name"] == "dbo.demo_lots"
+    assert tables["returned"] == 1
+    assert tables["has_more"] is False
+
+    columns = counting_call(
+        source, "sql_columns", {"table": "demo_lots", "page": 1, "page_size": 10}
+    )
+    assert ("sql_columns", "dbo", "demo_lots") in source.calls
+    assert columns["full_name"] == "dbo.demo_lots"
+    assert columns["total"] == 1
+    assert columns["columns"][0]["name"] == "lot"
+
+    count = counting_call(source, "sql_count", {"table": "demo_lots"})
+    assert ("sql_count", "dbo", "demo_lots") in source.calls
+    assert count["approx_rows"] == 42
+    assert count["approximate"] is True
+
+
+def test_unconfigured_source_exposes_sql_catalog_methods_as_catalog_unavailable():
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    with pytest.raises(CatalogUnavailable):
+        source.sql_tables()
+    with pytest.raises(CatalogUnavailable):
+        source.sql_columns(schema="dbo", table="demo_lots")
+    with pytest.raises(CatalogUnavailable):
+        source.sql_count(schema="dbo", table="demo_lots")
+
+    for name, arguments in (
+        ("sql_tables", {}),
+        ("sql_columns", {"table": "demo_lots"}),
+        ("sql_count", {"table": "demo_lots"}),
+    ):
+        payload = counting_call(source, name, arguments)
+        assert payload["error"] == "catalog_unavailable"
+        assert "INNOVA_SERVER" in payload["detail"]

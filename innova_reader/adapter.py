@@ -11,9 +11,17 @@ import os
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .catalog import Node
+from .sql_catalog import (
+    SqlColumn,
+    SqlRowCount,
+    SqlTable,
+    escape_like,
+    parse_table_target,
+    parse_tables_request,
+)
 
 DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
@@ -208,6 +216,122 @@ class SqlCatalog:
         if guiitem is None:
             return []
         return self._fetch(_FORM, (int(guiitem),))
+
+    def _metadata(
+        self,
+        statement: str,
+        params: Sequence[Any],
+        fetch: Callable[[Any], Any],
+    ) -> Any:
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                cursor.execute(statement, list(params))
+                return fetch(cursor)
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server name.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
+
+    def sql_tables(
+        self,
+        *,
+        schema: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> tuple[list[SqlTable], bool]:
+        """Page read-only table metadata without touching ``sys.partitions``."""
+        request = parse_tables_request(
+            schema=schema, query=query, page=page, page_size=page_size
+        )
+        clauses = ["t.is_ms_shipped = 0"]
+        params: list[Any] = []
+        if request.schema is not None:
+            clauses.append("s.name = ?")
+            params.append(request.schema)
+        if request.query is not None:
+            clauses.append("t.name LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(request.query)}%")
+        offset = (request.page - 1) * request.page_size
+        params.extend((offset, request.page_size + 1))
+        statement = (
+            "SELECT s.name, t.name"
+            " FROM sys.tables AS t"
+            " INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id"
+            f" WHERE {' AND '.join(clauses)}"
+            " ORDER BY s.name, t.name OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        )
+
+        rows = self._metadata(
+            statement, params, lambda cursor: cursor.fetchmany(request.page_size + 1)
+        )
+        has_more = len(rows) > request.page_size
+        selected = rows[: request.page_size]
+        tables = [SqlTable(schema=str(row[0]), table=str(row[1])) for row in selected]
+        return (tables, has_more)
+
+    def sql_columns(self, *, schema: str, table: str) -> list[SqlColumn]:
+        """Read bounded column metadata for one table."""
+        target = parse_table_target(schema=schema, table=table)
+        statement = (
+            "SELECT c.column_id, c.name, ty.name, c.max_length, c.precision,"
+            " c.scale, c.is_nullable, c.is_identity"
+            " FROM sys.columns AS c"
+            " INNER JOIN sys.tables AS t ON t.object_id = c.object_id"
+            " INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id"
+            " INNER JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id"
+            " WHERE s.name = ? AND t.name = ? AND t.is_ms_shipped = 0"
+            " ORDER BY c.column_id"
+        )
+        rows = self._metadata(
+            statement,
+            [target.schema, target.table],
+            lambda cursor: cursor.fetchmany(1025),
+        )
+        return [
+            SqlColumn(
+                position=int(row[0]),
+                name=str(row[1]),
+                data_type=str(row[2]),
+                max_length=int(row[3]) if row[3] is not None else None,
+                precision=int(row[4]) if row[4] is not None else None,
+                scale=int(row[5]) if row[5] is not None else None,
+                nullable=bool(row[6]),
+                is_identity=bool(row[7]),
+            )
+            for row in rows
+        ]
+
+    def sql_count(self, *, schema: str, table: str) -> SqlRowCount | None:
+        """Read an approximate partition row count without ``COUNT(*)``."""
+        target = parse_table_target(schema=schema, table=table)
+        statement = (
+            "SELECT s.name, t.name, CAST(ISNULL(SUM(p.rows), 0) AS BIGINT)"
+            " FROM sys.tables AS t"
+            " INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id"
+            " LEFT JOIN sys.partitions AS p ON p.object_id = t.object_id"
+            " AND p.index_id IN (0, 1)"
+            " WHERE s.name = ? AND t.name = ? AND t.is_ms_shipped = 0"
+            " GROUP BY s.name, t.name"
+        )
+        row = self._metadata(
+            statement, [target.schema, target.table], lambda cursor: cursor.fetchone()
+        )
+        if row is None:
+            return None
+        return SqlRowCount(
+            schema=str(row[0]), table=str(row[1]), approx_rows=int(row[2])
+        )
 
     def execute_readonly(
         self,

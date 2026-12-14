@@ -45,6 +45,33 @@ COSECHA_RUN = {
         "arguments": {"start": "2026-11-24T01:00", "end": "2026-11-24T02:00"},
     },
 }
+SQL_TABLES = {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_tables",
+        "arguments": {"query": "demo", "page": 1, "page_size": 2},
+    },
+}
+SQL_COLUMNS = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_columns",
+        "arguments": {"table": "demo_lots", "page": 1, "page_size": 2},
+    },
+}
+SQL_COUNT = {
+    "jsonrpc": "2.0",
+    "id": 8,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_count",
+        "arguments": {"table": "demo_lots"},
+    },
+}
 
 
 def _send(process, message):
@@ -162,6 +189,9 @@ def test_stdio_server_serves_the_demo_catalog():
             "form_lookup",
             "cosecha_definition",
             "cosecha_run",
+            "sql_tables",
+            "sql_columns",
+            "sql_count",
         }
 
         _send(process, SEARCH)
@@ -177,6 +207,32 @@ def test_stdio_server_serves_the_demo_catalog():
         payload = json.loads(_reply(process, 5)["result"]["content"][0]["text"])
         assert payload["error"] == "execution_disabled"
         assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
+
+        _send(process, SQL_TABLES)
+        payload = json.loads(_reply(process, 6)["result"]["content"][0]["text"])
+        assert [item["full_name"] for item in payload["items"]] == [
+            "dbo.demo_lots",
+            "dbo.demo_orders",
+        ]
+        assert payload["returned"] == 2
+        assert payload["has_more"] is True
+
+        _send(process, SQL_COLUMNS)
+        payload = json.loads(_reply(process, 7)["result"]["content"][0]["text"])
+        assert payload["full_name"] == "dbo.demo_lots"
+        assert payload["total"] == 4
+        assert [column["name"] for column in payload["columns"]] == [
+            "lot",
+            "regtime",
+        ]
+        assert payload["has_more"] is True
+
+        _send(process, SQL_COUNT)
+        payload = json.loads(_reply(process, 8)["result"]["content"][0]["text"])
+        assert payload["full_name"] == "dbo.demo_lots"
+        assert payload["approximate"] is True
+        assert payload["source"] == "sys.partitions"
+        assert payload["approx_rows"] > 0
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

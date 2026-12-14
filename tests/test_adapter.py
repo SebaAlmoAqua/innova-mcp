@@ -5,8 +5,9 @@ from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter
+from innova_reader import adapter, sql_catalog
 from innova_reader.demo import DemoCatalog
+from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
 class FakeCursor:
@@ -26,6 +27,9 @@ class FakeCursor:
 
     def fetchall(self):
         return self.rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
 
     def fetchmany(self, size):
         self.fetchmany_limits.append(size)
@@ -415,6 +419,149 @@ def test_item_xml_failure_is_redacted(monkeypatch):
 
     with pytest.raises(adapter.CatalogUnavailable) as caught:
         adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").item_xml([463])
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+def test_sql_tables_uses_lightweight_metadata_query_without_partitions(monkeypatch):
+    rows = [("dbo", "alpha"), ("dbo", "beta"), ("rpt", "gamma")]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    tables, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").sql_tables(
+        schema="dbo", query="a_b%c", page=2, page_size=2
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert "FROM sys.tables AS t" in statement
+    assert "INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id" in statement
+    assert "sys.partitions" not in statement
+    assert "t.is_ms_shipped = 0" in statement
+    assert "AND s.name = ?" in statement
+    assert "AND t.name LIKE ? ESCAPE '\\'" in statement
+    assert "ORDER BY s.name, t.name OFFSET ? ROWS FETCH NEXT ? ROWS ONLY" in statement
+    assert params == ["dbo", "%a\\_b\\%c%", 2, 3]
+    assert connection.cursor_instance.fetchmany_limits == [3]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert has_more is True
+    assert tables == [
+        SqlTable("dbo", "alpha"),
+        SqlTable("dbo", "beta"),
+    ]
+
+
+def test_sql_tables_without_filters_pages_with_offset_and_page_size_plus_one(monkeypatch):
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[("dbo", "alpha")])
+
+    tables, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").sql_tables()
+
+    statement, params = connection.cursor_instance.executed[0]
+    assert "s.name = ?" not in statement
+    assert "LIKE" not in statement
+    assert params == [0, 26]
+    assert connection.cursor_instance.fetchmany_limits == [26]
+    assert has_more is False
+    assert tables == [SqlTable("dbo", "alpha")]
+
+
+def test_sql_columns_reads_parameterized_column_metadata(monkeypatch):
+    rows = [
+        (1, "id", "int", 4, 10, 0, False, True),
+        (2, "name", "nvarchar", 200, 0, 0, True, False),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    columns = adapter.SqlCatalog("DRIVER={x};SERVER=s").sql_columns(
+        schema="dbo", table="demo_lots"
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert "FROM sys.columns AS c" in statement
+    assert "sys.tables AS t" in statement
+    assert "sys.schemas AS s" in statement
+    assert "sys.types AS ty" in statement
+    assert "WHERE s.name = ? AND t.name = ?" in statement
+    assert "t.is_ms_shipped = 0" in statement
+    assert "ORDER BY c.column_id" in statement
+    assert params == ["dbo", "demo_lots"]
+    assert connection.cursor_instance.fetchmany_limits == [1025]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert columns == [
+        SqlColumn(1, "id", "int", 4, 10, 0, False, True),
+        SqlColumn(2, "name", "nvarchar", 200, 0, 0, True, False),
+    ]
+
+
+def test_sql_count_uses_partitions_and_never_count_star(monkeypatch):
+    connection, calls = install_fake_pyodbc(
+        monkeypatch, rows=[("dbo", "demo_lots", 12345)]
+    )
+
+    row_count = adapter.SqlCatalog("DRIVER={x};SERVER=s").sql_count(
+        schema="dbo", table="demo_lots"
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert "sys.partitions AS p" in statement
+    assert "p.index_id IN (0, 1)" in statement
+    assert "SUM(p.rows)" in statement
+    assert "COUNT(*)" not in statement
+    assert "WHERE s.name = ? AND t.name = ?" in statement
+    assert params == ["dbo", "demo_lots"]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert row_count == SqlRowCount("dbo", "demo_lots", 12345)
+
+
+def test_sql_count_returns_none_when_table_is_missing(monkeypatch):
+    install_fake_pyodbc(monkeypatch, rows=[])
+
+    assert (
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").sql_count(
+            schema="dbo", table="missing_table"
+        )
+        is None
+    )
+
+
+def test_sql_catalog_methods_reject_invalid_identifiers_before_connecting(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    with pytest.raises(sql_catalog.SqlCatalogError):
+        catalog.sql_columns(schema="dbo; DROP TABLE x", table="demo_lots")
+    with pytest.raises(sql_catalog.SqlCatalogError):
+        catalog.sql_count(schema="dbo", table="bad table")
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("sql_tables", {"schema": "dbo"}),
+        ("sql_columns", {"schema": "dbo", "table": "demo_lots"}),
+        ("sql_count", {"schema": "dbo", "table": "demo_lots"}),
+    ],
+)
+def test_sql_catalog_failures_are_redacted(monkeypatch, method, kwargs):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT c.name FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        getattr(adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql"), method)(**kwargs)
 
     message = str(caught.value)
     assert "Innova catalog query failed" in message
