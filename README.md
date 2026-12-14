@@ -17,6 +17,9 @@ flowchart TD
     B --> R["sql_tables: page table metadata"]
     B --> S["sql_columns: table column metadata"]
     B --> T["sql_count: approximate row count"]
+    B --> V["material_lookup: bounded materials and packaging"]
+    B --> W["order_lookup: bounded orders and lines"]
+    B --> X["lot_lookup: bounded lots"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -25,9 +28,13 @@ flowchart TD
     R --> U["SQL catalog validation: identifiers, filters, bounded paging"]
     S --> U
     T --> U
+    V --> Y["Plant lookup validation: typed filters, LIKE escaping, bounded paging"]
+    W --> Y
+    X --> Y
     F --> G{"Configured source"}
     N --> G
     U --> G
+    Y --> G
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
@@ -78,6 +85,12 @@ root, select the virtual environment's Python executable and pass
    the synthetic catalog.
 8. Call `sql_count` with `{"table":"demo_lots"}` for an approximate row count
    from `sys.partitions`.
+9. Call `material_lookup` with `{"query":"raw"}` to page synthetic active
+   materials with their synthetic packaging lines.
+10. Call `order_lookup` with `{"material":9001}` to page synthetic active
+    orders that reference material `9001`, with bounded order lines.
+11. Call `lot_lookup` with `{"query":"CERT-001"}` to page synthetic lots by
+    code, name, external code or certificate substring.
 
 ## Safety boundaries
 
@@ -105,6 +118,53 @@ connection and query timeouts. `sql_count` reads approximate counts from
 `sys.partitions` (`index_id IN (0, 1)`), never `COUNT(*)`, and labels the
 result with `approximate: true`, `source: "sys.partitions"` and a warning.
 Errors are redacted and never echo server names or SQL text.
+
+`material_lookup`, `order_lookup` and `lot_lookup` are bounded, parameterized
+read-only lookups against the historical replica. Every response carries the
+warning `"Read-only historical replica data; verify live Innova before
+operational changes."` Replica data may lag live Innova, so verify before any
+operational change. They never accept arbitrary SQL, never cache across calls,
+apply the shared read-only connection and query timeouts, bracket-quote
+reserved identifiers (`[order]`, `[count]`), bind every filter with `?`
+placeholders and escape `LIKE` wildcards with `ESCAPE '\'`. Validation failures
+map to `invalid_filter` or `invalid_pagination` before any source read;
+connection and query failures map to `catalog_unavailable` with redacted
+details.
+
+## Operational plant lookups
+
+- `material_lookup(query?, code?, material?, active_only=true,
+  include_packaging=true, page=1, page_size=25)` reads `dbo.proc_materials`
+  joined to `dbo.proc_materialtypes` and `dbo.proc_boms`, ordered by `code` and
+  `material`. `code` matches `code` or `extcode`; `query` matches a substring
+  over `code`, `name`, `shname` or `extcode`. With `include_packaging=true`
+  and at least one returned material, one bounded parameterized query reads
+  `dbo.proc_packagingl` lines (chunked at 200 parent ids) joined to
+  `dbo.proc_materials` and attaches them as `packaging`. The secondary query is
+  skipped when `include_packaging=false` or the page is empty.
+- `order_lookup(code?, order?, material?, material_code?, query?,
+  active_only=true, include_lines=true, page=1, page_size=25)` reads
+  `dbo.proc_orders` ordered by `modified` descending and `[order]`
+  descending. `material` filters orders whose `dbo.proc_orderl` lines
+  reference that material; `material_code` filters orders with a line whose
+  material `code` or `extcode` matches. With `include_lines=true` and at least
+  one returned order, one bounded parameterized query reads `dbo.proc_orderl`
+  lines (chunked at 200 order ids), attaches at most 100 lines per order and
+  sets `lines_truncated: true` when an order has more. The secondary query is
+  skipped when `include_lines=false` or the page is empty.
+- `lot_lookup(lot?, code?, query?, active_only=false, page=1, page_size=25)`
+  reads `dbo.proc_lots` ordered by `created` descending and `lot` descending.
+  `query` matches a substring over `code`, `name`, `extcode` or `cus_ncert`.
+
+Positive integer ids reject booleans and values below 1. Text filters must be
+strings, reject ASCII control characters before trimming, trim surrounding
+whitespace, map blank input to `None` and are limited to 128 characters after
+trimming. `page` is at least 1 and `page_size` is between 1 and 100; pages are
+fetched with `page_size + 1` rows to compute `has_more`. Responses include
+`page`, `page_size`, echoed `filters`, `items`, `returned`, `has_more` and the
+replica warning. Demo mode serves deterministic synthetic materials, packaging
+lines, orders, order lines (including a truncated 105-line synthetic order) and
+lots; no production rows are embedded.
 
 ## SQL Server catalog metadata
 
@@ -249,7 +309,14 @@ adapter queries without `sys.partitions` in table listings or `COUNT(*)` in
 counts, parameter-before-source checks, approximate count views, demo catalog
 metadata, and a bounded end-to-end stdio handshake (`initialize`, `tools/list`,
 `tools/call`) against `--demo` with timed reads, tool discovery, SQL metadata
-round-trips and disabled-runner refusal plus process cleanup.
+round-trips, plant lookup round-trips and disabled-runner refusal plus process
+cleanup. Plant lookup coverage includes typed filter and pagination
+validation (including boolean rejection and control characters before
+trimming), `LIKE` escaping, bracket-quoted `[order]` and `[count]`, parameter
+binding, chunked secondary queries at 200 ids, skipping packaging and line
+queries when disabled or empty, per-order line truncation at 100, JSON-safe
+date and decimal serialization, redacted adapter failures, demo fixtures and
+unconfigured-source errors.
 
 The tests never open a database connection.
 
@@ -259,6 +326,7 @@ The tests never open a database connection.
 innova_reader/catalog.py      pure tree, search, paging and XtraSerializer parsing
 innova_reader/cosecha.py      pure verified Cosecha parser, preparation and opt-in gates
 innova_reader/sql_catalog.py  pure SQL metadata validation, escaping and response views
+innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/adapter.py      read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py         synthetic catalog for --demo and tests
 innova_reader/server.py       MCP stdio server and tool contracts
@@ -267,8 +335,10 @@ tests/                        unit, adapter and stdio integration checks
 
 ## Out of scope
 
-Arbitrary SQL, operational records (lots, catches, weights), live device
-actions, writes, exports and schema changes are deferred until each is
-validated separately. This tool is a catalog reader with read-only schema
-metadata tools and one verified, bounded historical Cosecha query, not an
-Innova client or a general SQL console.
+Arbitrary SQL, catch and weight reports, live device actions, writes, exports
+and schema changes are deferred until each is validated separately. Plant
+lookups are read-only, bounded previews of the historical replica and must be
+verified against live Innova before operational use. This tool is a catalog
+reader with read-only schema metadata tools, bounded plant lookups and one
+verified, bounded historical Cosecha query, not an Innova client or a general
+SQL console.

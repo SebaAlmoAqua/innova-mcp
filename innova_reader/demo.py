@@ -4,18 +4,30 @@ The shape mirrors the read-only Innova query: every row joins
 ``dbo.base_guinodes`` with ``dbo.base_guiitems``. ``gui`` is the row category
 (``1`` for every main menu row) and ``guiitem`` is the shared form item id.
 The synthetic SQL catalog fixtures mirror ``sql_tables``, ``sql_columns`` and
-``sql_count`` metadata. Values are invented; no production data is embedded
-here.
+``sql_count`` metadata, and the synthetic plant fixtures mirror
+``material_lookup``, ``order_lookup`` and ``lot_lookup``. Values are invented;
+no production data is embedded here.
 """
 
 from __future__ import annotations
 
 import html
 from dataclasses import replace
-from typing import Sequence
+from typing import Any, Sequence
 
 from .adapter import CatalogUnavailable, QueryResult
 from .catalog import MENU_GUI, Node, parse_layout
+from .plant_lookups import (
+    MAX_LINES_PER_ORDER,
+    LotLookupRequest,
+    LotRecord,
+    MaterialLookupRequest,
+    MaterialRecord,
+    OrderLineRecord,
+    OrderLookupRequest,
+    OrderRecord,
+    PackagingLine,
+)
 from .sql_catalog import (
     SqlColumn,
     SqlRowCount,
@@ -73,6 +85,410 @@ _DEMO_SQL_COUNTS: dict[tuple[str, str], int] = {
     ("dbo", "demo_orders"): 4500,
     ("rpt", "demo_summary"): 30,
 }
+
+
+def _demo_material(
+    material: int,
+    code: str,
+    name: str,
+    shname: str,
+    extcode: str,
+    *,
+    active: bool = True,
+    packaging: tuple[PackagingLine, ...] = (),
+) -> MaterialRecord:
+    is_raw = code.startswith("SYN-RAW")
+    return MaterialRecord(
+        material=material,
+        code=code,
+        name=name,
+        shname=shname,
+        extcode=extcode,
+        active=active,
+        systemtype=1,
+        materialtype=1 if is_raw else 2,
+        materialtype_name="Raw material" if is_raw else "Packaging",
+        bom=9100 if is_raw else None,
+        bom_code="BOM-9100" if is_raw else None,
+        bom_name="Synthetic filleting BOM" if is_raw else None,
+        pkweight=25.0 if is_raw else 0.5,
+        pieceweight=5.0 if is_raw else None,
+        packsize=6 if is_raw else 1,
+        stacksize=5,
+        palletpsize=30,
+        palletssize=4,
+        pklength=60.0 if is_raw else 30.0,
+        pkwidth=40.0 if is_raw else 20.0,
+        pkheight=30.0 if is_raw else 10.0,
+        barcode=f"SYN{material:07d}",
+        itlabels=1,
+        pklabels=1,
+        stlabels=1,
+        palabels=1,
+        expire1=30,
+        expire2=60,
+        expire3=90,
+        modified="2026-01-10T08:00:00",
+        packaging=packaging,
+    )
+
+
+_DEMO_MATERIALS: tuple[MaterialRecord, ...] = (
+    _demo_material(
+        9001,
+        "SYN-RAW-001",
+        "Frozen fillet block",
+        "Fillet block",
+        "EXT-RAW-001",
+        packaging=(
+            PackagingLine(
+                1,
+                9005,
+                "SYN-PKG-005",
+                "Synthetic liner bag",
+                1.0,
+                None,
+                None,
+                0.5,
+            ),
+            PackagingLine(
+                2,
+                9003,
+                "SYN-PACK-001",
+                "Synthetic carton 10 kg",
+                2.0,
+                12.5,
+                False,
+                0.8,
+            ),
+        ),
+    ),
+    _demo_material(
+        9002,
+        "SYN-RAW-002",
+        "Chilled fillet block",
+        "Chilled block",
+        "EXT-RAW-002",
+        packaging=(
+            PackagingLine(
+                1,
+                9003,
+                "SYN-PACK-001",
+                "Synthetic carton 10 kg",
+                1.0,
+                None,
+                None,
+                0.8,
+            ),
+        ),
+    ),
+    _demo_material(
+        9003,
+        "SYN-PACK-001",
+        "Synthetic carton 10 kg",
+        "Carton 10 kg",
+        "EXT-PACK-001",
+    ),
+    _demo_material(
+        9004,
+        "SYN-PACK-002",
+        "Synthetic carton 20 kg",
+        "Carton 20 kg",
+        "EXT-PACK-002",
+        active=False,
+    ),
+    _demo_material(
+        9005,
+        "SYN-PKG-005",
+        "Synthetic liner bag",
+        "Liner bag",
+        "EXT-PKG-005",
+    ),
+)
+
+_DEMO_MATERIALS_BY_ID = {
+    record.material: record for record in _DEMO_MATERIALS
+}
+
+
+def _demo_order_line(
+    sequence: int,
+    material: int,
+    material_code: str,
+    material_name: str,
+    *,
+    olstatus: int = 1,
+    amount: float = 120.0,
+    curamount: float = 20.0,
+    pndamount: float = 100.0,
+    completepercentage: float = 16.67,
+    sourcelot: int | None = 8801,
+    bom: int | None = 9100,
+    prdaymin: int | None = 1,
+    prdaymax: int | None = 5,
+    expire1: int | None = 30,
+    packsize: int | None = 6,
+) -> OrderLineRecord:
+    return OrderLineRecord(
+        sequence=sequence,
+        material=material,
+        material_code=material_code,
+        material_name=material_name,
+        olstatus=olstatus,
+        amount=amount,
+        curamount=curamount,
+        pndamount=pndamount,
+        completepercentage=completepercentage,
+        sourcelot=sourcelot,
+        bom=bom,
+        prdaymin=prdaymin,
+        prdaymax=prdaymax,
+        expire1=expire1,
+        packsize=packsize,
+    )
+
+
+def _bulk_order_lines() -> tuple[OrderLineRecord, ...]:
+    return tuple(
+        _demo_order_line(
+            sequence,
+            9001,
+            "SYN-RAW-001",
+            "Frozen fillet block",
+            olstatus=1 if sequence <= 100 else 0,
+            amount=1.0,
+            curamount=0.0,
+            pndamount=1.0,
+            completepercentage=0.0,
+            sourcelot=8803,
+        )
+        for sequence in range(1, 106)
+    )
+
+
+def _demo_order(
+    order: int,
+    code: str,
+    name: str,
+    extcode: str,
+    *,
+    active: bool,
+    modified: str,
+    lines: tuple[OrderLineRecord, ...],
+) -> OrderRecord:
+    return OrderRecord(
+        order=order,
+        code=code,
+        name=name,
+        extcode=extcode,
+        active=active,
+        orderstatus=1,
+        ordertype=1,
+        priority=1,
+        validfrom="2026-02-01T00:00:00",
+        validto="2026-02-28T00:00:00",
+        begtime="2026-02-01T08:00:00",
+        endtime="2026-02-01T16:00:00",
+        dispatchtime="2026-02-01T17:00:00",
+        amount=120.0,
+        curamount=20.0,
+        pndamount=100.0,
+        completepercentage=16.67,
+        modified=modified,
+        lines=lines,
+    )
+
+
+_DEMO_ORDERS: tuple[OrderRecord, ...] = (
+    _demo_order(
+        9501,
+        "SYN-ORD-101",
+        "Synthetic order alpha",
+        "EXT-ORD-101",
+        active=True,
+        modified="2026-02-10T10:00:00",
+        lines=(
+            _demo_order_line(
+                1, 9001, "SYN-RAW-001", "Frozen fillet block"
+            ),
+            _demo_order_line(
+                2,
+                9002,
+                "SYN-RAW-002",
+                "Chilled fillet block",
+                olstatus=0,
+                amount=80.0,
+                curamount=0.0,
+                pndamount=80.0,
+                completepercentage=0.0,
+                sourcelot=8802,
+                bom=None,
+                prdaymax=3,
+                packsize=4,
+            ),
+        ),
+    ),
+    _demo_order(
+        9502,
+        "SYN-ORD-102",
+        "Synthetic order beta",
+        "EXT-ORD-102",
+        active=True,
+        modified="2026-02-12T10:00:00",
+        lines=(
+            _demo_order_line(
+                1,
+                9003,
+                "SYN-PACK-001",
+                "Synthetic carton 10 kg",
+                amount=500.0,
+                curamount=100.0,
+                pndamount=400.0,
+                completepercentage=20.0,
+                sourcelot=None,
+                bom=None,
+                prdaymin=None,
+                prdaymax=None,
+                expire1=None,
+                packsize=10,
+            ),
+        ),
+    ),
+    _demo_order(
+        9503,
+        "SYN-ORD-103",
+        "Synthetic order legacy",
+        "EXT-ORD-103",
+        active=False,
+        modified="2026-01-05T10:00:00",
+        lines=(_demo_order_line(1, 9001, "SYN-RAW-001", "Frozen fillet block"),),
+    ),
+    _demo_order(
+        9504,
+        "SYN-ORD-104",
+        "Synthetic order bulk",
+        "EXT-ORD-104",
+        active=True,
+        modified="2026-01-01T10:00:00",
+        lines=_bulk_order_lines(),
+    ),
+)
+
+
+def _demo_lot(
+    lot: int,
+    code: str,
+    name: str,
+    shname: str,
+    extcode: str,
+    *,
+    active: bool,
+    created: str,
+    cus_ncert: str | None,
+    plot: str,
+) -> LotRecord:
+    return LotRecord(
+        lot=lot,
+        code=code,
+        name=name,
+        shname=shname,
+        extcode=extcode,
+        active=active,
+        lotstatus=1,
+        lottype=1,
+        created=created,
+        modified=created,
+        begtime=created,
+        endtime=None,
+        validfrom="2026-02-01T00:00:00",
+        validto="2026-02-28T00:00:00",
+        bom=9100,
+        expectedcount=100.0,
+        currentcount=40.0,
+        cus_ncert=cus_ncert,
+        plot=plot,
+    )
+
+
+_DEMO_LOTS: tuple[LotRecord, ...] = (
+    _demo_lot(
+        9701,
+        "SYN-LOT-001",
+        "Synthetic raw lot one",
+        "Lot one",
+        "EXT-LOT-001",
+        active=True,
+        created="2026-02-01T08:00:00",
+        cus_ncert="CERT-001",
+        plot="PLOT-A",
+    ),
+    _demo_lot(
+        9702,
+        "SYN-LOT-002",
+        "Synthetic packaging lot two",
+        "Lot two",
+        "EXT-LOT-002",
+        active=True,
+        created="2026-02-05T08:00:00",
+        cus_ncert="CERT-002",
+        plot="PLOT-B",
+    ),
+    _demo_lot(
+        9703,
+        "SYN-LOT-003",
+        "Synthetic legacy lot",
+        "Legacy lot",
+        "EXT-LOT-003",
+        active=False,
+        created="2026-01-01T08:00:00",
+        cus_ncert=None,
+        plot="PLOT-C",
+    ),
+)
+
+
+def _matches_text(value: Any, expected: str) -> bool:
+    return isinstance(value, str) and value.lower() == expected.lower()
+
+
+def _contains_any(values: Sequence[Any], needle: str) -> bool:
+    lowered = needle.lower()
+    return any(
+        isinstance(value, str) and lowered in value.lower()
+        for value in values
+    )
+
+
+def _sort_text(value: Any) -> str:
+    return value.lower() if isinstance(value, str) else ""
+
+
+def _sort_int(value: Any) -> int:
+    return value if isinstance(value, int) else 0
+
+
+def _material_sort_key(record: MaterialRecord):
+    return (
+        record.code is not None,
+        _sort_text(record.code),
+        _sort_int(record.material),
+    )
+
+
+def _order_sort_key(record: OrderRecord):
+    return (
+        record.modified is not None,
+        _sort_text(record.modified),
+        _sort_int(record.order),
+    )
+
+
+def _lot_sort_key(record: LotRecord):
+    return (
+        record.created is not None,
+        _sort_text(record.created),
+        _sort_int(record.lot),
+    )
 
 
 def _layout(
@@ -176,6 +592,17 @@ def demo_nodes() -> tuple[Node, ...]:
     )
 
 
+def _line_matches_material_code(
+    line: OrderLineRecord, material_code: str
+) -> bool:
+    material = _DEMO_MATERIALS_BY_ID.get(line.material)
+    if material is None:
+        return False
+    return _matches_text(material.code, material_code) or _matches_text(
+        material.extcode, material_code
+    )
+
+
 def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
     if not xmldata or not xmldata.strip():
         return (False, False)
@@ -222,6 +649,146 @@ class DemoCatalog:
         if guiitem is None:
             return ()
         return tuple(node for node in self._nodes if node.guiitem == guiitem)
+
+    def material_lookup(
+        self, request: MaterialLookupRequest
+    ) -> tuple[list[MaterialRecord], bool]:
+        matches = list(_DEMO_MATERIALS)
+        if request.active_only:
+            matches = [material for material in matches if material.active]
+        if request.material is not None:
+            matches = [
+                material
+                for material in matches
+                if material.material == request.material
+            ]
+        if request.code is not None:
+            matches = [
+                material
+                for material in matches
+                if _matches_text(material.code, request.code)
+                or _matches_text(material.extcode, request.code)
+            ]
+        if request.query is not None:
+            matches = [
+                material
+                for material in matches
+                if _contains_any(
+                    (
+                        material.code,
+                        material.name,
+                        material.shname,
+                        material.extcode,
+                    ),
+                    request.query,
+                )
+            ]
+        matches.sort(key=_material_sort_key)
+        start = (request.page - 1) * request.page_size
+        visible = matches[start : start + request.page_size]
+        has_more = start + len(visible) < len(matches)
+        records = [
+            replace(
+                material,
+                packaging=(
+                    material.packaging
+                    if request.include_packaging
+                    else ()
+                ),
+            )
+            for material in visible
+        ]
+        return records, has_more
+
+    def order_lookup(
+        self, request: OrderLookupRequest
+    ) -> tuple[list[OrderRecord], bool]:
+        matches = list(_DEMO_ORDERS)
+        if request.active_only:
+            matches = [order for order in matches if order.active]
+        if request.order is not None:
+            matches = [order for order in matches if order.order == request.order]
+        if request.code is not None:
+            matches = [
+                order
+                for order in matches
+                if _matches_text(order.code, request.code)
+                or _matches_text(order.extcode, request.code)
+            ]
+        if request.query is not None:
+            matches = [
+                order
+                for order in matches
+                if _contains_any(
+                    (order.code, order.name, order.extcode), request.query
+                )
+            ]
+        if request.material is not None:
+            matches = [
+                order
+                for order in matches
+                if any(
+                    line.material == request.material for line in order.lines
+                )
+            ]
+        if request.material_code is not None:
+            matches = [
+                order
+                for order in matches
+                if any(
+                    _line_matches_material_code(line, request.material_code)
+                    for line in order.lines
+                )
+            ]
+        matches.sort(key=_order_sort_key, reverse=True)
+        start = (request.page - 1) * request.page_size
+        visible = matches[start : start + request.page_size]
+        has_more = start + len(visible) < len(matches)
+        records: list[OrderRecord] = []
+        for order in visible:
+            if request.include_lines:
+                records.append(
+                    replace(
+                        order,
+                        lines=order.lines[:MAX_LINES_PER_ORDER],
+                        lines_truncated=len(order.lines) > MAX_LINES_PER_ORDER,
+                    )
+                )
+            else:
+                records.append(
+                    replace(order, lines=(), lines_truncated=False)
+                )
+        return records, has_more
+
+    def lot_lookup(
+        self, request: LotLookupRequest
+    ) -> tuple[list[LotRecord], bool]:
+        matches = list(_DEMO_LOTS)
+        if request.active_only:
+            matches = [lot for lot in matches if lot.active]
+        if request.lot is not None:
+            matches = [lot for lot in matches if lot.lot == request.lot]
+        if request.code is not None:
+            matches = [
+                lot
+                for lot in matches
+                if _matches_text(lot.code, request.code)
+                or _matches_text(lot.extcode, request.code)
+            ]
+        if request.query is not None:
+            matches = [
+                lot
+                for lot in matches
+                if _contains_any(
+                    (lot.code, lot.name, lot.extcode, lot.cus_ncert),
+                    request.query,
+                )
+            ]
+        matches.sort(key=_lot_sort_key, reverse=True)
+        start = (request.page - 1) * request.page_size
+        visible = matches[start : start + request.page_size]
+        has_more = start + len(visible) < len(matches)
+        return visible, has_more
 
     def sql_tables(
         self,

@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter, sql_catalog
+from innova_reader import adapter, plant_lookups, sql_catalog
 from innova_reader.demo import DemoCatalog
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
@@ -562,6 +562,688 @@ def test_sql_catalog_failures_are_redacted(monkeypatch, method, kwargs):
 
     with pytest.raises(adapter.CatalogUnavailable) as caught:
         getattr(adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql"), method)(**kwargs)
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+class SequencedCursor(FakeCursor):
+    def __init__(self, row_sets, connection=None):
+        super().__init__([], connection)
+        self.row_sets = list(row_sets)
+        self._current = []
+
+    def execute(self, statement, params=None):
+        self.executed.append((statement, params))
+        self.timeouts.append(
+            self.connection.timeout if self.connection is not None else None
+        )
+        index = len(self.executed) - 1
+        self._current = (
+            list(self.row_sets[index]) if index < len(self.row_sets) else []
+        )
+
+    def fetchall(self):
+        return self._current
+
+    def fetchmany(self, size):
+        self.fetchmany_limits.append(size)
+        return self._current[:size]
+
+
+class SequencedConnection(FakeConnection):
+    def __init__(self, row_sets):
+        self.timeout = None
+        self.cursor_instance = SequencedCursor(row_sets, self)
+        self.kwargs = None
+
+
+def install_sequenced_pyodbc(monkeypatch, row_sets=()):
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    connection = SequencedConnection(row_sets)
+    calls = []
+
+    def connect(connection_string, **kwargs):
+        calls.append((connection_string, kwargs))
+        connection.kwargs = kwargs
+        return connection
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+    return connection, calls
+
+
+def material_row(material=9001, code="SYN-RAW-001", active=1):
+    return (
+        material,
+        code,
+        "Frozen fillet block",
+        "Fillet block",
+        "EXT-RAW-001",
+        active,
+        1,
+        1,
+        "Raw material",
+        9100,
+        "BOM-9100",
+        "Synthetic filleting BOM",
+        Decimal("25.50"),
+        Decimal("5.25"),
+        6,
+        5,
+        30,
+        4,
+        Decimal("60.0"),
+        Decimal("40.0"),
+        Decimal("30.0"),
+        "SYN0009001",
+        1,
+        1,
+        1,
+        1,
+        30,
+        60,
+        90,
+        datetime(2026, 1, 10, 8, 0, 0),
+    )
+
+
+def order_row(order=9501, code="SYN-ORD-101", active=1, modified=None):
+    return (
+        order,
+        code,
+        "Synthetic order alpha",
+        "EXT-ORD-101",
+        active,
+        1,
+        1,
+        1,
+        datetime(2026, 2, 1, 0, 0, 0),
+        datetime(2026, 2, 28, 0, 0, 0),
+        datetime(2026, 2, 1, 8, 0, 0),
+        datetime(2026, 2, 1, 16, 0, 0),
+        datetime(2026, 2, 1, 17, 0, 0),
+        Decimal("120.00"),
+        Decimal("20.00"),
+        Decimal("100.00"),
+        Decimal("16.67"),
+        modified or datetime(2026, 2, 10, 10, 0, 0),
+    )
+
+
+def order_line_row(
+    order=9501,
+    sequence=1,
+    material=9001,
+    code="SYN-RAW-001",
+    name="Frozen fillet block",
+):
+    return (
+        order,
+        sequence,
+        material,
+        code,
+        name,
+        1,
+        Decimal("120.00"),
+        Decimal("20.00"),
+        Decimal("100.00"),
+        Decimal("16.67"),
+        8801,
+        9100,
+        1,
+        5,
+        30,
+        6,
+    )
+
+
+def lot_row(lot=9701, code="SYN-LOT-001", active=1):
+    return (
+        lot,
+        code,
+        "Synthetic raw lot one",
+        "Lot one",
+        "EXT-LOT-001",
+        active,
+        1,
+        1,
+        datetime(2026, 2, 1, 8, 0, 0),
+        datetime(2026, 2, 2, 8, 0, 0),
+        datetime(2026, 2, 1, 8, 0, 0),
+        None,
+        datetime(2026, 2, 1, 0, 0, 0),
+        datetime(2026, 2, 28, 0, 0, 0),
+        9100,
+        Decimal("100.0"),
+        Decimal("40.0"),
+        "CERT-001",
+        "PLOT-A",
+    )
+
+
+def test_material_lookup_parameterizes_filters_and_packaging(monkeypatch):
+    packaging_rows = [
+        (
+            9001,
+            1,
+            9005,
+            "SYN-PKG-005",
+            "Synthetic liner bag",
+            Decimal("1.0"),
+            None,
+            None,
+            Decimal("0.5"),
+        ),
+        (
+            9001,
+            2,
+            9003,
+            "SYN-PACK-001",
+            "Synthetic carton 10 kg",
+            Decimal("2.0"),
+            Decimal("12.5"),
+            False,
+            Decimal("0.8"),
+        ),
+    ]
+    connection, calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[material_row()], packaging_rows]
+    )
+    request = plant_lookups.parse_material_request(
+        query="Fillet_50%", page=2, page_size=10
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").material_lookup(
+        request
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    statement, params = executed[0]
+    assert "FROM dbo.proc_materials AS m" in statement
+    assert (
+        "LEFT JOIN dbo.proc_materialtypes AS mt ON mt.materialtype = m.materialtype"
+        in statement
+    )
+    assert "LEFT JOIN dbo.proc_boms AS b ON b.bom = m.bom" in statement
+    assert "m.active = 1" in statement
+    assert (
+        "(m.code LIKE ? ESCAPE '\\' OR m.name LIKE ? ESCAPE '\\'"
+        " OR m.shname LIKE ? ESCAPE '\\' OR m.extcode LIKE ? ESCAPE '\\')"
+        in statement
+    )
+    assert (
+        "ORDER BY m.code, m.material OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        in statement
+    )
+    assert "Fillet" not in statement
+    assert params == [
+        "%Fillet\\_50\\%%",
+        "%Fillet\\_50\\%%",
+        "%Fillet\\_50\\%%",
+        "%Fillet\\_50\\%%",
+        10,
+        11,
+    ]
+    packaging_statement, packaging_params = executed[1]
+    assert "FROM dbo.proc_packagingl AS pl" in packaging_statement
+    assert (
+        "LEFT JOIN dbo.proc_materials AS pm ON pm.material = pl.packaging"
+        in packaging_statement
+    )
+    assert "pl.[count]" in packaging_statement
+    assert "WHERE pl.parent IN (?)" in packaging_statement
+    assert "ORDER BY pl.parent, pl.sequence, pl.id" in packaging_statement
+    assert packaging_params == [9001]
+    assert connection.cursor_instance.fetchmany_limits == [11]
+    assert connection.cursor_instance.timeouts == [
+        adapter.QUERY_TIMEOUT,
+        adapter.QUERY_TIMEOUT,
+    ]
+    assert has_more is False
+    assert len(records) == 1
+    record = records[0]
+    assert record.material == 9001
+    assert record.code == "SYN-RAW-001"
+    assert record.name == "Frozen fillet block"
+    assert record.shname == "Fillet block"
+    assert record.extcode == "EXT-RAW-001"
+    assert record.active is True
+    assert record.systemtype == 1
+    assert record.materialtype == 1
+    assert record.materialtype_name == "Raw material"
+    assert record.bom == 9100
+    assert record.bom_code == "BOM-9100"
+    assert record.bom_name == "Synthetic filleting BOM"
+    assert record.pkweight == 25.5
+    assert record.pieceweight == 5.25
+    assert record.packsize == 6
+    assert record.stacksize == 5
+    assert record.palletpsize == 30
+    assert record.palletssize == 4
+    assert record.pklength == 60.0
+    assert record.pkwidth == 40.0
+    assert record.pkheight == 30.0
+    assert record.barcode == "SYN0009001"
+    assert record.itlabels == 1
+    assert record.pklabels == 1
+    assert record.stlabels == 1
+    assert record.palabels == 1
+    assert record.expire1 == 30
+    assert record.expire2 == 60
+    assert record.expire3 == 90
+    assert record.modified == "2026-01-10T08:00:00"
+    assert len(record.packaging) == 2
+    first = record.packaging[0]
+    assert first.sequence == 1
+    assert first.packaging_material == 9005
+    assert first.packaging_code == "SYN-PKG-005"
+    assert first.packaging_name == "Synthetic liner bag"
+    assert first.count == 1.0
+    assert first.custom_pkweight is None
+    assert first.custom_istare is None
+    assert first.packaging_pkweight == 0.5
+    second = record.packaging[1]
+    assert second.sequence == 2
+    assert second.packaging_material == 9003
+    assert second.count == 2.0
+    assert second.custom_pkweight == 12.5
+    assert second.custom_istare is False
+    assert second.packaging_pkweight == 0.8
+
+
+def test_material_lookup_filters_by_id_and_code_and_skips_packaging_when_disabled(
+    monkeypatch,
+):
+    connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[material_row()]]
+    )
+    request = plant_lookups.parse_material_request(
+        material=9001,
+        code="SYN-RAW-001",
+        active_only=False,
+        include_packaging=False,
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").material_lookup(
+        request
+    )
+
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 1
+    statement, params = executed[0]
+    assert "m.material = ?" in statement
+    assert "(m.code = ? OR m.extcode = ?)" in statement
+    assert "m.active = 1" not in statement
+    assert "LIKE" not in statement
+    assert params == [9001, "SYN-RAW-001", "SYN-RAW-001", 0, 26]
+    assert records[0].packaging == ()
+    assert has_more is False
+
+
+def test_material_lookup_sets_has_more_and_skips_empty_packaging_query(monkeypatch):
+    rows = [material_row(9001, "SYN-RAW-001"), material_row(9002, "SYN-RAW-002")]
+    connection, _calls = install_sequenced_pyodbc(monkeypatch, row_sets=[rows])
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").material_lookup(
+        plant_lookups.parse_material_request(page_size=1)
+    )
+
+    assert has_more is True
+    assert [record.material for record in records] == [9001]
+    assert connection.cursor_instance.executed[1][1] == [9001]
+
+    empty_connection, _calls = install_sequenced_pyodbc(monkeypatch, row_sets=[[]])
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").material_lookup(
+        plant_lookups.parse_material_request(include_packaging=True)
+    )
+
+    assert records == []
+    assert has_more is False
+    assert len(empty_connection.cursor_instance.executed) == 1
+
+
+def test_material_lookup_chunks_packaging_ids_at_two_hundred(monkeypatch):
+    rows = [material_row(9000 + index, f"SYN-{index:04d}") for index in range(1, 206)]
+    connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[rows, [], []]
+    )
+    request = plant_lookups.MaterialLookupRequest(
+        material=None,
+        code=None,
+        query=None,
+        active_only=True,
+        include_packaging=True,
+        page=1,
+        page_size=205,
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").material_lookup(
+        request
+    )
+
+    assert has_more is False
+    assert len(records) == 205
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 3
+    assert executed[1][1] == list(range(9001, 9201))
+    assert executed[2][1] == list(range(9201, 9206))
+    assert executed[1][0].count("?") == 200
+    assert executed[2][0].count("?") == 5
+
+
+def test_order_lookup_parameterizes_filters_and_lines(monkeypatch):
+    lines = [
+        order_line_row(9501, 1, 9001, "SYN-RAW-001", "Frozen fillet block"),
+        order_line_row(9501, 2, 9002, "SYN-RAW-002", "Chilled fillet block"),
+    ]
+    connection, calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[order_row()], lines]
+    )
+    request = plant_lookups.parse_order_request(
+        order=9501,
+        code="SYN-ORD-101",
+        query="alpha",
+        material=9001,
+        material_code="SYN-RAW-001",
+        page=1,
+        page_size=5,
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").order_lookup(request)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    statement, params = executed[0]
+    assert "FROM dbo.proc_orders AS o" in statement
+    assert "o.active = 1" in statement
+    assert "o.[order] = ?" in statement
+    assert "(o.code = ? OR o.extcode = ?)" in statement
+    assert (
+        "(o.code LIKE ? ESCAPE '\\' OR o.name LIKE ? ESCAPE '\\'"
+        " OR o.extcode LIKE ? ESCAPE '\\')"
+        in statement
+    )
+    assert (
+        "EXISTS (SELECT 1 FROM dbo.proc_orderl AS ol"
+        " WHERE ol.[order] = o.[order] AND ol.material = ?)"
+        in statement
+    )
+    assert (
+        "EXISTS (SELECT 1 FROM dbo.proc_orderl AS ol"
+        " INNER JOIN dbo.proc_materials AS pm ON pm.material = ol.material"
+        " WHERE ol.[order] = o.[order] AND (pm.code = ? OR pm.extcode = ?))"
+        in statement
+    )
+    assert (
+        "ORDER BY o.modified DESC, o.[order] DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        in statement
+    )
+    assert "alpha" not in statement
+    assert "SYN-ORD-101" not in statement
+    assert params == [
+        9501,
+        "SYN-ORD-101",
+        "SYN-ORD-101",
+        "%alpha%",
+        "%alpha%",
+        "%alpha%",
+        9001,
+        "SYN-RAW-001",
+        "SYN-RAW-001",
+        0,
+        6,
+    ]
+    line_statement, line_params = executed[1]
+    assert "FROM dbo.proc_orderl AS ol" in line_statement
+    assert (
+        "LEFT JOIN dbo.proc_materials AS pm ON pm.material = ol.material"
+        in line_statement
+    )
+    assert "WHERE ol.[order] IN (?)" in line_statement
+    assert "ORDER BY ol.[order], ol.sequence, ol.id" in line_statement
+    assert line_params == [9501]
+    assert connection.cursor_instance.fetchmany_limits == [6]
+    assert connection.cursor_instance.timeouts == [
+        adapter.QUERY_TIMEOUT,
+        adapter.QUERY_TIMEOUT,
+    ]
+    assert has_more is False
+    assert len(records) == 1
+    record = records[0]
+    assert record.order == 9501
+    assert record.code == "SYN-ORD-101"
+    assert record.name == "Synthetic order alpha"
+    assert record.extcode == "EXT-ORD-101"
+    assert record.active is True
+    assert record.orderstatus == 1
+    assert record.ordertype == 1
+    assert record.priority == 1
+    assert record.validfrom == "2026-02-01T00:00:00"
+    assert record.validto == "2026-02-28T00:00:00"
+    assert record.begtime == "2026-02-01T08:00:00"
+    assert record.endtime == "2026-02-01T16:00:00"
+    assert record.dispatchtime == "2026-02-01T17:00:00"
+    assert record.amount == 120.0
+    assert record.curamount == 20.0
+    assert record.pndamount == 100.0
+    assert record.completepercentage == 16.67
+    assert record.modified == "2026-02-10T10:00:00"
+    assert record.lines_truncated is False
+    assert len(record.lines) == 2
+    first = record.lines[0]
+    assert first.sequence == 1
+    assert first.material == 9001
+    assert first.material_code == "SYN-RAW-001"
+    assert first.material_name == "Frozen fillet block"
+    assert first.olstatus == 1
+    assert first.amount == 120.0
+    assert first.curamount == 20.0
+    assert first.pndamount == 100.0
+    assert first.completepercentage == 16.67
+    assert first.sourcelot == 8801
+    assert first.bom == 9100
+    assert first.prdaymin == 1
+    assert first.prdaymax == 5
+    assert first.expire1 == 30
+    assert first.packsize == 6
+    assert record.lines[1].material == 9002
+    assert record.lines[1].material_code == "SYN-RAW-002"
+
+
+def test_order_lookup_truncates_lines_per_order(monkeypatch):
+    orders = [order_row(9502, "SYN-ORD-102"), order_row(9501, "SYN-ORD-101")]
+    lines = [order_line_row(9502, sequence) for sequence in range(1, 102)] + [
+        order_line_row(9501, 1),
+        order_line_row(9501, 2),
+    ]
+    _connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[orders, lines]
+    )
+
+    records, _has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").order_lookup(
+        plant_lookups.parse_order_request(page_size=5)
+    )
+
+    assert records[0].order == 9502
+    assert len(records[0].lines) == plant_lookups.MAX_LINES_PER_ORDER
+    assert records[0].lines_truncated is True
+    assert records[1].order == 9501
+    assert len(records[1].lines) == 2
+    assert records[1].lines_truncated is False
+
+
+def test_order_lookup_skips_lines_query_when_disabled_or_empty(monkeypatch):
+    connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[order_row()]]
+    )
+
+    records, _has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").order_lookup(
+        plant_lookups.parse_order_request(include_lines=False)
+    )
+
+    assert len(connection.cursor_instance.executed) == 1
+    assert records[0].lines == ()
+    assert records[0].lines_truncated is False
+
+    empty_connection, _calls = install_sequenced_pyodbc(monkeypatch, row_sets=[[]])
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").order_lookup(
+        plant_lookups.parse_order_request(include_lines=True)
+    )
+
+    assert records == []
+    assert has_more is False
+    assert len(empty_connection.cursor_instance.executed) == 1
+
+
+def test_order_lookup_chunks_line_ids_at_two_hundred(monkeypatch):
+    orders = [
+        order_row(9500 + index, f"SYN-ORD-{index:03d}") for index in range(1, 206)
+    ]
+    connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[orders, [], []]
+    )
+    request = plant_lookups.OrderLookupRequest(
+        order=None,
+        code=None,
+        material=None,
+        material_code=None,
+        query=None,
+        active_only=True,
+        include_lines=True,
+        page=1,
+        page_size=205,
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").order_lookup(request)
+
+    assert has_more is False
+    assert len(records) == 205
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 3
+    assert executed[1][1] == list(range(9501, 9701))
+    assert executed[2][1] == list(range(9701, 9706))
+
+
+def test_lot_lookup_parameterizes_filters_and_orders_by_created(monkeypatch):
+    connection, calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[lot_row()]]
+    )
+    request = plant_lookups.parse_lot_request(
+        lot=9701, code="SYN-LOT-001", query="CERT_50%", page=1, page_size=10
+    )
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").lot_lookup(request)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 1
+    statement, params = executed[0]
+    assert "FROM dbo.proc_lots AS l" in statement
+    assert "l.active = 1" not in statement
+    assert "l.lot = ?" in statement
+    assert "(l.code = ? OR l.extcode = ?)" in statement
+    assert (
+        "(l.code LIKE ? ESCAPE '\\' OR l.name LIKE ? ESCAPE '\\'"
+        " OR l.extcode LIKE ? ESCAPE '\\' OR l.cus_ncert LIKE ? ESCAPE '\\')"
+        in statement
+    )
+    assert (
+        "ORDER BY l.created DESC, l.lot DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        in statement
+    )
+    assert params == [
+        9701,
+        "SYN-LOT-001",
+        "SYN-LOT-001",
+        "%CERT\\_50\\%%",
+        "%CERT\\_50\\%%",
+        "%CERT\\_50\\%%",
+        "%CERT\\_50\\%%",
+        0,
+        11,
+    ]
+    assert connection.cursor_instance.fetchmany_limits == [11]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert has_more is False
+    assert len(records) == 1
+    record = records[0]
+    assert record.lot == 9701
+    assert record.code == "SYN-LOT-001"
+    assert record.name == "Synthetic raw lot one"
+    assert record.shname == "Lot one"
+    assert record.extcode == "EXT-LOT-001"
+    assert record.active is True
+    assert record.lotstatus == 1
+    assert record.lottype == 1
+    assert record.created == "2026-02-01T08:00:00"
+    assert record.modified == "2026-02-02T08:00:00"
+    assert record.begtime == "2026-02-01T08:00:00"
+    assert record.endtime is None
+    assert record.validfrom == "2026-02-01T00:00:00"
+    assert record.validto == "2026-02-28T00:00:00"
+    assert record.bom == 9100
+    assert record.expectedcount == 100.0
+    assert record.currentcount == 40.0
+    assert record.cus_ncert == "CERT-001"
+    assert record.plot == "PLOT-A"
+
+
+def test_lot_lookup_active_only_and_unfiltered_params(monkeypatch):
+    connection, _calls = install_sequenced_pyodbc(monkeypatch, row_sets=[[]])
+
+    records, has_more = adapter.SqlCatalog("DRIVER={x};SERVER=s").lot_lookup(
+        plant_lookups.parse_lot_request(active_only=True)
+    )
+
+    statement, params = connection.cursor_instance.executed[0]
+    assert "l.active = 1" in statement
+    assert params == [0, 26]
+    assert records == []
+    assert has_more is False
+
+    unfiltered_connection, _calls = install_sequenced_pyodbc(
+        monkeypatch, row_sets=[[lot_row()]]
+    )
+    adapter.SqlCatalog("DRIVER={x};SERVER=s").lot_lookup(
+        plant_lookups.parse_lot_request(active_only=False)
+    )
+    statement, params = unfiltered_connection.cursor_instance.executed[0]
+    assert " WHERE " not in statement
+    assert params == [0, 26]
+
+
+@pytest.mark.parametrize(
+    "method, lookup_request",
+    [
+        ("material_lookup", plant_lookups.parse_material_request()),
+        ("order_lookup", plant_lookups.parse_order_request()),
+        ("lot_lookup", plant_lookups.parse_lot_request()),
+    ],
+)
+def test_plant_lookup_failures_are_redacted(
+    monkeypatch, method, lookup_request
+):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT m.code FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        getattr(adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql"), method)(
+            lookup_request
+        )
 
     message = str(caught.value)
     assert "Innova catalog query failed" in message
