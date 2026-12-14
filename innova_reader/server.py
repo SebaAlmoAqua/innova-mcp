@@ -1,41 +1,61 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Eleven tools, no arbitrary SQL: paged menu, menu search, form/report field
-lookup, verified Cosecha definition inspection, opt-in bounded Cosecha
-execution, read-only SQL Server table, column and approximate row-count
-metadata, and bounded read-only plant lookups for materials, orders and lots.
+Thirteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+lookup, generic report SQL analysis, verified Cosecha definition inspection,
+opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
+Server table, column and approximate row-count metadata, and bounded read-only
+plant lookups for materials, orders and lots.
 Run with ``--demo`` for the synthetic catalog.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from typing import Annotated, Any, Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import BeforeValidator
 
-from . import __version__, catalog, cosecha, plant_lookups, sql_catalog
-from .adapter import CatalogUnavailable, QueryResult, SqlCatalog
+from . import __version__, catalog, cosecha, plant_lookups, report_engine, sql_catalog
+from .adapter import (
+    MAX_ORDER_LINE_ROWS,
+    CatalogUnavailable,
+    OrderLineLimitError,
+    QueryResult,
+    SqlCatalog,
+)
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
+
+CROSS_REPORT_WARNING = (
+    "Read-only historical NOLOCK query against the replica; not a transactional "
+    "snapshot, UI parity is pending, and verify live Innova before operational "
+    "changes."
+)
 
 INSTRUCTIONS = (
     "Read-only historical Innova catalog (historico_magallanes). "
     "Use menu_list to page the active menu tree with ancestry, menu_search to "
     "find a node by name or form class, form_lookup to resolve the shared "
     "form item identified by guiitem (or by guinode) and its report fields, "
-    "cosecha_definition to inspect the verified item 285 Cosecha filters and "
-    "SQL hash metadata, and cosecha_run to execute the verified item 285 "
+    "and report_analyze to statically analyze any form's embedded SQL metadata, "
+    "tables, filters, findings and SHA-256 optimization status without "
+    "returning or executing SQL text. "
+    "cosecha_definition inspects the verified item 285 Cosecha filters and "
+    "SQL hash metadata, and cosecha_run executes the verified item 285 "
     "SELECT with validated parameterized filters and row bounds. "
+    "lot_cross_report runs the same verified item 285 SELECT after opt-in and "
+    "joins it one-to-one by lot with lot master rows and pre-aggregated order "
+    "lines, refusing grain fan-out. "
     "Use sql_tables, sql_columns and sql_count for bounded read-only SQL "
     "Server schema metadata; sql_count returns an approximate row count from "
     "sys.partitions, not an exact COUNT(*). There is no arbitrary SQL "
-    "endpoint. Embedded SQL is never executed except through cosecha_run "
-    "after local env opt-in (INNOVA_COSECHA_RUN); cosecha_run never returns "
-    "SQL text, and cosecha SQL text is only returned by cosecha_definition "
-    "with local env opt-in plus an explicit request. "
+    "endpoint. Embedded SQL is never executed except through cosecha_run and "
+    "lot_cross_report after local env opt-in (INNOVA_COSECHA_RUN); neither "
+    "returns SQL text, and cosecha SQL text is only returned by "
+    "cosecha_definition with local env opt-in plus an explicit request. "
     "Use material_lookup, order_lookup and lot_lookup for bounded, "
     "parameterized read-only plant lookups against the historical replica; "
     "verify live Innova before operational changes."
@@ -84,6 +104,14 @@ class Source(Protocol):
     def lot_lookup(
         self, request: plant_lookups.LotLookupRequest
     ) -> tuple[list[plant_lookups.LotRecord], bool]: ...
+
+    def lots_by_ids(
+        self, lot_ids: Sequence[int]
+    ) -> list[plant_lookups.LotRecord]: ...
+
+    def orders_by_source_lots(
+        self, lot_ids: Sequence[int]
+    ) -> list[dict[str, Any]]: ...
 
 
 class _Unconfigured:
@@ -140,6 +168,16 @@ class _Unconfigured:
     def lot_lookup(
         self, request: plant_lookups.LotLookupRequest
     ) -> tuple[list[plant_lookups.LotRecord], bool]:
+        raise CatalogUnavailable(self._detail)
+
+    def lots_by_ids(
+        self, lot_ids: Sequence[int]
+    ) -> list[plant_lookups.LotRecord]:
+        raise CatalogUnavailable(self._detail)
+
+    def orders_by_source_lots(
+        self, lot_ids: Sequence[int]
+    ) -> list[dict[str, Any]]:
         raise CatalogUnavailable(self._detail)
 
 
@@ -507,6 +545,211 @@ def build_server(source: Source) -> MCPServer:
             return plant_lookups.lots_view(records, request, has_more=has_more)
 
         return safe(action)
+
+    @server.tool(
+        description=(
+            "Statically analyze the embedded SQL definition of a shared form "
+            "item (guiitem) or menu node (guinode): statement kind, tables, "
+            "filters, metrics, findings and SHA-256 optimization status. "
+            "Generic across forms; never returns or executes SQL text."
+        )
+    )
+    def report_analyze(
+        guiitem: _ToolInt | None = None, guinode: _ToolInt | None = None
+    ) -> dict:
+        def resolve() -> dict:
+            target = guiitem
+            if target is None:
+                if guinode is None:
+                    return {
+                        "error": "invalid_request",
+                        "detail": "provide guiitem or guinode",
+                    }
+                if (
+                    isinstance(guinode, bool)
+                    or not isinstance(guinode, int)
+                    or guinode < 1
+                ):
+                    return {
+                        "error": "invalid_request",
+                        "detail": "guinode must be a positive integer",
+                    }
+                nodes = [
+                    n for n in index_nodes() if n.guinode == guinode and n.active
+                ]
+                if not nodes:
+                    return {
+                        "error": "not_found",
+                        "detail": f"menu node {guinode} not found",
+                    }
+                if nodes[0].guiitem is None:
+                    return {
+                        "error": "not_a_form",
+                        "detail": f"menu node {guinode} has no form",
+                    }
+                target = nodes[0].guiitem
+            elif (
+                isinstance(target, bool)
+                or not isinstance(target, int)
+                or target < 1
+            ):
+                return {
+                    "error": "invalid_request",
+                    "detail": "guiitem must be a positive integer",
+                }
+            resolved_nodes = list(source.form(target))
+            try:
+                extracted = report_engine.extract_report_from_nodes(
+                    resolved_nodes, guiitem=target
+                )
+                analysis = report_engine.analyze_report_sql(
+                    extracted.sql,
+                    guiitem=target,
+                    filters=extracted.filters,
+                )
+            except report_engine.ReportEngineError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            return report_engine.analysis_view(
+                analysis, nodes=[node.guinode for node in resolved_nodes]
+            )
+
+        return safe(resolve)
+
+    @server.tool(
+        description=(
+            "Run the verified historical item 285 Cosecha SELECT after local "
+            "INNOVA_COSECHA_RUN opt-in and join its rows one-to-one by lot with "
+            "lot master records and pre-aggregated order lines. Refuses grain "
+            "fan-out; never returns SQL text."
+        )
+    )
+    def lot_cross_report(
+        start: str | None = None,
+        end: str | None = None,
+        lot: _ToolInt | None = None,
+        max_rows: _ToolInt = cosecha.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        if not cosecha.sql_execution_allowed():
+            return {
+                "error": "execution_disabled",
+                "detail": (
+                    "Set INNOVA_COSECHA_RUN=1 to enable verified historical "
+                    "Cosecha execution."
+                ),
+            }
+        try:
+            request = cosecha.parse_query_request(
+                start=start, end=end, lot=lot, max_rows=max_rows
+            )
+        except cosecha.CosechaQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def execute() -> dict:
+            try:
+                definition = cosecha.resolve_verified_definition(
+                    source.form(cosecha.COSECHA_GUIITEM)
+                )
+                prepared = cosecha.prepare_verified_query(definition, request)
+            except cosecha.CosechaDefinitionError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            result = source.execute_readonly(
+                prepared.sql, prepared.params, max_rows=request.max_rows
+            )
+            cosecha_rows = [dict(row) for row in result.rows]
+            lot_ids: list[int] = []
+            for row in cosecha_rows:
+                value = row.get("lot")
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value > 0
+                    and value not in lot_ids
+                ):
+                    lot_ids.append(value)
+            lot_rows = [
+                asdict(record) for record in source.lots_by_ids(lot_ids)
+            ]
+            try:
+                source_order_rows = source.orders_by_source_lots(lot_ids)
+                if len(source_order_rows) > MAX_ORDER_LINE_ROWS:
+                    raise OrderLineLimitError()
+                order_rows = report_engine.aggregate_orders_by_lot(
+                    source_order_rows
+                )
+            except OrderLineLimitError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            try:
+                joined_lots = report_engine.join_by_grain(
+                    cosecha_rows,
+                    lot_rows,
+                    key_column="lot",
+                    join_type="left",
+                    left_name="cosecha",
+                    right_name="lot_master",
+                )
+                joined_orders = report_engine.join_by_grain(
+                    joined_lots.rows,
+                    order_rows,
+                    key_column="lot",
+                    join_type="left",
+                    left_name="cosecha_lot",
+                    right_name="orders",
+                )
+            except report_engine.ReportEngineError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+
+            rows: list[dict] = []
+            matched_lot_master = 0
+            lots_with_orders = 0
+            for row in joined_orders.rows:
+                base = row["cosecha_lot"]
+                lot_master = base.get("lot_master")
+                orders = row.get("orders")
+                if lot_master is not None:
+                    matched_lot_master += 1
+                if orders is not None:
+                    lots_with_orders += 1
+                rows.append(
+                    {
+                        "lot": row["lot"],
+                        "cosecha": base.get("cosecha"),
+                        "lot_master": lot_master,
+                        "orders": orders,
+                        "has_cosecha": bool(base.get("has_cosecha")),
+                        "has_lot_master": bool(base.get("has_lot_master")),
+                        "has_orders": bool(row.get("has_orders")),
+                    }
+                )
+            return {
+                "guiitem": cosecha.COSECHA_GUIITEM,
+                "sql_sha256": prepared.sql_sha256,
+                "filters": {
+                    "start": (
+                        request.start.isoformat()
+                        if request.start is not None
+                        else None
+                    ),
+                    "end": (
+                        request.end.isoformat()
+                        if request.end is not None
+                        else None
+                    ),
+                    "lot": request.lot,
+                    "timezone": "server_local",
+                },
+                "grain": "lot",
+                "row_count": len(rows),
+                "max_rows": request.max_rows,
+                "truncated": result.truncated,
+                "summary": {
+                    "matched_lot_master": matched_lot_master,
+                    "lots_with_orders": lots_with_orders,
+                },
+                "rows": rows,
+                "warning": CROSS_REPORT_WARNING,
+            }
+
+        return safe(execute)
 
     return server
 

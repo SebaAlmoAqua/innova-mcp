@@ -99,6 +99,33 @@ LOT_LOOKUP = {
         "arguments": {"query": "cert-001"},
     },
 }
+REPORT_ANALYZE = {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
+        "name": "report_analyze",
+        "arguments": {"guiitem": 9010},
+    },
+}
+REPORT_ANALYZE_NO_SQL = {
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": {
+        "name": "report_analyze",
+        "arguments": {"guiitem": 285},
+    },
+}
+LOT_CROSS_REPORT = {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "method": "tools/call",
+    "params": {
+        "name": "lot_cross_report",
+        "arguments": {"lot": 1},
+    },
+}
 
 
 def _send(process, message):
@@ -222,6 +249,8 @@ def test_stdio_server_serves_the_demo_catalog():
             "material_lookup",
             "order_lookup",
             "lot_lookup",
+            "report_analyze",
+            "lot_cross_report",
         }
 
         _send(process, SEARCH)
@@ -284,6 +313,24 @@ def test_stdio_server_serves_the_demo_catalog():
         assert [item["lot"] for item in payload["items"]] == [9701]
         assert payload["filters"]["query"] == "cert-001"
         assert "verify live Innova" in payload["warning"]
+
+        _send(process, REPORT_ANALYZE)
+        payload = json.loads(_reply(process, 12)["result"]["content"][0]["text"])
+        assert payload["guiitem"] == 9010
+        assert payload["tables"] == ["CLIENTES"]
+        assert payload["statement_kind"] == "select"
+        assert payload["readonly_eligible"] is True
+        assert "sql" not in payload
+        assert "SELECT COD_CLIENTE" not in json.dumps(payload)
+
+        _send(process, REPORT_ANALYZE_NO_SQL)
+        payload = json.loads(_reply(process, 13)["result"]["content"][0]["text"])
+        assert payload["error"] == "no_sql_found"
+
+        _send(process, LOT_CROSS_REPORT)
+        payload = json.loads(_reply(process, 14)["result"]["content"][0]["text"])
+        assert payload["error"] == "execution_disabled"
+        assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

@@ -11,8 +11,9 @@ from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
 class FakeCursor:
-    def __init__(self, rows, connection=None, description=None):
+    def __init__(self, rows, connection=None, description=None, pages=None):
         self.rows = rows
+        self.pages = list(pages) if pages is not None else None
         self.connection = connection
         self.description = description
         self.executed = []
@@ -24,6 +25,8 @@ class FakeCursor:
         self.timeouts.append(
             self.connection.timeout if self.connection is not None else None
         )
+        if self.pages is not None:
+            self.rows = self.pages.pop(0)
 
     def fetchall(self):
         return self.rows
@@ -37,9 +40,9 @@ class FakeCursor:
 
 
 class FakeConnection:
-    def __init__(self, rows, description=None):
+    def __init__(self, rows, description=None, pages=None):
         self.timeout = None
-        self.cursor_instance = FakeCursor(rows, self, description)
+        self.cursor_instance = FakeCursor(rows, self, description, pages=pages)
         self.kwargs = None
 
     def __enter__(self):
@@ -52,10 +55,12 @@ class FakeConnection:
         return self.cursor_instance
 
 
-def install_fake_pyodbc(monkeypatch, rows=(), error=None, description=None):
+def install_fake_pyodbc(
+    monkeypatch, rows=(), error=None, description=None, pages=None
+):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
-    connection = FakeConnection(rows, description)
+    connection = FakeConnection(rows, description, pages=pages)
     calls = []
 
     def connect(connection_string, **kwargs):
@@ -1251,3 +1256,301 @@ def test_plant_lookup_failures_are_redacted(
     assert "SELECT" not in message
     assert "innova-sql" not in message
     assert "operator" not in message
+
+
+def test_lots_by_ids_returns_empty_without_database_calls(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.lots_by_ids([]) == []
+    assert catalog.lots_by_ids([0, -1]) == []
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_lots_by_ids_parameterizes_deduplicated_positive_ids(monkeypatch):
+    rows = [lot_row(9701), lot_row(9702)]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    records = adapter.SqlCatalog("DRIVER={x};SERVER=s").lots_by_ids(
+        [9701, 9702, 9701, 9702]
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 1
+    statement, params = executed[0]
+    assert "FROM dbo.proc_lots AS l" in statement
+    assert "WHERE l.lot IN (?, ?)" in statement
+    assert "ORDER BY l.lot" in statement
+    assert params == [9701, 9702]
+    assert [record.lot for record in records] == [9701, 9702]
+    assert records[0].code == "SYN-LOT-001"
+    assert records[1].cus_ncert == "CERT-001"
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+
+
+def test_lots_by_ids_rejects_non_integer_identifiers(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").lots_by_ids([True])
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").lots_by_ids(["9701"])
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_lots_by_ids_chunks_at_two_hundred(monkeypatch):
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    ids = list(range(1, 206))
+
+    assert adapter.SqlCatalog("DRIVER={x};SERVER=s").lots_by_ids(ids) == []
+
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    assert executed[0][1] == ids[:200]
+    assert executed[1][1] == ids[200:]
+    assert executed[0][0].count("?") == 200
+    assert executed[1][0].count("?") == 5
+    assert executed[0][0].startswith("SELECT l.lot")
+    assert "ORDER BY l.lot" in executed[0][0]
+
+
+def test_lots_by_ids_failure_is_redacted(monkeypatch):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT l.lot FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").lots_by_ids([9701])
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+def test_orders_by_source_lots_returns_empty_without_database_calls(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    assert adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots([]) == []
+    assert adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(
+        [0, -5]
+    ) == []
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_orders_by_source_lots_parameterizes_and_shapes_rows(monkeypatch):
+    rows = [
+        (
+            8801,
+            9501,
+            "SYN-ORD-101",
+            Decimal("120.00"),
+            Decimal("20.00"),
+            Decimal("100.00"),
+        ),
+        (
+            8802,
+            9502,
+            "SYN-ORD-102",
+            Decimal("5.50"),
+            Decimal("1.25"),
+            Decimal("4.25"),
+        ),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    payload = adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(
+        [8801, 8802, 8801]
+    )
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 1
+    statement, params = executed[0]
+    assert "FROM dbo.proc_orderl AS ol" in statement
+    assert (
+        "INNER JOIN dbo.proc_orders AS o ON o.[order] = ol.[order]"
+        in statement
+    )
+    assert "WHERE ol.sourcelot IN (?, ?)" in statement
+    assert (
+        "ORDER BY ol.sourcelot, o.[order], ol.sequence" in statement
+    )
+    assert params == [8801, 8802]
+    assert payload == [
+        {
+            "sourcelot": 8801,
+            "order": 9501,
+            "order_code": "SYN-ORD-101",
+            "amount": 120.0,
+            "curamount": 20.0,
+            "pndamount": 100.0,
+        },
+        {
+            "sourcelot": 8802,
+            "order": 9502,
+            "order_code": "SYN-ORD-102",
+            "amount": 5.5,
+            "curamount": 1.25,
+            "pndamount": 4.25,
+        },
+    ]
+
+
+def test_orders_by_source_lots_chunks_at_two_hundred(monkeypatch):
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    ids = list(range(1, 202))
+
+    assert (
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(ids) == []
+    )
+
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    assert executed[0][1] == ids[:200]
+    assert executed[1][1] == ids[200:]
+    assert executed[0][0].count("?") == 200
+    assert executed[1][0].count("?") == 1
+
+
+def test_orders_by_source_lots_failure_is_redacted(monkeypatch):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT ol.[order] FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").orders_by_source_lots(
+            [8801]
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+def source_order_rows(lot, start, count):
+    return [
+        (
+            lot,
+            9500 + start + index,
+            f"SYN-ORD-{start + index:04d}",
+            Decimal("1.25"),
+            Decimal("0.50"),
+            Decimal("0.75"),
+        )
+        for index in range(count)
+    ]
+
+
+def test_orders_by_source_lots_uses_top_and_fetchmany_for_exact_2000(
+    monkeypatch,
+):
+    rows = source_order_rows(8801, 0, 2000)
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    payload = adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(
+        [8801]
+    )
+
+    assert len(payload) == 2000
+    assert payload[0]["sourcelot"] == 8801
+    assert payload[-1]["order"] == 11499
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (2001) ")
+    assert params == [8801]
+    assert connection.cursor_instance.fetchmany_limits == [2001]
+
+
+def test_orders_by_source_lots_rejects_2001_rows_as_order_line_limit(
+    monkeypatch,
+):
+    rows = source_order_rows(8801, 0, 2001)
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    with pytest.raises(Exception) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots([8801])
+
+    assert isinstance(caught.value, adapter.OrderLineLimitError)
+    assert caught.value.code == "order_line_limit"
+    message = str(caught.value)
+    assert "2000" in message
+    assert "narrow" in message.lower()
+    assert "filter" in message.lower()
+    assert "SELECT" not in message
+    assert "innova" not in message.lower()
+    assert connection.cursor_instance.fetchmany_limits == [2001]
+
+
+def test_orders_by_source_lots_accepts_exact_2000_across_chunks(monkeypatch):
+    ids = list(range(1, 202))
+    pages = [
+        source_order_rows(ids[0], 0, 1500),
+        source_order_rows(ids[200], 1500, 500),
+    ]
+    connection, _calls = install_fake_pyodbc(monkeypatch, pages=pages)
+
+    payload = adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(
+        ids
+    )
+
+    assert len(payload) == 2000
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    assert executed[0][1] == ids[:200]
+    assert executed[1][1] == ids[200:]
+    assert executed[0][0].startswith("SELECT TOP (2001) ")
+    assert executed[1][0].startswith("SELECT TOP (501) ")
+    assert connection.cursor_instance.fetchmany_limits == [2001, 501]
+
+
+@pytest.mark.parametrize("split", [(1500, 501), (2000, 1)])
+def test_orders_by_source_lots_rejects_overflow_across_chunks(
+    monkeypatch, split
+):
+    ids = list(range(1, 202))
+    first_count, second_count = split
+    pages = [
+        source_order_rows(ids[0], 0, first_count),
+        source_order_rows(ids[200], first_count, second_count),
+    ]
+    connection, _calls = install_fake_pyodbc(monkeypatch, pages=pages)
+
+    with pytest.raises(Exception) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").orders_by_source_lots(ids)
+
+    assert isinstance(caught.value, adapter.OrderLineLimitError)
+    assert caught.value.code == "order_line_limit"
+    assert connection.cursor_instance.fetchmany_limits == [
+        2001,
+        2001 - first_count,
+    ]
+
+
+def test_demo_catalog_serves_lots_by_ids_and_orders_by_source_lot():
+    demo = DemoCatalog()
+
+    lots = demo.lots_by_ids([9701, 9702, 9701])
+    assert [record.lot for record in lots] == [9701, 9702]
+    assert lots[0].code == "SYN-LOT-001"
+    assert demo.lots_by_ids([]) == []
+
+    orders = demo.orders_by_source_lots([8801])
+    assert len(orders) == 2
+    assert {row["order"] for row in orders} == {9501, 9503}
+    assert all(row["sourcelot"] == 8801 for row in orders)
+    assert all(row["order_code"].startswith("SYN-ORD-") for row in orders)
+    assert demo.orders_by_source_lots([]) == []

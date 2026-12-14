@@ -12,8 +12,10 @@ flowchart TD
     B --> C["menu_list: browse paths"]
     B --> D["menu_search: find a node"]
     B --> E["form_lookup: inspect shared forms"]
+    B --> Z["report_analyze: generic embedded SQL analysis for any form"]
     B --> L["cosecha_definition: verified item 285 metadata"]
     B --> M["cosecha_run: opt-in bounded historical SELECT"]
+    B --> AA["lot_cross_report: opt-in lot-grain cross report"]
     B --> R["sql_tables: page table metadata"]
     B --> S["sql_columns: table column metadata"]
     B --> T["sql_count: approximate row count"]
@@ -23,8 +25,11 @@ flowchart TD
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
+    Z --> AB["Generic report engine: static analysis, SHA-256 drift, equivalence, grain-safe joins"]
     L --> N["Cosecha verification: pinned SHA-256, filters, disclosure gate"]
     M --> N
+    AA --> N
+    AA --> AB
     R --> U["SQL catalog validation: identifiers, filters, bounded paging"]
     S --> U
     T --> U
@@ -33,6 +38,7 @@ flowchart TD
     X --> Y
     F --> G{"Configured source"}
     N --> G
+    AB --> G
     U --> G
     Y --> G
     G -->|"--demo"| H["Synthetic data in memory"]
@@ -91,6 +97,15 @@ root, select the virtual environment's Python executable and pass
     orders that reference material `9001`, with bounded order lines.
 11. Call `lot_lookup` with `{"query":"CERT-001"}` to page synthetic lots by
     code, name, external code or certificate substring.
+12. Call `report_analyze` with `{"guiitem":9010}` or `{"guinode":810}` to
+    inspect generic SQL metadata, tables and findings without returning SQL
+    text. In demo mode item 285 carries no embedded SQL and returns
+    `no_sql_found`.
+13. Call `lot_cross_report` without local opt-in; it returns
+    `execution_disabled`. With an approved historical connection and
+    `INNOVA_COSECHA_RUN` truthy, it executes the verified item 285 template
+    and joins Cosecha rows one-to-one by lot with lot master rows and
+    pre-aggregated order lines.
 
 ## Safety boundaries
 
@@ -109,6 +124,20 @@ applies the connection and query timeouts. Responses and errors never include
 SQL text, even when SQL disclosure is enabled. The historical query uses
 `NOLOCK`: it is not a transactional snapshot and does not guarantee UI parity.
 Demo mode refuses historical execution.
+
+`report_analyze` is static and metadata-only. It parses the stored XML
+payload for any `guiitem`, hashes the exact raw untrimmed `Sql` text and
+analyzes a comment- and string-literal-aware view without executing or
+returning the statement. Its response never includes raw SQL text, and error
+details from extraction or comparison never echo SQL text.
+
+`lot_cross_report` requires the same local `INNOVA_COSECHA_RUN` opt-in as
+`cosecha_run`, validates parameters before reading the catalog, and uses only
+the pinned verified item 285 template plus the bounded `lots_by_ids` and
+`orders_by_source_lots` adapter reads (parameterized and chunked at 200 ids).
+It refuses grain fan-out when Cosecha rows contain duplicate non-null lot keys.
+Its response never includes SQL text even when `INNOVA_COSECHA_REVEAL_SQL` is
+truthy.
 
 `sql_tables`, `sql_columns` and `sql_count` are metadata-only. There is **no**
 arbitrary SQL endpoint; the separate `sql-mcp` server remains independent.
@@ -272,6 +301,64 @@ to `execution_disabled`, `invalid_filter`, `invalid_limit`, `definition_drift`,
 `malformed_definition`, `ambiguous_definition`, `unsafe_statement` or
 `catalog_unavailable` without leaking SQL, server or credential details.
 
+## Generic report engine, equivalence and grain-safe joins
+
+`innova_reader/report_engine.py` is pure and zero-I/O. It works across any
+Innova form item, with Reporte Cosecha (`guiitem 285`) as the first verified
+pilot:
+
+- **Generic XML extraction** (`extract_report_from_nodes`) accepts any
+  `guiitem`, rejects nodes with a mismatched `guiitem`, scans all non-empty
+  node payloads for non-empty `<Sql>` elements, rejects conflicting SQL across
+  shared nodes with `ambiguous_definition`, and extracts zero, one or more
+  `Mp5PivotGridGridFilter` mappings while skipping malformed filters
+  gracefully. It hashes the exact raw untrimmed UTF-8 text.
+- **Static SQL analyzer** (`analyze_report_sql`) strips `--` line comments,
+  `/* ... */` block comments and `'...'` string literals (including `''`
+  escapes) while preserving offsets and word boundaries. It reports statement
+  kind, semicolon count, write keywords, read-only eligibility, active and
+  commented `{N}` placeholders, NBSP count, referenced tables (excluding CTE
+  aliases, subqueries and strings/comments, with bracket normalization), and
+  metrics for `UNION` branches, `NOLOCK`, wildcard projection, grouping,
+  ordering, non-sargable predicates and leading-wildcard `LIKE`. Findings are
+  typed `(code, severity, summary, recommendation)` records and never contain
+  raw SQL text.
+- **SHA-256 drift-aware registry** pins `ApprovedVariant` entries by `guiitem`
+  and exact source digest; `DEFAULT_APPROVED_VARIANTS` registers the Cosecha
+  digest. Status is `verified_available`, `drift_detected`, `original_only`
+  or `not_eligible`. `analysis_view` emits JSON-safe metadata with
+  `sql_included: false` and never raw SQL.
+- **Differential equivalence** (`compare_result_sets`) indexes rows by
+  `key_columns`, detects duplicate keys on each side, compares column sets,
+  missing/extra keys and cells (exact for `None`/`bool`/`int`/`str`,
+  tolerance-based for numeric pairs while keeping booleans distinct from
+  integers), computes per-numeric-column totals and deltas, and exposes
+  `to_dict()`. `equivalent` is true only for unique keys with no differences.
+- **Grain-safe cross-node joins** (`join_by_grain`) validate `full`, `left` or
+  `inner` joins and structurally refuse duplicate non-null join keys on either
+  side with `grain_fanout_risk`, preventing silent piece or kilo multiplication.
+  Combined output rows carry `has_<left>`/`has_<right>` flags and nested row
+  dicts in deterministic key order. `aggregate_orders_by_lot` collapses flat
+  order-line rows into one row per `sourcelot` with order and line counts,
+  sorted unique order codes capped at 20 (`order_codes_truncated` flags the
+  cap) and bounded numeric totals.
+
+`report_analyze(guiitem?, guinode?)` resolves a shared form item or active
+menu node and returns the generic analysis view for all matching nodes with
+`optimization_status`, `drift_detected`, filters, tables, metrics and
+findings. Missing SQL maps to `no_sql_found`; invalid targets map to
+`invalid_request`, `not_found` or `not_a_form` before touching the source.
+
+`lot_cross_report(start?, end?, lot?, max_rows=100)` reuses the verified
+Cosecha query request validation and opt-in gate, executes the pinned template
+only when `INNOVA_COSECHA_RUN` is truthy, extracts positive integer lot ids
+from the rows, loads lot master and order-line rows through the bounded adapter
+helpers, pre-aggregates orders per lot, and joins left-to-right by `lot` so
+each Cosecha row stays one-to-one. The response includes `guiitem`,
+`sql_sha256`, `filters`, `grain: "lot"`, `row_count`, `max_rows`,
+`truncated`, `summary` (`matched_lot_master`, `lots_with_orders`), `rows` and
+a combined `NOLOCK`/replica/UI-parity warning, never SQL text.
+
 ## Historical mode
 
 Only after approval, install the appropriate SQL Server ODBC driver and
@@ -316,21 +403,32 @@ trimming), `LIKE` escaping, bracket-quoted `[order]` and `[count]`, parameter
 binding, chunked secondary queries at 200 ids, skipping packaging and line
 queries when disabled or empty, per-order line truncation at 100, JSON-safe
 date and decimal serialization, redacted adapter failures, demo fixtures and
-unconfigured-source errors.
+unconfigured-source errors. Report engine coverage includes generic extraction
+for arbitrary `guiitem` values with zero, one, two or malformed filters,
+conflicting-SQL rejection, comment/string-aware static analysis, table
+extraction excluding CTE aliases and subqueries, active versus commented
+placeholders, NBSP and anti-pattern findings, SHA-256 drift and ineligibility
+statuses, zero SQL leakage in views and errors, differential equivalence with
+float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
+and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
+fan-out refusal, order-line pre-aggregation with code capping, bounded
+`lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
+13-tool discovery and `report_analyze`/`lot_cross_report` round-trips.
 
 The tests never open a database connection.
 
 ## Layout
 
 ```
-innova_reader/catalog.py      pure tree, search, paging and XtraSerializer parsing
-innova_reader/cosecha.py      pure verified Cosecha parser, preparation and opt-in gates
-innova_reader/sql_catalog.py  pure SQL metadata validation, escaping and response views
+innova_reader/catalog.py       pure tree, search, paging and XtraSerializer parsing
+innova_reader/cosecha.py       pure verified Cosecha parser, preparation and opt-in gates
+innova_reader/report_engine.py pure generic report analysis, equivalence and grain-safe joins
+innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
-innova_reader/adapter.py      read-only pyodbc seam, fixed and bounded historical reads
-innova_reader/demo.py         synthetic catalog for --demo and tests
-innova_reader/server.py       MCP stdio server and tool contracts
-tests/                        unit, adapter and stdio integration checks
+innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
+innova_reader/demo.py          synthetic catalog for --demo and tests
+innova_reader/server.py        MCP stdio server and tool contracts
+tests/                         unit, adapter and stdio integration checks
 ```
 
 ## Out of scope
@@ -340,5 +438,18 @@ and schema changes are deferred until each is validated separately. Plant
 lookups are read-only, bounded previews of the historical replica and must be
 verified against live Innova before operational use. This tool is a catalog
 reader with read-only schema metadata tools, bounded plant lookups and one
-verified, bounded historical Cosecha query, not an Innova client or a general
-SQL console.
+verified, bounded historical Cosecha query with an opt-in lot cross-report
+pilot, not an Innova client or a general SQL console.
+
+### Verification boundaries (0.8)
+
+- Only active references participate in report analysis. For Cosecha,
+  `verified_available` checks the source digest, ordered filter mapping and
+  static read eligibility. It does not certify equivalent or faster execution.
+- The lot cross-report refuses more than 2,000 total source order lines across
+  all chunks (`order_line_limit`). Narrow the time window; no partial totals
+  are returned.
+- Packing 463 is an internal preparation experiment, not an MCP execution tool.
+  Its five-column candidate preserves the original grouping. Compare the same
+  fields and duplicate counts on a nonempty, untruncated window before rollout.
+  No live packing equivalence or performance claim is made.
