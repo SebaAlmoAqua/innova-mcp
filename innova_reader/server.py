@@ -1,7 +1,8 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Three tools, no arbitrary SQL: paged menu, menu search and form/report field
-lookup. Run with ``--demo`` for the synthetic catalog.
+Four tools, no arbitrary SQL: paged menu, menu search, form/report field
+lookup and verified Cosecha definition inspection. Run with ``--demo`` for
+the synthetic catalog.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from typing import Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
 
-from . import __version__, catalog
+from . import __version__, catalog, cosecha
 from .adapter import CatalogUnavailable, SqlCatalog
 from .catalog import Node
 from .demo import DemoCatalog
@@ -19,9 +20,11 @@ from .demo import DemoCatalog
 INSTRUCTIONS = (
     "Read-only historical Innova catalog (historico_magallanes). "
     "Use menu_list to page the active menu tree with ancestry, menu_search to "
-    "find a node by name or form class, and form_lookup to resolve the shared "
-    "form item identified by guiitem (or by guinode) and its report fields. "
-    "Embedded SQL is reported as a flag only and is never returned or executed."
+    "find a node by name or form class, form_lookup to resolve the shared "
+    "form item identified by guiitem (or by guinode) and its report fields, "
+    "and cosecha_definition to inspect the verified item 285 Cosecha filters "
+    "and SQL hash metadata. Embedded SQL is never executed, and cosecha SQL "
+    "text is only returned with local env opt-in plus an explicit request."
 )
 
 
@@ -100,6 +103,29 @@ def build_server(source: Source) -> MCPServer:
             return catalog.form_view(source.form(target), target)
 
         return safe(resolve)
+
+    @server.tool(
+        description=(
+            "Inspect the verified historical Cosecha definition for guiitem 285: "
+            "typed lot and registration filters plus SQL SHA-256 and length. "
+            "Full SQL requires local opt-in and include_sql=true; it is never executed."
+        )
+    )
+    def cosecha_definition(include_sql: bool = False) -> dict:
+        def inspect() -> dict:
+            try:
+                definition = cosecha.resolve_verified_definition(
+                    source.form(cosecha.COSECHA_GUIITEM)
+                )
+            except cosecha.CosechaDefinitionError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            return cosecha.definition_metadata(
+                definition,
+                include_sql=include_sql,
+                exposure_allowed=cosecha.sql_disclosure_allowed(),
+            )
+
+        return safe(inspect)
 
     return server
 

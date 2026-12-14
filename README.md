@@ -47,6 +47,9 @@ root, select the virtual environment's Python executable and pass
 3. Call `form_lookup` with `{"guiitem":463}` or `{"guinode":800}`. Look for
    nodes 751 and 800 sharing configuration 463. Check both before treating
    either as a copy.
+4. Call `cosecha_definition` with `{}` to inspect the verified item 285 Cosecha
+   metadata. Full SQL text stays hidden unless local opt-in and
+   `{"include_sql":true}` are both present.
 
 ## Safety boundaries
 
@@ -79,6 +82,25 @@ presence is reported without returning or executing the embedded statement.
 Cycle paths are deterministic regardless of input order. Not every form has a
 layout, a SQL query or even configuration XML.
 
+## Cosecha definition inspection
+
+`cosecha_definition` only reads historical form item `285` through
+`source.form(285)` and accepts no caller-supplied hash, query or form id. It
+parses the exact decoded, untrimmed `Sql` text under `DataRoot` at any depth,
+verifies its UTF-8 SHA-256 against the pinned approved digest, and requires the
+two direct `Mp5PivotGridGridFilter` mappings `lot`/`l`/`lot` and
+`regtime`/`r`/`Fecha`. Malformed payloads, duplicate or extra definitions, and
+drifted SQL or filter metadata are rejected. Errors never include SQL text.
+
+By default the tool returns metadata only: `guiitem`, `sql_sha256`,
+`sql_length`, typed `filters` (`param_name`, `table_name`, `column_name`) and
+`sql_included: false`. Full SQL text is returned only when the local
+`INNOVA_COSECHA_REVEAL_SQL` environment variable is truthy and the caller passes
+`include_sql: true`; otherwise a request reports
+`sql_omitted: env_opt_in_required`. The statement is never logged or executed.
+The reusable pure parser and resolver live in `innova_reader/cosecha.py` for
+the later bounded runner.
+
 ## Historical mode
 
 Only after approval, install the appropriate SQL Server ODBC driver and
@@ -103,9 +125,12 @@ inactive and non-main form references with per-node flags, nested `CellFormat`
 isolation, deterministic cycle paths, an empty demo catalog, report field
 extraction from the real `DataRoot/Setup` payload (direct `<FieldName>` grids
 included), SQL detection without leakage, the adapter's fixed parameterized
-statements, separate login and query timeouts, and error mapping via a fake
-`pyodbc`, and a bounded end-to-end stdio handshake (`initialize`, `tools/list`,
-`tools/call`) against `--demo` with timed reads and process cleanup.
+statements, separate login and query timeouts, error mapping via a fake
+`pyodbc`, verified Cosecha definition parsing with synthetic SQL and a
+monkeypatched synthetic digest only, drift/malformed/ambiguity rejection, SQL
+disclosure gating by environment plus explicit request, and a bounded
+end-to-end stdio handshake (`initialize`, `tools/list`, `tools/call`) against
+`--demo` with timed reads and process cleanup.
 
 The tests never open a database connection.
 
@@ -113,6 +138,7 @@ The tests never open a database connection.
 
 ```
 innova_reader/catalog.py   pure tree, search, paging and XtraSerializer parsing
+innova_reader/cosecha.py   pure verified Cosecha definition parser and disclosure
 innova_reader/adapter.py   read-only pyodbc seam, fixed historical reads
 innova_reader/demo.py      synthetic catalog for --demo and tests
 innova_reader/server.py    MCP stdio server and tool contracts
@@ -121,6 +147,7 @@ tests/                     unit, adapter and stdio integration checks
 
 ## Out of scope
 
-Operational records (lots, catches, weights), live device actions, exports and
+Executing the verified Cosecha statement (the separate bounded runner),
+operational records (lots, catches, weights), live device actions, exports and
 schema changes are deferred until each is validated separately. This tool is a
 catalog reader, not an Innova client.

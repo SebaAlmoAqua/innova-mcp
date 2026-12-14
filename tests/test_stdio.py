@@ -30,6 +30,12 @@ SEARCH = {
     "method": "tools/call",
     "params": {"name": "menu_search", "arguments": {"query": "Impresoras"}},
 }
+COSEHA = {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {"name": "cosecha_definition", "arguments": {}},
+}
 
 
 def _send(process, message):
@@ -139,12 +145,21 @@ def test_stdio_server_serves_the_demo_catalog():
 
         _send(process, LIST_TOOLS)
         tools = _reply(process, 2)["result"]["tools"]
-        assert {tool["name"] for tool in tools} == {"menu_list", "menu_search", "form_lookup"}
+        assert {tool["name"] for tool in tools} == {
+            "menu_list",
+            "menu_search",
+            "form_lookup",
+            "cosecha_definition",
+        }
 
         _send(process, SEARCH)
         payload = json.loads(_reply(process, 3)["result"]["content"][0]["text"])
         assert [item["guinode"] for item in payload["items"]] == [820]
         assert payload["items"][0]["path"] == ["Configuración", "Impresoras"]
+
+        _send(process, COSEHA)
+        payload = json.loads(_reply(process, 4)["result"]["content"][0]["text"])
+        assert payload["error"] == "malformed_definition"
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
