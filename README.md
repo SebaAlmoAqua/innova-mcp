@@ -44,8 +44,9 @@ root, select the virtual environment's Python executable and pass
 
 1. Call `menu_list` to explore the synthetic menu.
 2. Call `menu_search` with `{"query":"Producción"}` to find a node.
-3. Call `form_lookup` with `{"guinode":800}`. Look for nodes 751 and 800
-   sharing configuration 463. Check both before treating either as a copy.
+3. Call `form_lookup` with `{"guiitem":463}` or `{"guinode":800}`. Look for
+   nodes 751 and 800 sharing configuration 463. Check both before treating
+   either as a copy.
 
 ## Safety boundaries
 
@@ -58,14 +59,19 @@ settings, extracted XML, business data or logs.
 
 ## Catalog model
 
-- `gui` identifies the interface, not a shared form.
+- `gui` is the row category. Every main menu row shares `gui = 1`, so it never
+  identifies a form.
 - `guinode` identifies an entry in the menu tree. Its parent determines its path.
-- `guiitem` identifies a form configuration. Multiple entries can reference it.
+- `guiitem` identifies a form configuration. Multiple entries can reference it,
+  and folder rows have none, so they never match a lookup.
 
 The reader links `dbo.base_guinodes` to `dbo.base_guiitems` through
-`guiitem`. It looks for report fields in the serialized layout and reports
-SQL presence without returning or executing the embedded statement.
-Not every form has a layout, a SQL query or even configuration XML.
+`guiitem`: nodes `751` and `800` share `guiitem = 463` and open the same form,
+while node `493` carries `285` and stays unrelated. The menu read selects
+`gui = 1` and keeps inactive rows so their flag stays honest, but listings hide
+them. Report fields are read from the serialized `DataRoot/Setup` layout, and
+SQL presence is reported without returning or executing the embedded
+statement. Not every form has a layout, a SQL query or even configuration XML.
 
 ## Historical mode
 
@@ -83,10 +89,13 @@ python -B -m pytest -q -p no:cacheprovider
 ```
 
 The suite covers menu paging and ancestry, search by name and form class,
-node activation flags, the shared form `751`/`800` → `463`, report field and
-cell-format extraction, SQL detection without leakage, the adapter's fixed
-statements and error mapping via a fake `pyodbc`, and an end-to-end stdio
-handshake (`initialize`, `tools/list`, `tools/call`) against `--demo`.
+node activation flags, the `gui = 1` menu restriction, the shared `guiitem`
+`751`/`800` → `463` with `493` → `285` kept apart, folder rows never matching,
+report field and cell-format extraction from the real `DataRoot/Setup` payload
+(direct `<FieldName>` grids included), SQL detection without leakage, the
+adapter's fixed parameterized statements and error mapping via a fake
+`pyodbc`, and an end-to-end stdio handshake (`initialize`, `tools/list`,
+`tools/call`) against `--demo`.
 
 The tests never open a database connection.
 
