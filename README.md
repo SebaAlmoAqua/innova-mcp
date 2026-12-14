@@ -1,0 +1,107 @@
+# Innova Reader MCP
+
+Explore a historical Innova menu without opening the desktop client. Before
+editing a report, check whether a second menu entry points to the same form.
+Two different names do **not** guarantee independent configurations.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A["Agent or MCP client"] <-->|"JSON-RPC over stdio"| B["Innova Reader"]
+    B --> C["menu_list: browse paths"]
+    B --> D["menu_search: find a node"]
+    B --> E["form_lookup: inspect shared forms"]
+    C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
+    D --> F
+    E --> F
+    F --> G{"Configured source"}
+    G -->|"--demo"| H["Synthetic data in memory"]
+    G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
+    G -->|"Neither"| J["catalog_unavailable"]
+    I --> K[("Historical SQL Server catalog")]
+```
+
+The diagram shows the request path. Results flow back as JSON through the
+same stdio session. There is no HTTP listener or desktop automation.
+A menu entry describes a screen, not its underlying production records,
+the current user's permissions or the live state of a printer.
+
+## Quick start on Windows
+
+From the repository root, with Python 3.14 and an approved package source:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -B -m innova_reader --demo
+```
+
+The last command waits for MCP messages, not interactive commands. To
+use it from an MCP client, set the working directory to the repository
+root, select the virtual environment's Python executable and pass
+`["-B", "-m", "innova_reader", "--demo"]` as arguments.
+
+1. Call `menu_list` to explore the synthetic menu.
+2. Call `menu_search` with `{"query":"Producción"}` to find a node.
+3. Call `form_lookup` with `{"guinode":800}`. Look for nodes 751 and 800
+   sharing configuration 463. Check both before treating either as a copy.
+
+## Safety boundaries
+
+Use the demo first. For historical access use an authorized Windows identity
+with SELECT-only permissions. Read-only connection flags are **not** a
+substitute for database permissions. Only connect approved clients: menu
+names and field metadata may be confidential. Never commit connection
+settings, extracted XML, business data or logs.
+
+
+## Catalog model
+
+- `gui` identifies the interface, not a shared form.
+- `guinode` identifies an entry in the menu tree. Its parent determines its path.
+- `guiitem` identifies a form configuration. Multiple entries can reference it.
+
+The reader links `dbo.base_guinodes` to `dbo.base_guiitems` through
+`guiitem`. It looks for report fields in the serialized layout and reports
+SQL presence without returning or executing the embedded statement.
+Not every form has a layout, a SQL query or even configuration XML.
+
+## Historical mode
+
+Only after approval, install the appropriate SQL Server ODBC driver and
+set `INNOVA_SERVER` locally. The default driver is ODBC Driver 17 for SQL
+Server; use `INNOVA_ODBC_DRIVER` for a supported alternative. Run without
+`--demo` to select the historical adapter. Without a configured server,
+requests return `catalog_unavailable`; the reader never silently falls
+back to synthetic data.
+
+## Tests
+
+```bash
+python -B -m pytest -q -p no:cacheprovider
+```
+
+The suite covers menu paging and ancestry, search by name and form class,
+node activation flags, the shared form `751`/`800` → `463`, report field and
+cell-format extraction, SQL detection without leakage, the adapter's fixed
+statements and error mapping via a fake `pyodbc`, and an end-to-end stdio
+handshake (`initialize`, `tools/list`, `tools/call`) against `--demo`.
+
+The tests never open a database connection.
+
+## Layout
+
+```
+innova_reader/catalog.py   pure tree, search, paging and XtraSerializer parsing
+innova_reader/adapter.py   read-only pyodbc seam, fixed historical reads
+innova_reader/demo.py      synthetic catalog for --demo and tests
+innova_reader/server.py    MCP stdio server and tool contracts
+tests/                     unit, adapter and stdio integration checks
+```
+
+## Out of scope
+
+Operational records (lots, catches, weights), live device actions, exports and
+schema changes are deferred until each is validated separately. This tool is a
+catalog reader, not an Innova client.
