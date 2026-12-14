@@ -126,6 +126,30 @@ LOT_CROSS_REPORT = {
         "arguments": {"lot": 1},
     },
 }
+SCALE_INCIDENT_SEARCH = {
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_search",
+        "arguments": {
+            "start": "2026-12-14T12:30:00-03:00",
+            "end": "2026-12-14T16:35:00-03:00",
+        },
+    },
+}
+SCALE_INCIDENT_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 16,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_search",
+        "arguments": {
+            "start": "2026-12-14T12:30:00",
+            "end": "2026-12-14T16:35:00-03:00",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -251,6 +275,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "lot_lookup",
             "report_analyze",
             "lot_cross_report",
+            "scale_incident_search",
         }
 
         _send(process, SEARCH)
@@ -331,6 +356,57 @@ def test_stdio_server_serves_the_demo_catalog():
         payload = json.loads(_reply(process, 14)["result"]["content"][0]["text"])
         assert payload["error"] == "execution_disabled"
         assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
+
+        _send(process, SCALE_INCIDENT_SEARCH)
+        payload = json.loads(_reply(process, 15)["result"]["content"][0]["text"])
+        assert payload["status"] == "ok"
+        assert payload["demo"] is True
+        assert payload["max_rows"] == 50
+        assert payload["events"] == [
+            {
+                "time": "2026-12-14T12:31:00-03:00",
+                "event_ref": "demo-scale-001",
+                "asset_code": "BAL-DEMO-01",
+                "classification": "script_error",
+            }
+        ]
+        assert "Error al ejecutar el script" not in json.dumps(payload)
+
+        _send(process, SCALE_INCIDENT_INVALID)
+        payload = json.loads(_reply(process, 16)["result"]["content"][0]["text"])
+        assert payload["error"] == "invalid_datetime"
+        assert set(payload) == {"error", "detail"}
+    finally:
+        stderr = _cleanup(process)
+        assert process.returncode == 0, stderr
+
+
+def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    env.pop("INNOVA_SERVER", None)
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-m", "innova_reader"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        _send(process, INITIALIZE)
+        assert _reply(process, 1)["result"]["serverInfo"]["name"] == "innova-reader"
+        _send(process, INITIALIZED)
+
+        _send(process, SCALE_INCIDENT_SEARCH)
+        payload = json.loads(_reply(process, 15)["result"]["content"][0]["text"])
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["events"] == []
+        assert payload["evidence_count"] == 0
+        assert "demo-scale-001" not in json.dumps(payload)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

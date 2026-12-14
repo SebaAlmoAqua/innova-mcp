@@ -22,6 +22,7 @@ flowchart TD
     B --> V["material_lookup: bounded materials and packaging"]
     B --> W["order_lookup: bounded orders and lines"]
     B --> X["lot_lookup: bounded lots"]
+    B --> AC["scale_incident_search: bounded scale script-error evidence"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -36,6 +37,7 @@ flowchart TD
     V --> Y["Plant lookup validation: typed filters, LIKE escaping, bounded paging"]
     W --> Y
     X --> Y
+    AC --> AD["Scale incident domain: typed validation, half-open window, safe evidence"]
     F --> G{"Configured source"}
     N --> G
     AB --> G
@@ -44,6 +46,8 @@ flowchart TD
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
+    AD -->|"demo synthetic scale_events"| H
+    AD -->|"no live scale_events source"| AF["source_unavailable"]
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -106,6 +110,12 @@ root, select the virtual environment's Python executable and pass
     `INNOVA_COSECHA_RUN` truthy, it executes the verified item 285 template
     and joins Cosecha rows one-to-one by lot with lot master rows and
     pre-aggregated order lines.
+14. Call `scale_incident_search` with
+    `{"start":"2026-12-14T12:30:00-03:00","end":"2026-12-14T16:35:00-03:00"}`
+    to search bounded scale script-error evidence. No live log source is
+    configured yet, so outside `--demo` it returns `source_unavailable` and
+    never falls back to demo data. In `--demo` it returns deterministic
+    synthetic Spanish script-error evidence marked `demo: true`.
 
 ## Safety boundaries
 
@@ -194,6 +204,53 @@ fetched with `page_size + 1` rows to compute `has_more`. Responses include
 replica warning. Demo mode serves deterministic synthetic materials, packaging
 lines, orders, order lines (including a truncated 105-line synthetic order) and
 lots; no production rows are embedded.
+
+## Scale incident search
+
+`scale_incident_search(start, end, max_rows=50)` finds bounded scale
+script-error evidence through the pure `innova_reader/incidents.py` domain.
+There is **no live log source yet**: the server calls `source.scale_events`
+only when the configured source exposes a callable with that name. The
+historical SQL adapter and the unconfigured source do not, so the tool returns
+`status: "source_unavailable"` with empty events and `demo: false`, and never
+falls back to demo data. No device probes, raw log storage, memory writes or
+SQL text are involved.
+
+- `start` and `end` are required ISO-8601 datetimes with an explicit plant
+  offset of `-03:00` (for example `2026-12-14T12:30:00-03:00`). Naive
+  datetimes, `Z`, UTC or other offsets fail with `error: "invalid_datetime"`.
+- The window is half-open `[start, end)`, `start` must be earlier than `end`,
+  and it may not exceed 6 hours; violations fail with `error: "invalid_range"`.
+- `max_rows` is an integer from 1 to 100, default 50; booleans and out-of-range
+  values fail with `error: "invalid_limit"`.
+- Validation runs before any source read and returns only `error` plus a safe
+  `detail` string. Source failures map to `source_timeout` or `source_error`
+  without echoing exception details. The source receives aware `start`/`end`
+  datetimes and `max_rows + 1` as its limit; at most `max_rows` evidence events
+  are returned.
+- Successful responses include `status`, `start`, `end`, `max_rows`,
+  `half_open`, `events`, `evidence_count`, `truncated`, `multiple_devices`,
+  `asset_codes`, `unknown_asset_events` and `demo`. Status is `ok`,
+  `no_matching_evidence`, `truncated`, `source_unavailable`, `source_timeout`
+  or `source_error`. Events carry only `time`, `event_ref`, `asset_code` and
+  `classification` (`script_error`); raw English or Spanish messages are
+  matched in memory and never echoed.
+- In `--demo` mode the synthetic deterministic source provides one Spanish
+  script-error event at `2026-12-14T12:31:00-03:00` on `BAL-DEMO-01` plus a
+  routine weighing event; demo responses are always marked `demo: true`.
+
+Example MCP arguments for the demo window:
+
+```json
+{
+  "name": "scale_incident_search",
+  "arguments": {
+    "start": "2026-12-14T12:30:00-03:00",
+    "end": "2026-12-14T16:35:00-03:00",
+    "max_rows": 50
+  }
+}
+```
 
 ## SQL Server catalog metadata
 
@@ -413,7 +470,12 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-13-tool discovery and `report_analyze`/`lot_cross_report` round-trips.
+14-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
+incident coverage includes the MCP tool contract, deterministic demo Spanish
+script-error evidence marked `demo: true`, no-source `source_unavailable`
+without demo fallback, typed invalid-window/limit validation before source
+reads, optional `scale_events` invocation, timeout redaction, and end-to-end
+stdio calls in demo and unconfigured modes.
 
 The tests never open a database connection.
 
@@ -425,6 +487,7 @@ innova_reader/cosecha.py       pure verified Cosecha parser, preparation and opt
 innova_reader/report_engine.py pure generic report analysis, equivalence and grain-safe joins
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
+innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -436,10 +499,12 @@ tests/                         unit, adapter and stdio integration checks
 Arbitrary SQL, catch and weight reports, live device actions, writes, exports
 and schema changes are deferred until each is validated separately. Plant
 lookups are read-only, bounded previews of the historical replica and must be
-verified against live Innova before operational use. This tool is a catalog
-reader with read-only schema metadata tools, bounded plant lookups and one
-verified, bounded historical Cosecha query with an opt-in lot cross-report
-pilot, not an Innova client or a general SQL console.
+verified against live Innova before operational use. A live scale log source
+is not connected yet; `scale_incident_search` only returns synthetic evidence
+in demo mode and `source_unavailable` otherwise. This tool is a catalog reader
+with read-only schema metadata tools, bounded plant lookups and one verified,
+bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
+Innova client or a general SQL console.
 
 ### Verification boundaries (0.8)
 

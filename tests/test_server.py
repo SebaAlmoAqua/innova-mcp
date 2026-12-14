@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -66,6 +67,16 @@ def test_lists_only_the_catalog_tools():
         "lot_lookup",
         "report_analyze",
         "lot_cross_report",
+        "scale_incident_search",
+    }
+    assert set(tools["scale_incident_search"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "max_rows",
+    }
+    assert set(tools["scale_incident_search"].input_schema["required"]) == {
+        "start",
+        "end",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
@@ -1604,3 +1615,156 @@ def test_unconfigured_source_exposes_report_tools_as_catalog_unavailable(
     cross = counting_call(source, "lot_cross_report", {"lot": 77})
     assert cross["error"] == "catalog_unavailable"
     assert "INNOVA_SERVER" in cross["detail"]
+
+
+SCALE_START = "2026-12-14T12:30:00-03:00"
+SCALE_END = "2026-12-14T16:35:00-03:00"
+
+
+class ScaleEventSource:
+    """Source exposing only the optional scale_events seam."""
+
+    def __init__(self, events=None, error=None):
+        self.events = [] if events is None else events
+        self.error = error
+        self.calls = []
+
+    def scale_events(self, start, end, limit):
+        self.calls.append((start, end, limit))
+        if self.error is not None:
+            raise self.error
+        return self.events[:limit]
+
+
+def test_scale_incident_search_tool_returns_deterministic_demo_spanish_error():
+    first = call(
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+    second = call(
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert first == second
+    assert first["status"] == "ok"
+    assert first["demo"] is True
+    assert first["start"] == SCALE_START
+    assert first["end"] == SCALE_END
+    assert first["max_rows"] == 50
+    assert first["half_open"] is True
+    assert first["evidence_count"] == 1
+    assert first["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "demo-scale-001",
+            "asset_code": "BAL-DEMO-01",
+            "classification": "script_error",
+        }
+    ]
+    assert first["truncated"] is False
+    assert first["multiple_devices"] is False
+    assert first["asset_codes"] == ["BAL-DEMO-01"]
+    assert first["unknown_asset_events"] == 0
+    assert "Error al ejecutar el script" not in json.dumps(first)
+
+
+def test_scale_incident_search_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(
+            source,
+            "scale_incident_search",
+            {"start": SCALE_START, "end": SCALE_END},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["events"] == []
+        assert payload["evidence_count"] == 0
+        assert "demo-scale-001" not in json.dumps(payload)
+
+
+def test_scale_incident_search_tool_uses_optional_scale_events_source():
+    sentinel = "RAW_SECRET_MESSAGE_SENTINEL_9371"
+    source = ScaleEventSource(
+        events=[
+            {
+                "time": "2026-12-14T12:31:00-03:00",
+                "event_ref": "evt-1",
+                "message": f"Error de script: {sentinel}",
+                "asset_code": "BAL-09",
+            }
+        ]
+    )
+
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END, "max_rows": 7},
+    )
+
+    plant = timezone(timedelta(hours=-3))
+    assert source.calls == [
+        (
+            datetime(2026, 12, 14, 12, 30, tzinfo=plant),
+            datetime(2026, 12, 14, 16, 35, tzinfo=plant),
+            8,
+        )
+    ]
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["max_rows"] == 7
+    assert payload["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "evt-1",
+            "asset_code": "BAL-09",
+            "classification": "script_error",
+        }
+    ]
+    assert sentinel not in json.dumps(payload)
+
+
+def test_scale_incident_search_tool_maps_source_timeout_without_leaking_detail():
+    source = ScaleEventSource(error=TimeoutError("secret host RAW detail"))
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert payload["status"] == "source_timeout"
+    assert payload["demo"] is False
+    assert payload["events"] == []
+    assert "secret host" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"start": "2026-12-14T12:30:00", "end": SCALE_END}, "invalid_datetime"),
+        ({"start": SCALE_START, "end": "2026-12-14T16:35:00Z"}, "invalid_datetime"),
+        ({"start": SCALE_END, "end": SCALE_START}, "invalid_range"),
+        ({"start": SCALE_START, "end": SCALE_START}, "invalid_range"),
+        (
+            {
+                "start": "2026-12-14T10:00:00-03:00",
+                "end": "2026-12-14T16:00:01-03:00",
+            },
+            "invalid_range",
+        ),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": 0}, "invalid_limit"),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": 101}, "invalid_limit"),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": True}, "invalid_limit"),
+    ],
+)
+def test_scale_incident_search_validates_before_reading_source(arguments, code):
+    source = ScaleEventSource()
+
+    payload = counting_call(source, "scale_incident_search", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []

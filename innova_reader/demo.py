@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import html
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Sequence
 
 from .adapter import CatalogUnavailable, QueryResult
 from .catalog import MENU_GUI, Node, parse_layout
+from .incidents import PLANT_TIMEZONE, ScaleEvent
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -34,6 +36,21 @@ from .sql_catalog import (
     SqlTable,
     parse_table_target,
     parse_tables_request,
+)
+
+_DEMO_SCALE_EVENTS: tuple[ScaleEvent, ...] = (
+    ScaleEvent(
+        datetime(2026, 12, 14, 12, 31, 0, tzinfo=PLANT_TIMEZONE),
+        "demo-scale-001",
+        "Error al ejecutar el script de tara",
+        "BAL-DEMO-01",
+    ),
+    ScaleEvent(
+        datetime(2026, 12, 14, 12, 32, 0, tzinfo=PLANT_TIMEZONE),
+        "demo-scale-002",
+        "Pesaje completado sin novedad",
+        "BAL-DEMO-01",
+    ),
 )
 
 _DEMO_SQL_TABLES: tuple[SqlTable, ...] = (
@@ -622,6 +639,8 @@ def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
 class DemoCatalog:
     """In-memory catalog with the same seam as the read-only adapter."""
 
+    is_demo = True
+
     def __init__(self, nodes: tuple[Node, ...] | None = None) -> None:
         self._nodes = demo_nodes() if nodes is None else nodes
 
@@ -870,6 +889,16 @@ class DemoCatalog:
         return SqlRowCount(
             schema=matched.schema, table=matched.table, approx_rows=approx_rows
         )
+
+    def scale_events(
+        self, start: datetime, end: datetime, limit: int
+    ) -> tuple[ScaleEvent, ...]:
+        matches = [
+            event
+            for event in _DEMO_SCALE_EVENTS
+            if start <= event.time < end
+        ]
+        return tuple(matches[:limit])
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

@@ -1,10 +1,11 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Thirteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Fourteen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
-Server table, column and approximate row-count metadata, and bounded read-only
-plant lookups for materials, orders and lots.
+Server table, column and approximate row-count metadata, bounded read-only
+plant lookups for materials, orders and lots, and bounded scale incident
+evidence search without a live log source yet.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -17,7 +18,15 @@ from typing import Annotated, Any, Callable, Protocol, Sequence
 from mcp.server.mcpserver import MCPServer
 from pydantic import BeforeValidator
 
-from . import __version__, catalog, cosecha, plant_lookups, report_engine, sql_catalog
+from . import (
+    __version__,
+    catalog,
+    cosecha,
+    incidents,
+    plant_lookups,
+    report_engine,
+    sql_catalog,
+)
 from .adapter import (
     MAX_ORDER_LINE_ROWS,
     CatalogUnavailable,
@@ -58,7 +67,11 @@ INSTRUCTIONS = (
     "cosecha_definition with local env opt-in plus an explicit request. "
     "Use material_lookup, order_lookup and lot_lookup for bounded, "
     "parameterized read-only plant lookups against the historical replica; "
-    "verify live Innova before operational changes."
+    "verify live Innova before operational changes. "
+    "scale_incident_search finds bounded plant-local script-error evidence; "
+    "no live log source is configured yet, so it returns source_unavailable "
+    "instead of falling back to demo data. In --demo it returns synthetic "
+    "deterministic events marked demo=true. Raw log messages are never echoed."
 )
 
 
@@ -750,6 +763,33 @@ def build_server(source: Source) -> MCPServer:
             }
 
         return safe(execute)
+
+    @server.tool(
+        description=(
+            "Search bounded plant-local scale script-error evidence in a "
+            "half-open ISO-8601 window with explicit -03:00 offset (start < "
+            "end, at most 6 hours). max_rows is 1-100, default 50. No live log "
+            "source is configured yet: returns source_unavailable and never "
+            "falls back to demo. In --demo returns deterministic synthetic "
+            "Spanish script-error evidence marked demo=true. Raw messages and "
+            "SQL are never returned."
+        )
+    )
+    def scale_incident_search(
+        start: str,
+        end: str,
+        max_rows: _ToolInt = incidents.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        scale_events = getattr(source, "scale_events", None)
+        source_callable = scale_events if callable(scale_events) else None
+        try:
+            result = incidents.search_incidents(
+                source_callable, start, end, max_rows
+            )
+        except incidents.IncidentQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        result["demo"] = bool(getattr(source, "is_demo", False))
+        return result
 
     return server
 
