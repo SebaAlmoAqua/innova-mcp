@@ -1,19 +1,20 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Four tools, no arbitrary SQL: paged menu, menu search, form/report field
-lookup and verified Cosecha definition inspection. Run with ``--demo`` for
-the synthetic catalog.
+Five tools, no arbitrary SQL: paged menu, menu search, form/report field
+lookup, verified Cosecha definition inspection and opt-in bounded Cosecha
+execution. Run with ``--demo`` for the synthetic catalog.
 """
 
 from __future__ import annotations
 
 import argparse
-from typing import Callable, Protocol, Sequence
+from typing import Annotated, Any, Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import BeforeValidator
 
 from . import __version__, catalog, cosecha
-from .adapter import CatalogUnavailable, SqlCatalog
+from .adapter import CatalogUnavailable, QueryResult, SqlCatalog
 from .catalog import Node
 from .demo import DemoCatalog
 
@@ -22,16 +23,33 @@ INSTRUCTIONS = (
     "Use menu_list to page the active menu tree with ancestry, menu_search to "
     "find a node by name or form class, form_lookup to resolve the shared "
     "form item identified by guiitem (or by guinode) and its report fields, "
-    "and cosecha_definition to inspect the verified item 285 Cosecha filters "
-    "and SQL hash metadata. Embedded SQL is never executed, and cosecha SQL "
-    "text is only returned with local env opt-in plus an explicit request."
+    "cosecha_definition to inspect the verified item 285 Cosecha filters and "
+    "SQL hash metadata, and cosecha_run to execute the verified item 285 "
+    "SELECT with validated parameterized filters and row bounds. Embedded SQL "
+    "is never executed except through cosecha_run after local env opt-in "
+    "(INNOVA_COSECHA_RUN); cosecha_run never returns SQL text, and cosecha SQL "
+    "text is only returned by cosecha_definition with local env opt-in plus an "
+    "explicit request."
 )
+
+
+def _reject_boolean_as_invalid_int(value: Any) -> Any:
+    # MCP argument models coerce booleans to integers; map them to an invalid
+    # integer so typed validation rejects them instead of executing.
+    return -1 if isinstance(value, bool) else value
+
+
+_ToolInt = Annotated[int, BeforeValidator(_reject_boolean_as_invalid_int)]
 
 
 class Source(Protocol):
     def menu(self) -> Sequence[Node]: ...
 
     def form(self, guiitem: int | None) -> Sequence[Node]: ...
+
+    def execute_readonly(
+        self, statement: str, params: Sequence[Any] = (), *, max_rows: int = 100
+    ) -> QueryResult: ...
 
 
 class _Unconfigured:
@@ -46,6 +64,11 @@ class _Unconfigured:
         raise CatalogUnavailable(self._detail)
 
     def form(self, guiitem: int | None) -> Sequence[Node]:
+        raise CatalogUnavailable(self._detail)
+
+    def execute_readonly(
+        self, statement: str, params: Sequence[Any] = (), *, max_rows: int = 100
+    ) -> QueryResult:
         raise CatalogUnavailable(self._detail)
 
 
@@ -126,6 +149,74 @@ def build_server(source: Source) -> MCPServer:
             )
 
         return safe(inspect)
+
+    @server.tool(
+        description=(
+            "Execute the verified historical item 285 Cosecha SELECT with "
+            "validated parameterized filters. Requires local INNOVA_COSECHA_RUN "
+            "opt-in; accepts a server-local registration window and/or a lot, "
+            "with a bounded row limit. Never returns SQL text."
+        )
+    )
+    def cosecha_run(
+        start: str | None = None,
+        end: str | None = None,
+        lot: _ToolInt | None = None,
+        max_rows: _ToolInt = cosecha.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        if not cosecha.sql_execution_allowed():
+            return {
+                "error": "execution_disabled",
+                "detail": (
+                    "Set INNOVA_COSECHA_RUN=1 to enable verified historical "
+                    "Cosecha execution."
+                ),
+            }
+        try:
+            request = cosecha.parse_query_request(
+                start=start, end=end, lot=lot, max_rows=max_rows
+            )
+        except cosecha.CosechaQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def execute() -> dict:
+            try:
+                definition = cosecha.resolve_verified_definition(
+                    source.form(cosecha.COSECHA_GUIITEM)
+                )
+                prepared = cosecha.prepare_verified_query(definition, request)
+            except cosecha.CosechaDefinitionError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            result = source.execute_readonly(
+                prepared.sql, prepared.params, max_rows=request.max_rows
+            )
+            return {
+                "guiitem": cosecha.COSECHA_GUIITEM,
+                "sql_sha256": prepared.sql_sha256,
+                "filters": {
+                    "start": (
+                        request.start.isoformat()
+                        if request.start is not None
+                        else None
+                    ),
+                    "end": (
+                        request.end.isoformat() if request.end is not None else None
+                    ),
+                    "lot": request.lot,
+                    "timezone": "server_local",
+                },
+                "columns": list(result.columns),
+                "rows": [dict(row) for row in result.rows],
+                "row_count": len(result.rows),
+                "max_rows": request.max_rows,
+                "truncated": result.truncated,
+                "warning": (
+                    "Read-only historical NOLOCK query; not a transactional "
+                    "snapshot and UI parity is pending."
+                ),
+            }
+
+        return safe(execute)
 
     return server
 

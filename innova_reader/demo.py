@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 
+from .adapter import CatalogUnavailable, QueryResult
 from .catalog import MENU_GUI, Node
 
 
@@ -127,3 +128,10 @@ class DemoCatalog:
         if guiitem is None:
             return ()
         return tuple(node for node in self._nodes if node.guiitem == guiitem)
+
+    def execute_readonly(
+        self, statement: str, params=(), *, max_rows: int = 100
+    ) -> QueryResult:
+        raise CatalogUnavailable(
+            "Historical Cosecha execution is unavailable in demo mode"
+        )

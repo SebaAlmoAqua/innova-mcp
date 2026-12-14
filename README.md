@@ -12,14 +12,22 @@ flowchart TD
     B --> C["menu_list: browse paths"]
     B --> D["menu_search: find a node"]
     B --> E["form_lookup: inspect shared forms"]
+    B --> L["cosecha_definition: verified item 285 metadata"]
+    B --> M["cosecha_run: opt-in bounded historical SELECT"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
+    L --> N["Cosecha verification: pinned SHA-256, filters, disclosure gate"]
+    M --> N
     F --> G{"Configured source"}
+    N --> G
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
     I --> K[("Historical SQL Server catalog")]
+    L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
+    L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
+    M -->|"INNOVA_COSECHA_RUN not truthy"| O["execution_disabled"]
 ```
 
 The diagram shows the request path. Results flow back as JSON through the
@@ -50,6 +58,13 @@ root, select the virtual environment's Python executable and pass
 4. Call `cosecha_definition` with `{}` to inspect the verified item 285 Cosecha
    metadata. Full SQL text stays hidden unless local opt-in and
    `{"include_sql":true}` are both present.
+5. Call `cosecha_run` without local opt-in; it returns `execution_disabled`.
+   Demo mode refuses execution even when opted in (synthetic demo fixtures have
+   no verified Cosecha SQL and `DemoCatalog.execute_readonly` raises
+   `catalog_unavailable`). With an approved historical connection and
+   `INNOVA_COSECHA_RUN` truthy, pass a server-local registration window such as
+   `{"start":"2026-11-24T01:00","end":"2026-11-24T02:00"}` and/or a positive
+   `lot`, plus an optional `max_rows` (default `100`, maximum `500`).
 
 ## Safety boundaries
 
@@ -58,6 +73,16 @@ with SELECT-only permissions. Read-only connection flags are **not** a
 substitute for database permissions. Only connect approved clients: menu
 names and field metadata may be confidential. Never commit connection
 settings, extracted XML, business data or logs.
+
+`cosecha_run` is disabled until the local `INNOVA_COSECHA_RUN` environment
+variable is truthy (`1`, `true`, `yes` or `on`). It is independent from
+`INNOVA_COSECHA_REVEAL_SQL`. The runner accepts only the pinned verified item
+285 template, validates filters before reading the catalog, binds dates and
+lot with `?` placeholders, limits windows to 31 days and rows to 500, and
+applies the connection and query timeouts. Responses and errors never include
+SQL text, even when SQL disclosure is enabled. The historical query uses
+`NOLOCK`: it is not a transactional snapshot and does not guarantee UI parity.
+Demo mode refuses historical execution.
 
 
 ## Catalog model
@@ -99,7 +124,35 @@ By default the tool returns metadata only: `guiitem`, `sql_sha256`,
 `include_sql: true`; otherwise a request reports
 `sql_omitted: env_opt_in_required`. The statement is never logged or executed.
 The reusable pure parser and resolver live in `innova_reader/cosecha.py` for
-the later bounded runner.
+the bounded runner.
+
+## Bounded Cosecha runner
+
+`cosecha_run` requires `INNOVA_COSECHA_RUN` to be truthy before reading the
+definition or executing anything. Parameters are validated first:
+
+- `start` and `end` must be provided together as server-local ISO-8601
+  datetimes with a time component and no timezone offset; `start` must precede
+  `end` and the window may not exceed 31 days.
+- At least one of the registration window or a positive integer `lot` is
+  required.
+- `max_rows` is an integer from 1 to 500, defaulting to 100.
+
+The runner resolves form item 285, verifies the raw untrimmed SQL SHA-256 and
+approved filter mapping, then normalizes NBSP only on the execution copy. It
+replaces the single active `{0}` placeholder with parameterized `AND` clauses,
+ignoring commented or string-literal placeholders, and rejects drifted,
+ambiguous, malformed or non-SELECT templates. Execution is a single bounded
+read-only `fetchmany(max_rows + 1)` with column names derived from cursor
+metadata and JSON-safe cell values. A truncated result sets `truncated: true`.
+The response returns `guiitem`, `sql_sha256`, `filters`, `columns`, `rows`,
+`row_count`, `max_rows`, `truncated` and the NOLOCK/UI-parity warning, never
+SQL text. Demo mode refuses execution (`malformed_definition` on the synthetic
+demo fixture, or `catalog_unavailable` if `DemoCatalog.execute_readonly` is
+reached directly). Errors map
+to `execution_disabled`, `invalid_filter`, `invalid_limit`, `definition_drift`,
+`malformed_definition`, `ambiguous_definition`, `unsafe_statement` or
+`catalog_unavailable` without leaking SQL, server or credential details.
 
 ## Historical mode
 
@@ -128,9 +181,13 @@ included), SQL detection without leakage, the adapter's fixed parameterized
 statements, separate login and query timeouts, error mapping via a fake
 `pyodbc`, verified Cosecha definition parsing with synthetic SQL and a
 monkeypatched synthetic digest only, drift/malformed/ambiguity rejection, SQL
-disclosure gating by environment plus explicit request, and a bounded
-end-to-end stdio handshake (`initialize`, `tools/list`, `tools/call`) against
-`--demo` with timed reads and process cleanup.
+disclosure gating by environment plus explicit request, typed query filter and
+limit validation, raw-hash-before-NBSP normalization, scanner handling of
+comments/strings/placeholders, parameterized binding, bounded read-only
+execution with truncation, JSON-safe cell serialization, error redaction,
+demo execution refusal, and a bounded end-to-end stdio handshake
+(`initialize`, `tools/list`, `tools/call`) against `--demo` with timed reads,
+tool discovery and disabled-runner refusal plus process cleanup.
 
 The tests never open a database connection.
 
@@ -138,8 +195,8 @@ The tests never open a database connection.
 
 ```
 innova_reader/catalog.py   pure tree, search, paging and XtraSerializer parsing
-innova_reader/cosecha.py   pure verified Cosecha definition parser and disclosure
-innova_reader/adapter.py   read-only pyodbc seam, fixed historical reads
+innova_reader/cosecha.py   pure verified Cosecha parser, preparation and opt-in gates
+innova_reader/adapter.py   read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py      synthetic catalog for --demo and tests
 innova_reader/server.py    MCP stdio server and tool contracts
 tests/                     unit, adapter and stdio integration checks
@@ -147,7 +204,7 @@ tests/                     unit, adapter and stdio integration checks
 
 ## Out of scope
 
-Executing the verified Cosecha statement (the separate bounded runner),
-operational records (lots, catches, weights), live device actions, exports and
-schema changes are deferred until each is validated separately. This tool is a
-catalog reader, not an Innova client.
+Arbitrary SQL, operational records (lots, catches, weights), live device
+actions, writes, exports and schema changes are deferred until each is
+validated separately. This tool is a catalog reader with one verified,
+bounded historical Cosecha query, not an Innova client.

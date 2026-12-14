@@ -1,6 +1,7 @@
 import hashlib
 import html
 import json
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -229,3 +230,303 @@ def test_resolver_rejects_missing_payload(approved):
         cosecha.resolve_verified_definition((empty,))
 
     assert caught.value.code == "malformed_definition"
+
+
+def test_resolver_rejects_nodes_with_another_form_item(approved):
+    wrong = Node(
+        493,
+        200,
+        catalog.MENU_GUI,
+        20,
+        True,
+        "Not Cosecha",
+        463,
+        "TFrmCosecha",
+        synthetic_payload(),
+    )
+
+    with pytest.raises(cosecha.CosechaDefinitionError) as caught:
+        cosecha.resolve_verified_definition((wrong,))
+
+    assert caught.value.code == "malformed_definition"
+    assert "285" in str(caught.value)
+
+
+def test_sql_execution_env_is_independent_from_sql_disclosure():
+    for value in ("1", "true", "TRUE", " yes ", "on"):
+        assert cosecha.sql_execution_allowed({cosecha.SQL_EXECUTION_ENV: value})
+    for value in ("", "0", "false", "no"):
+        assert not cosecha.sql_execution_allowed({cosecha.SQL_EXECUTION_ENV: value})
+    assert not cosecha.sql_execution_allowed({})
+    assert not cosecha.sql_execution_allowed(
+        {cosecha.SQL_DISCLOSURE_ENV: "1"}
+    )
+    assert not cosecha.sql_disclosure_allowed(
+        {cosecha.SQL_EXECUTION_ENV: "1"}
+    )
+
+
+TEMPLATE_SQL = (
+    "  SELECT l.lot, r.Fecha\u00a0FROM synthetic_lote l "
+    "JOIN synthetic_reg r ON r.id = l.id "
+    "where l.lot not in(1028)  {0} \n"
+    "UNION ALL SELECT l.lot, r.Fecha FROM synthetic_lote l "
+    "JOIN synthetic_reg r ON r.id = l.id\n"
+    "UNION ALL SELECT l.lot, r.Fecha FROM synthetic_lote l "
+    "JOIN synthetic_reg r ON r.id = l.id\n"
+    "--1=1{0} trailing comment\n"
+    "  "
+)
+TEMPLATE_SHA = hashlib.sha256(TEMPLATE_SQL.encode("utf-8")).hexdigest()
+
+
+@pytest.fixture
+def approved_template(monkeypatch):
+    monkeypatch.setattr(cosecha, "COSECHA_SQL_SHA256", TEMPLATE_SHA)
+
+
+def template_definition():
+    return cosecha.parse_verified_definition(synthetic_payload(sql=TEMPLATE_SQL))
+
+
+def approve_sql(monkeypatch, sql):
+    monkeypatch.setattr(
+        cosecha, "COSECHA_SQL_SHA256", hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    )
+
+
+def prepare_expect_error(monkeypatch, sql, code, request=None):
+    approve_sql(monkeypatch, sql)
+    definition = cosecha.parse_verified_definition(synthetic_payload(sql=sql))
+    if request is None:
+        request = cosecha.parse_query_request(
+            start="2026-11-24T01:00", end="2026-11-24T02:00"
+        )
+    with pytest.raises(cosecha.CosechaDefinitionError) as caught:
+        cosecha.prepare_verified_query(definition, request)
+    assert caught.value.code == code
+    assert sql not in str(caught.value)
+    assert "SELECT" not in str(caught.value)
+
+
+def test_parse_query_request_accepts_window_and_lot_defaults():
+    request = cosecha.parse_query_request(
+        start="2026-11-24T01:00", end="2026-11-24 02:00", lot=77
+    )
+
+    assert request.start == datetime(2026, 11, 24, 1, 0)
+    assert request.end == datetime(2026, 11, 24, 2, 0)
+    assert request.lot == 77
+    assert request.max_rows == cosecha.DEFAULT_MAX_ROWS
+    assert cosecha.DEFAULT_MAX_ROWS == 100
+    assert cosecha.MAX_ROWS_LIMIT == 500
+    assert cosecha.MAX_WINDOW_DAYS == 31
+
+
+def test_parse_query_request_accepts_seconds_and_lot_only():
+    request = cosecha.parse_query_request(
+        start="2026-11-24T01:00:30", end="2026-11-24T01:01:00"
+    )
+    assert request.start.second == 30
+    assert request.lot is None
+
+    lot_only = cosecha.parse_query_request(lot=5, max_rows=500)
+    assert lot_only.lot == 5
+    assert lot_only.start is None and lot_only.end is None
+    assert lot_only.max_rows == 500
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"start": "2026-11-24T01:00"},
+        {"end": "2026-11-24T02:00"},
+        {},
+        {"start": "2026-11-24", "end": "2026-11-25"},
+        {"start": "2026-11-24T01:00Z", "end": "2026-11-24T02:00Z"},
+        {"start": "2026-11-24T01:00+00:00", "end": "2026-11-24T02:00+00:00"},
+        {"start": 123, "end": "2026-11-24T02:00"},
+        {"start": "2026-11-24T02:00", "end": "2026-11-24T02:00"},
+        {"start": "2026-11-24T03:00", "end": "2026-11-24T02:00"},
+        {
+            "start": "2026-11-24T00:00",
+            "end": (datetime(2026, 11, 24, 0, 0) + timedelta(days=32)).isoformat(),
+        },
+        {"lot": 0},
+        {"lot": -3},
+        {"lot": True},
+        {"lot": "7"},
+    ],
+)
+def test_parse_query_request_rejects_invalid_filters(kwargs):
+    with pytest.raises(cosecha.CosechaQueryError) as caught:
+        cosecha.parse_query_request(**kwargs)
+
+    assert caught.value.code == "invalid_filter"
+    assert isinstance(caught.value, ValueError)
+
+
+def test_parse_query_request_allows_exact_max_window():
+    request = cosecha.parse_query_request(
+        start="2026-11-01T00:00",
+        end=(datetime(2026, 11, 1, 0, 0) + timedelta(days=31)).isoformat(),
+    )
+    assert request.end - request.start == timedelta(days=31)
+
+
+@pytest.mark.parametrize("value", [0, -1, 501, True, False, "10", 1.5])
+def test_parse_query_request_rejects_invalid_limits(value):
+    with pytest.raises(cosecha.CosechaQueryError) as caught:
+        cosecha.parse_query_request(lot=1, max_rows=value)
+
+    assert caught.value.code == "invalid_limit"
+
+
+def test_prepare_verified_query_rejects_drift_before_normalizing(approved_template):
+    definition = template_definition()
+    tampered = cosecha.CosechaDefinition(
+        sql=definition.sql + " ",
+        sql_sha256=definition.sql_sha256,
+        filters=definition.filters,
+    )
+    request = cosecha.parse_query_request(lot=1)
+
+    with pytest.raises(cosecha.CosechaDefinitionError) as caught:
+        cosecha.prepare_verified_query(tampered, request)
+
+    assert caught.value.code == "definition_drift"
+    assert TEMPLATE_SQL not in str(caught.value)
+
+
+def test_prepare_verified_query_rejects_mismatched_digest_field(approved_template):
+    definition = template_definition()
+    wrong = cosecha.CosechaDefinition(
+        sql=definition.sql,
+        sql_sha256="0" * 64,
+        filters=definition.filters,
+    )
+
+    with pytest.raises(cosecha.CosechaDefinitionError) as caught:
+        cosecha.prepare_verified_query(wrong, cosecha.parse_query_request(lot=1))
+
+    assert caught.value.code == "definition_drift"
+
+
+def test_prepare_verified_query_check_hash_covers_raw_nbsp_sql(approved_template):
+    definition = template_definition()
+    assert "\u00a0" in definition.sql
+    assert hashlib.sha256(definition.sql.encode("utf-8")).hexdigest() == TEMPLATE_SHA
+
+    request = cosecha.parse_query_request(
+        start="2026-11-24T01:00", end="2026-11-24T02:00", lot=77, max_rows=10
+    )
+    prepared = cosecha.prepare_verified_query(definition, request)
+
+    assert prepared.sql_sha256 == TEMPLATE_SHA
+    assert prepared.request == request
+    assert "\u00a0" not in prepared.sql
+    assert "\u00a0" in definition.sql
+    assert prepared.params == (
+        datetime(2026, 11, 24, 1, 0),
+        datetime(2026, 11, 24, 2, 0),
+        77,
+    )
+    assert "AND r.Fecha >= ? AND r.Fecha < ? AND l.lot = ?" in prepared.sql
+    assert prepared.sql.count("AND r.Fecha >= ?") == 1
+    assert prepared.sql.count("AND l.lot = ?") == 1
+    assert "--1=1{0} trailing comment" in prepared.sql
+    assert prepared.sql.count("UNION ALL") == 2
+    assert "2026-11-24" not in prepared.sql
+    assert "77" not in prepared.sql.replace("1028", "")
+    assert prepared.sql.count("{0}") == 1  # only the commented occurrence remains
+
+
+def test_prepare_verified_query_supports_window_only_and_lot_only(approved_template):
+    definition = template_definition()
+    window = cosecha.prepare_verified_query(
+        definition,
+        cosecha.parse_query_request(start="2026-11-24T01:00", end="2026-11-24T02:00"),
+    )
+    assert "AND r.Fecha >= ? AND r.Fecha < ?" in window.sql
+    assert "AND l.lot = ?" not in window.sql
+    assert len(window.params) == 2
+
+    lot = cosecha.prepare_verified_query(
+        definition, cosecha.parse_query_request(lot=9)
+    )
+    assert "AND l.lot = ?" in lot.sql
+    assert "AND r.Fecha" not in lot.sql
+    assert lot.params == (9,)
+
+
+def test_prepare_verified_query_rejects_wrong_filter_mapping(approved_template):
+    definition = template_definition()
+    wrong = cosecha.CosechaDefinition(
+        sql=definition.sql,
+        sql_sha256=definition.sql_sha256,
+        filters=(
+            cosecha.CosechaFilter("lot", "l;drop", "lot"),
+            definition.filters[1],
+        ),
+    )
+
+    with pytest.raises(cosecha.CosechaDefinitionError) as caught:
+        cosecha.prepare_verified_query(wrong, cosecha.parse_query_request(lot=1))
+
+    assert caught.value.code in {"malformed_definition", "definition_drift"}
+    assert "DROP" not in str(caught.value)
+
+
+def test_prepare_verified_query_scanner_handles_comments_and_strings(monkeypatch):
+    sql = (
+        "/* lead */ -- comment\n"
+        "SELECT ';' AS semi, 'it''s {0}' AS quoted, '--' AS dash {0}"
+        " -- active semicolons here ; ;\n"
+        "/* ; {0} */"
+    )
+    approve_sql(monkeypatch, sql)
+    definition = cosecha.parse_verified_definition(synthetic_payload(sql=sql))
+
+    prepared = cosecha.prepare_verified_query(
+        definition, cosecha.parse_query_request(lot=1)
+    )
+
+    assert "AND l.lot = ?" in prepared.sql
+    assert "'it''s {0}'" in prepared.sql
+    assert prepared.params == (1,)
+
+
+@pytest.mark.parametrize(
+    "sql, code",
+    [
+        ("UPDATE synthetic SET x = 1 {0}", "unsafe_statement"),
+        ("DELETE synthetic WHERE id = 1 {0}", "unsafe_statement"),
+        ("SELECT 1 {0}; DROP TABLE synthetic", "unsafe_statement"),
+        ("SELECT 1 -- only commented 1=1{0}\n", "malformed_definition"),
+        ("SELECT 1 {0} {0}", "ambiguous_definition"),
+        ("SELECT 1 {0} /* unclosed", "malformed_definition"),
+        ("SELECT 'unclosed {0}", "malformed_definition"),
+    ],
+)
+def test_prepare_verified_query_rejects_unsafe_or_malformed_template(
+    monkeypatch, sql, code
+):
+    prepare_expect_error(monkeypatch, sql, code)
+
+
+def test_prepare_verified_query_accepts_leading_comment_before_select(monkeypatch):
+    sql = "-- header\n/* note */\nSELECT 1 AS one {0}"
+    approve_sql(monkeypatch, sql)
+    definition = cosecha.parse_verified_definition(synthetic_payload(sql=sql))
+
+    prepared = cosecha.prepare_verified_query(
+        definition, cosecha.parse_query_request(lot=2)
+    )
+
+    assert "SELECT 1 AS one  AND l.lot = ? " in prepared.sql
+    assert prepared.params == (2,)
+
+
+def test_prepare_verified_query_rejects_only_commented_placeholder(monkeypatch):
+    sql = "SELECT 1 AS one --1=1{0}\n"
+    prepare_expect_error(monkeypatch, sql, "malformed_definition")

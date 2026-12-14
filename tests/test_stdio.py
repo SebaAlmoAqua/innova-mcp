@@ -30,11 +30,20 @@ SEARCH = {
     "method": "tools/call",
     "params": {"name": "menu_search", "arguments": {"query": "Impresoras"}},
 }
-COSEHA = {
+COSECHA = {
     "jsonrpc": "2.0",
     "id": 4,
     "method": "tools/call",
     "params": {"name": "cosecha_definition", "arguments": {}},
+}
+COSECHA_RUN = {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+        "name": "cosecha_run",
+        "arguments": {"start": "2026-11-24T01:00", "end": "2026-11-24T02:00"},
+    },
 }
 
 
@@ -127,6 +136,8 @@ def test_reply_timeout_is_bounded_and_process_is_cleaned_up():
 def test_stdio_server_serves_the_demo_catalog():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
+    env.pop("INNOVA_COSECHA_RUN", None)
+    env.pop("INNOVA_COSECHA_REVEAL_SQL", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -150,6 +161,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "menu_search",
             "form_lookup",
             "cosecha_definition",
+            "cosecha_run",
         }
 
         _send(process, SEARCH)
@@ -157,9 +169,14 @@ def test_stdio_server_serves_the_demo_catalog():
         assert [item["guinode"] for item in payload["items"]] == [820]
         assert payload["items"][0]["path"] == ["Configuración", "Impresoras"]
 
-        _send(process, COSEHA)
+        _send(process, COSECHA)
         payload = json.loads(_reply(process, 4)["result"]["content"][0]["text"])
         assert payload["error"] == "malformed_definition"
+
+        _send(process, COSECHA_RUN)
+        payload = json.loads(_reply(process, 5)["result"]["content"][0]["text"])
+        assert payload["error"] == "execution_disabled"
+        assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

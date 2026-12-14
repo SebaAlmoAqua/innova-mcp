@@ -1,13 +1,16 @@
-"""Read-only pyodbc adapter for the Innova historical catalog.
+"""Read-only pyodbc adapter for the Innova historical catalog and verified runner.
 
-Only the three statements below ever reach the server; callers can neither
-compose SQL nor pass identifiers. Windows authentication is used, so no
-credential is stored here.
+Catalog lookups run only the fixed statements below, and ``execute_readonly``
+executes bounded parameterized queries prepared from verified templates.
+Windows authentication is used, so no credential is stored here.
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Sequence
 
 from .catalog import Node
@@ -16,6 +19,49 @@ DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 CONNECTION_TIMEOUT = 15
 QUERY_TIMEOUT = 30
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    columns: tuple[str, ...]
+    rows: tuple[dict[str, Any], ...]
+    truncated: bool
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    return str(value)
+
+
+def _column_names(
+    description: Sequence[Any] | None, sample_row: Sequence[Any] | None
+) -> tuple[str, ...]:
+    if description:
+        raw_names = [
+            entry[0] if entry else None for entry in description
+        ]
+    elif sample_row is not None:
+        raw_names = [None] * len(sample_row)
+    else:
+        raw_names = []
+    seen: set[str] = set()
+    columns: list[str] = []
+    for index, raw in enumerate(raw_names):
+        base = str(raw) if raw else f"col_{index}"
+        name = base
+        if name in seen:
+            suffix = 2
+            while f"{base}_{suffix}" in seen:
+                suffix += 1
+            name = f"{base}_{suffix}"
+        seen.add(name)
+        columns.append(name)
+    return tuple(columns)
 
 _SELECT = (
     "SELECT n.guinode, n.parent, n.gui, n.sequence, n.active, n.displayname,"
@@ -109,3 +155,46 @@ class SqlCatalog:
         if guiitem is None:
             return []
         return self._fetch(_FORM, (int(guiitem),))
+
+    def execute_readonly(
+        self,
+        statement: str,
+        params: Sequence[Any] = (),
+        *,
+        max_rows: int = 100,
+    ) -> QueryResult:
+        """Run one verified parameterized SELECT with bounded fetching."""
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+            raise ValueError("max_rows must be an integer greater than or equal to 1")
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                cursor.execute(statement, list(params))
+                fetched = cursor.fetchmany(max_rows + 1)
+                truncated = len(fetched) > max_rows
+                selected = fetched[:max_rows]
+                sample = selected[0] if selected else None
+                columns = _column_names(cursor.description, sample)
+                rows = tuple(
+                    {
+                        column: _json_value(value)
+                        for column, value in zip(columns, row)
+                    }
+                    for row in selected
+                )
+                return QueryResult(
+                    columns=columns, rows=rows, truncated=truncated
+                )
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova query failed ({type(exc).__name__})"
+            ) from None

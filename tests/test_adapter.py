@@ -1,17 +1,22 @@
 import sys
 import types
+from datetime import date, datetime
+from decimal import Decimal
 
 import pytest
 
 from innova_reader import adapter
+from innova_reader.demo import DemoCatalog
 
 
 class FakeCursor:
-    def __init__(self, rows, connection=None):
+    def __init__(self, rows, connection=None, description=None):
         self.rows = rows
         self.connection = connection
+        self.description = description
         self.executed = []
         self.timeouts = []
+        self.fetchmany_limits = []
 
     def execute(self, statement, params=None):
         self.executed.append((statement, params))
@@ -22,11 +27,15 @@ class FakeCursor:
     def fetchall(self):
         return self.rows
 
+    def fetchmany(self, size):
+        self.fetchmany_limits.append(size)
+        return self.rows[:size]
+
 
 class FakeConnection:
-    def __init__(self, rows):
+    def __init__(self, rows, description=None):
         self.timeout = None
-        self.cursor_instance = FakeCursor(rows, self)
+        self.cursor_instance = FakeCursor(rows, self, description)
         self.kwargs = None
 
     def __enter__(self):
@@ -39,10 +48,10 @@ class FakeConnection:
         return self.cursor_instance
 
 
-def install_fake_pyodbc(monkeypatch, rows=(), error=None):
+def install_fake_pyodbc(monkeypatch, rows=(), error=None, description=None):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
-    connection = FakeConnection(rows)
+    connection = FakeConnection(rows, description)
     calls = []
 
     def connect(connection_string, **kwargs):
@@ -146,3 +155,146 @@ def test_query_timeout_is_set_on_connection_before_execution(monkeypatch):
     assert adapter.QUERY_TIMEOUT != adapter.CONNECTION_TIMEOUT
     assert connection.timeout == adapter.QUERY_TIMEOUT
     assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+
+
+def test_execute_readonly_returns_bounded_rows_and_columns(monkeypatch):
+    rows = [(1, "a"), (2, "b"), (3, "c")]
+    description = [("lot", 1), ("name", 2)]
+    connection, calls = install_fake_pyodbc(
+        monkeypatch, rows=rows, description=description
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    result = catalog.execute_readonly(
+        "SELECT l.lot, l.name FROM synthetic l WHERE l.lot = ?", (7,), max_rows=2
+    )
+
+    assert isinstance(result, adapter.QueryResult)
+    assert result.columns == ("lot", "name")
+    assert result.rows == ({"lot": 1, "name": "a"}, {"lot": 2, "name": "b"})
+    assert result.truncated is True
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT l.lot")
+    assert list(params) == [7]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert connection.cursor_instance.fetchmany_limits == [3]
+
+
+def test_execute_readonly_reports_untruncated_when_rows_fit(monkeypatch):
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch, rows=[(1,)], description=[("lot",)]
+    )
+
+    result = adapter.SqlCatalog("DRIVER={x};SERVER=s").execute_readonly(
+        "SELECT lot FROM synthetic", (), max_rows=5
+    )
+
+    assert result.rows == ({"lot": 1},)
+    assert result.truncated is False
+    assert connection.cursor_instance.fetchmany_limits == [6]
+
+
+def test_execute_readonly_falls_back_and_disambiguates_column_names(monkeypatch):
+    install_fake_pyodbc(monkeypatch, rows=[(1, 2)], description=None)
+    fallback = adapter.SqlCatalog("DRIVER={x};SERVER=s").execute_readonly(
+        "SELECT 1, 2", (), max_rows=1
+    )
+    assert fallback.columns == ("col_0", "col_1")
+    assert fallback.rows == ({"col_0": 1, "col_1": 2},)
+
+    install_fake_pyodbc(
+        monkeypatch,
+        rows=[(1, 2, 3)],
+        description=[("lot",), (None,), ("lot",)],
+    )
+    duplicate = adapter.SqlCatalog("DRIVER={x};SERVER=s").execute_readonly(
+        "SELECT 1, 2, 3", (), max_rows=1
+    )
+    assert duplicate.columns == ("lot", "col_1", "lot_2")
+
+
+def test_execute_readonly_serializes_cells_as_json_safe(monkeypatch):
+    moment = datetime(2026, 11, 24, 1, 2, 3)
+    day = date(2026, 11, 24)
+    rows = [
+        (
+            None,
+            True,
+            7,
+            1.5,
+            "text",
+            moment,
+            day,
+            Decimal("12.75"),
+            object(),
+        )
+    ]
+    names = (
+        "none",
+        "flag",
+        "count",
+        "ratio",
+        "label",
+        "moment",
+        "day",
+        "amount",
+        "other",
+    )
+    install_fake_pyodbc(
+        monkeypatch, rows=rows, description=[(name,) for name in names]
+    )
+
+    result = adapter.SqlCatalog("DRIVER={x};SERVER=s").execute_readonly(
+        "SELECT 1", (), max_rows=1
+    )
+
+    row = result.rows[0]
+    assert row["none"] is None
+    assert row["flag"] is True
+    assert row["count"] == 7
+    assert row["ratio"] == 1.5
+    assert row["label"] == "text"
+    assert row["moment"] == "2026-11-24T01:02:03"
+    assert row["day"] == "2026-11-24"
+    assert row["amount"] == 12.75
+    assert row["other"].startswith("<object object")
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, "3", 1.5])
+def test_execute_readonly_rejects_invalid_max_rows(monkeypatch, value):
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").execute_readonly(
+            "SELECT 1", (), max_rows=value
+        )
+    assert connection.cursor_instance.executed == []
+
+
+def test_execute_readonly_failure_hides_sql_server_and_credentials(monkeypatch):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT secret FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").execute_readonly(
+            "SELECT secret FROM synthetic", (1,), max_rows=1
+        )
+
+    message = str(caught.value)
+    assert "Innova query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+def test_demo_catalog_refuses_historical_execution():
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        DemoCatalog().execute_readonly("SELECT 1", (), max_rows=1)
+
+    assert str(caught.value) == (
+        "Historical Cosecha execution is unavailable in demo mode"
+    )

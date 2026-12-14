@@ -3,8 +3,10 @@ import hashlib
 import html
 import json
 
+import pytest
+
 from innova_reader import catalog, cosecha
-from innova_reader.adapter import CatalogUnavailable
+from innova_reader.adapter import CatalogUnavailable, QueryResult
 from innova_reader.catalog import Node
 from innova_reader.demo import DemoCatalog, demo_nodes
 from innova_reader.server import build_server
@@ -54,9 +56,16 @@ def test_lists_only_the_catalog_tools():
         "menu_search",
         "form_lookup",
         "cosecha_definition",
+        "cosecha_run",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
+    }
+    assert set(tools["cosecha_run"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "lot",
+        "max_rows",
     }
 
 
@@ -159,10 +168,13 @@ def test_unavailable_catalog_returns_a_safe_error():
 class CosechaSource:
     """Catalog stand-in holding one synthetic verified Cosecha definition."""
 
-    def __init__(self, payload=None):
+    def __init__(self, payload=None, result=None, execute_error=None):
         self.menu_calls = 0
         self.form_calls = []
+        self.execute_calls = []
         self.payload = synthetic_payload() if payload is None else payload
+        self.result = QueryResult((), (), False) if result is None else result
+        self.execute_error = execute_error
 
     def menu(self):
         self.menu_calls += 1
@@ -185,6 +197,12 @@ class CosechaSource:
                 self.payload,
             ),
         )
+
+    def execute_readonly(self, statement, params=(), *, max_rows=100):
+        self.execute_calls.append((statement, params, max_rows))
+        if self.execute_error is not None:
+            raise self.execute_error
+        return self.result
 
 
 def approve_synthetic(monkeypatch):
@@ -256,3 +274,210 @@ def test_demo_catalog_accepts_a_truly_empty_node_tuple():
     assert menu["items"] == []
     assert form["nodes"] == []
     assert form["fields"] == []
+
+
+RUN_SQL = (
+    "  SELECT l.lot, r.Fecha\u00a0FROM synthetic_lote l "
+    "JOIN synthetic_reg r ON r.id = l.id "
+    "where l.lot not in(1028)  {0} \n"
+    "--1=1{0} trailing comment\n"
+)
+RUN_SHA = hashlib.sha256(RUN_SQL.encode("utf-8")).hexdigest()
+
+
+def approve_run(monkeypatch):
+    monkeypatch.setattr(cosecha, "COSECHA_SQL_SHA256", RUN_SHA)
+
+
+def run_source(payload=None, **kwargs):
+    return CosechaSource(
+        synthetic_payload(sql=RUN_SQL) if payload is None else payload, **kwargs
+    )
+
+
+def test_cosecha_run_requires_execution_opt_in_before_any_source_read(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.delenv(cosecha.SQL_EXECUTION_ENV, raising=False)
+    monkeypatch.setenv(cosecha.SQL_DISCLOSURE_ENV, "1")
+    source = run_source()
+
+    payload = counting_call(
+        source,
+        "cosecha_run",
+        {"start": "2026-11-24T01:00", "end": "2026-11-24T02:00", "lot": 5},
+    )
+
+    assert payload == {
+        "error": "execution_disabled",
+        "detail": "Set INNOVA_COSECHA_RUN=1 to enable verified historical Cosecha execution.",
+    }
+    assert source.form_calls == []
+    assert source.execute_calls == []
+    assert RUN_SQL not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({}, "invalid_filter"),
+        ({"start": "2026-11-24T01:00"}, "invalid_filter"),
+        ({"start": "2026-11-24T01:00", "end": "2026-11-24T01:00"}, "invalid_filter"),
+        ({"start": "2026-11-24T01:00Z", "end": "2026-11-24T02:00Z"}, "invalid_filter"),
+        ({"lot": 0}, "invalid_filter"),
+        ({"lot": True}, "invalid_filter"),
+        ({"lot": 1, "max_rows": 0}, "invalid_limit"),
+        ({"lot": 1, "max_rows": 501}, "invalid_limit"),
+        ({"lot": 1, "max_rows": True}, "invalid_limit"),
+    ],
+)
+def test_cosecha_run_validates_parameters_before_reading_the_definition(
+    monkeypatch, arguments, code
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = run_source()
+
+    payload = counting_call(source, "cosecha_run", arguments)
+
+    assert payload["error"] == code
+    assert source.form_calls == []
+    assert source.execute_calls == []
+    assert RUN_SQL not in json.dumps(payload)
+
+
+def test_cosecha_run_rejects_drift_before_execution(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    drifted = synthetic_payload(sql=RUN_SQL + " AND 1 = 1")
+    source = run_source(drifted)
+
+    payload = counting_call(source, "cosecha_run", {"lot": 5})
+
+    assert payload["error"] == "definition_drift"
+    assert source.form_calls == [285]
+    assert source.execute_calls == []
+    assert RUN_SQL not in json.dumps(payload)
+    assert "SELECT" not in json.dumps(payload)
+
+
+def test_cosecha_run_rejects_unsafe_template_before_execution(monkeypatch):
+    unsafe_sql = "SELECT l.lot FROM synthetic_lote l {0}; -- x\n"
+    monkeypatch.setattr(
+        cosecha,
+        "COSECHA_SQL_SHA256",
+        hashlib.sha256(unsafe_sql.encode("utf-8")).hexdigest(),
+    )
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = run_source(synthetic_payload(sql=unsafe_sql))
+
+    payload = counting_call(source, "cosecha_run", {"lot": 5})
+
+    assert payload["error"] == "unsafe_statement"
+    assert source.execute_calls == []
+    assert unsafe_sql not in json.dumps(payload)
+
+
+def test_cosecha_run_executes_only_the_verified_parameterized_query(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    monkeypatch.setenv(cosecha.SQL_DISCLOSURE_ENV, "1")
+    result = QueryResult(
+        columns=("lot", "Fecha"),
+        rows=({"lot": 77, "Fecha": "2026-11-24T01:30:00"},),
+        truncated=False,
+    )
+    source = run_source(result=result)
+
+    payload = counting_call(
+        source,
+        "cosecha_run",
+        {
+            "start": "2026-11-24T01:00",
+            "end": "2026-11-24T02:00",
+            "lot": 77,
+            "max_rows": 25,
+        },
+    )
+
+    assert source.form_calls == [285]
+    assert len(source.execute_calls) == 1
+    statement, params, max_rows = source.execute_calls[0]
+    assert "AND r.Fecha >= ? AND r.Fecha < ? AND l.lot = ?" in statement
+    assert "--1=1{0} trailing comment" in statement
+    assert params == (
+        cosecha.parse_query_request(
+            start="2026-11-24T01:00", end="2026-11-24T02:00"
+        ).start,
+        cosecha.parse_query_request(
+            start="2026-11-24T01:00", end="2026-11-24T02:00"
+        ).end,
+        77,
+    )
+    assert max_rows == 25
+    assert payload == {
+        "guiitem": 285,
+        "sql_sha256": RUN_SHA,
+        "filters": {
+            "start": "2026-11-24T01:00:00",
+            "end": "2026-11-24T02:00:00",
+            "lot": 77,
+            "timezone": "server_local",
+        },
+        "columns": ["lot", "Fecha"],
+        "rows": [{"lot": 77, "Fecha": "2026-11-24T01:30:00"}],
+        "row_count": 1,
+        "max_rows": 25,
+        "truncated": False,
+        "warning": (
+            "Read-only historical NOLOCK query; not a transactional snapshot "
+            "and UI parity is pending."
+        ),
+    }
+    blob = json.dumps(payload)
+    assert "SELECT" not in blob
+    assert "sql" not in payload
+
+
+def test_cosecha_run_reports_lot_only_filter_and_truncation(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    result = QueryResult(
+        columns=("lot",),
+        rows=({"lot": 1},),
+        truncated=True,
+    )
+    source = run_source(result=result)
+
+    payload = counting_call(source, "cosecha_run", {"lot": 1})
+
+    assert payload["filters"] == {
+        "start": None,
+        "end": None,
+        "lot": 1,
+        "timezone": "server_local",
+    }
+    assert payload["truncated"] is True
+    assert payload["row_count"] == 1
+    assert payload["max_rows"] == cosecha.DEFAULT_MAX_ROWS
+    statement, params, max_rows = source.execute_calls[0]
+    assert "AND l.lot = ?" in statement
+    assert "AND r.Fecha" not in statement
+    assert tuple(params) == (1,)
+    assert max_rows == cosecha.DEFAULT_MAX_ROWS
+
+
+def test_cosecha_run_maps_catalog_unavailable_safely(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = run_source(
+        execute_error=CatalogUnavailable(
+            "Historical Cosecha execution is unavailable in demo mode"
+        )
+    )
+
+    payload = counting_call(source, "cosecha_run", {"lot": 1})
+
+    assert payload == {
+        "error": "catalog_unavailable",
+        "detail": "Historical Cosecha execution is unavailable in demo mode",
+    }
