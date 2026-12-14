@@ -109,3 +109,43 @@ def test_form_lookup_rejects_unknown_form():
     assert form["nodes"] == []
     assert form["fields"] == []
     assert form["name"] is None
+
+
+def test_form_view_includes_inactive_and_other_gui_references_with_flags():
+    nodes = (
+        catalog.Node(100, None, catalog.MENU_GUI, 10, True, "Produccion"),
+        catalog.Node(
+            751, 100, catalog.MENU_GUI, 10, True, "Ordenes", 463, "TFrmOrders", None
+        ),
+        catalog.Node(
+            179, 100, catalog.MENU_GUI, 20, False, "Heredadas", 463, "TFrmOrders", None
+        ),
+        catalog.Node(900, None, 7, 30, True, "Lote", 463, "TFrmLotRecord", None),
+    )
+
+    form = catalog.form_view(nodes, 463)
+
+    assert set(form["nodes"]) == {751, 179, 900}
+    references = {item["guinode"]: item for item in form["references"]}
+    assert references[751]["active"] is True
+    assert references[751]["gui"] == 1
+    assert references[179]["active"] is False
+    assert references[179]["gui"] == 1
+    assert references[900]["active"] is True
+    assert references[900]["gui"] == 7
+    listed = catalog.menu_page(nodes, 1, 200)["items"]
+    assert [item["guinode"] for item in listed] == [100, 751]
+
+
+def test_cycle_paths_are_deterministic_regardless_of_input_order():
+    first = catalog.Node(1, 2, catalog.MENU_GUI, 10, True, "A")
+    second = catalog.Node(2, 1, catalog.MENU_GUI, 20, True, "B")
+
+    forward = catalog.menu_page((first, second), 1, 10)["items"]
+    backward = catalog.menu_page((second, first), 1, 10)["items"]
+
+    expected = [(1, ["A"]), (2, ["A", "B"])]
+    assert [(item["guinode"], item["path"]) for item in forward] == [
+        (item["guinode"], item["path"]) for item in backward
+    ]
+    assert [(item["guinode"], item["path"]) for item in forward] == expected

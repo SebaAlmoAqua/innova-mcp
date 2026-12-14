@@ -2,11 +2,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
+import pytest
 from mcp.types import LATEST_PROTOCOL_VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
+REPLY_TIMEOUT = 15
 
 INITIALIZE = {
     "jsonrpc": "2.0",
@@ -33,9 +37,29 @@ def _send(process, message):
     process.stdin.flush()
 
 
-def _reply(process, request_id, budget=25):
+def _readline(process, timeout):
+    if timeout <= 0:
+        raise AssertionError("timed out waiting for server output")
+    result = []
+
+    def read():
+        try:
+            result.append(process.stdout.readline())
+        except (OSError, ValueError):
+            result.append("")
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        raise AssertionError(f"timed out after {timeout:.1f}s waiting for server output")
+    return result[0]
+
+
+def _reply(process, request_id, budget=25, timeout=REPLY_TIMEOUT):
+    deadline = time.monotonic() + timeout
     for _ in range(budget):
-        line = process.stdout.readline()
+        line = _readline(process, deadline - time.monotonic())
         if not line:
             raise AssertionError(f"server closed stdout before replying to {request_id}")
         if not line.strip():
@@ -44,6 +68,54 @@ def _reply(process, request_id, budget=25):
         if message.get("id") == request_id:
             return message
     raise AssertionError(f"no reply to {request_id} within {budget} lines")
+
+
+def _cleanup(process, timeout=2):
+    try:
+        process.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=timeout)
+    stderr = ""
+    try:
+        if process.stderr is not None:
+            stderr = process.stderr.read()
+    except (OSError, ValueError):
+        pass
+    for stream in (process.stdout, process.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+    return stderr
+
+
+def test_reply_timeout_is_bounded_and_process_is_cleaned_up():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(60)"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(AssertionError):
+            _reply(process, 1, timeout=0.5)
+        assert time.monotonic() - started < 5
+    finally:
+        _cleanup(process, timeout=1)
+    assert process.poll() is not None
 
 
 def test_stdio_server_serves_the_demo_catalog():
@@ -74,6 +146,5 @@ def test_stdio_server_serves_the_demo_catalog():
         assert [item["guinode"] for item in payload["items"]] == [820]
         assert payload["items"][0]["path"] == ["Configuración", "Impresoras"]
     finally:
-        process.stdin.close()
-        process.wait(timeout=60)
-        assert process.returncode == 0, process.stderr.read()
+        stderr = _cleanup(process)
+        assert process.returncode == 0, stderr

@@ -121,3 +121,15 @@ def test_unavailable_catalog_returns_a_safe_error():
 
     assert payload["error"] == "catalog_unavailable"
     assert "INNOVA_SERVER" in payload["detail"]
+
+
+def test_demo_catalog_accepts_a_truly_empty_node_tuple():
+    empty = DemoCatalog(())
+
+    menu = counting_call(empty, "menu_list", {})
+    form = counting_call(empty, "form_lookup", {"guiitem": 463})
+
+    assert menu["total"] == 0
+    assert menu["items"] == []
+    assert form["nodes"] == []
+    assert form["fields"] == []

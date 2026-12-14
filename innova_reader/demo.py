@@ -118,7 +118,7 @@ class DemoCatalog:
     """In-memory catalog with the same seam as the read-only adapter."""
 
     def __init__(self, nodes: tuple[Node, ...] | None = None) -> None:
-        self._nodes = nodes or demo_nodes()
+        self._nodes = demo_nodes() if nodes is None else nodes
 
     def menu(self) -> tuple[Node, ...]:
         return self._nodes

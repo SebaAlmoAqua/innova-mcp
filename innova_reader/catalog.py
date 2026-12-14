@@ -116,14 +116,15 @@ def _controls(root: ET.Element) -> list[ET.Element]:
 def _report_field(control: ET.Element) -> ReportField | None:
     field_name: str | None = None
     fmt: str | None = None
-    for element in control.iter():
-        if element is control:
-            continue
+    for element in control:
         name = _name(element).lower()
         if name == "fieldname" and field_name is None:
             field_name = (element.text or "").strip() or None
-        elif name == "formatstring" and fmt is None:
-            fmt = (element.text or "").strip() or None
+        elif name == "cellformat" and fmt is None:
+            for nested in element:
+                if _name(nested).lower() == "formatstring":
+                    fmt = (nested.text or "").strip() or None
+                    break
     if not field_name:
         return None
     return ReportField(control=_name(control), field=field_name, format=fmt)
@@ -190,7 +191,7 @@ def _tree(nodes: Iterable[Node]) -> list[tuple[Node, int, tuple[str, ...]]]:
 
     for node in children.get(None, ()):
         walk(node, 0, ())
-    for node in active:  # cycles and orphaned branches
+    for node in sorted(active, key=lambda item: (item.sequence, item.guinode)):
         walk(node, 0, ())
     return ordered
 
@@ -262,6 +263,7 @@ def form_view(nodes: Iterable[Node], guiitem: int | None) -> dict:
         "guiitem": guiitem,
         "name": None,
         "nodes": [],
+        "references": [],
         "forms": [],
         "fields": [],
         "sql_detected": False,
@@ -270,11 +272,10 @@ def form_view(nodes: Iterable[Node], guiitem: int | None) -> dict:
     if guiitem is None:
         return empty
 
-    matching = [
-        (node, depth, path)
-        for node, depth, path in _tree(nodes)
-        if node.guiitem == guiitem
-    ]
+    matching = sorted(
+        (node for node in nodes if node.guiitem == guiitem),
+        key=lambda node: (node.sequence, node.guinode),
+    )
     if not matching:
         return empty
 
@@ -282,7 +283,7 @@ def form_view(nodes: Iterable[Node], guiitem: int | None) -> dict:
     seen: set[tuple[str, str | None]] = set()
     sql_detected = False
     sql_length = 0
-    for node, _depth, _path in matching:
+    for node in matching:
         layout = parse_layout(node.xmldata)
         sql_detected = sql_detected or layout.sql_detected
         sql_length = max(sql_length, layout.sql_length)
@@ -295,11 +296,24 @@ def form_view(nodes: Iterable[Node], guiitem: int | None) -> dict:
                 {"control": item.control, "field": item.field, "format": item.format}
             )
 
+    references = [
+        {
+            "guinode": node.guinode,
+            "name": node.displayname,
+            "parent": node.parent,
+            "gui": node.gui,
+            "guiitem": node.guiitem,
+            "form": node.controllerextclass,
+            "active": node.active,
+        }
+        for node in matching
+    ]
     return {
         "guiitem": guiitem,
-        "name": matching[0][0].displayname,
-        "nodes": [node.guinode for node, _depth, _path in matching],
-        "forms": sorted({node.controllerextclass for node, _d, _p in matching if node.controllerextclass}),
+        "name": matching[0].displayname,
+        "nodes": [node.guinode for node in matching],
+        "references": references,
+        "forms": sorted({node.controllerextclass for node in matching if node.controllerextclass}),
         "fields": fields,
         "sql_detected": sql_detected,
         "sql_length": sql_length,

@@ -7,12 +7,17 @@ from innova_reader import adapter
 
 
 class FakeCursor:
-    def __init__(self, rows):
+    def __init__(self, rows, connection=None):
         self.rows = rows
+        self.connection = connection
         self.executed = []
+        self.timeouts = []
 
     def execute(self, statement, params=None):
         self.executed.append((statement, params))
+        self.timeouts.append(
+            self.connection.timeout if self.connection is not None else None
+        )
 
     def fetchall(self):
         return self.rows
@@ -20,7 +25,8 @@ class FakeCursor:
 
 class FakeConnection:
     def __init__(self, rows):
-        self.cursor_instance = FakeCursor(rows)
+        self.timeout = None
+        self.cursor_instance = FakeCursor(rows, self)
         self.kwargs = None
 
     def __enter__(self):
@@ -129,3 +135,14 @@ def test_driver_failure_is_reported_without_connection_details(monkeypatch):
     assert "innova-sql" not in message
     assert "operator" not in message
     assert "Error" in message
+
+
+def test_query_timeout_is_set_on_connection_before_execution(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    adapter.SqlCatalog("DRIVER={x};SERVER=s").menu()
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert adapter.QUERY_TIMEOUT != adapter.CONNECTION_TIMEOUT
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]

@@ -69,18 +69,26 @@ The reader links `dbo.base_guinodes` to `dbo.base_guiitems` through
 `guiitem`: nodes `751` and `800` share `guiitem = 463` and open the same form,
 while node `493` carries `285` and stays unrelated. The menu read selects
 `gui = 1` and keeps inactive rows so their flag stays honest, but listings hide
-them. Report fields are read from the serialized `DataRoot/Setup` layout, and
-SQL presence is reported without returning or executing the embedded
-statement. Not every form has a layout, a SQL query or even configuration XML.
+them. A form lookup keeps `nodes` as the list of matching guinode ids and adds
+`references` with per-node `active`, `gui`, `parent`, `form` and `name` flags,
+including inactive nodes and rows outside the main menu category; the menu
+listing itself still shows only active `gui = 1` entries. Report fields are
+read from the serialized `DataRoot/Setup` layout, each control's `CellFormat`
+stays scoped to that control instead of leaking from nested controls, and SQL
+presence is reported without returning or executing the embedded statement.
+Cycle paths are deterministic regardless of input order. Not every form has a
+layout, a SQL query or even configuration XML.
 
 ## Historical mode
 
 Only after approval, install the appropriate SQL Server ODBC driver and
 set `INNOVA_SERVER` locally. The default driver is ODBC Driver 17 for SQL
 Server; use `INNOVA_ODBC_DRIVER` for a supported alternative. Run without
-`--demo` to select the historical adapter. Without a configured server,
-requests return `catalog_unavailable`; the reader never silently falls
-back to synthetic data.
+`--demo` to select the historical adapter. The connection uses a distinct
+login timeout (`CONNECTION_TIMEOUT`) and query timeout (`QUERY_TIMEOUT`); the
+query timeout is applied to the connection before any statement executes.
+Without a configured server, requests return `catalog_unavailable`; the reader
+never silently falls back to synthetic data.
 
 ## Tests
 
@@ -91,11 +99,13 @@ python -B -m pytest -q -p no:cacheprovider
 The suite covers menu paging and ancestry, search by name and form class,
 node activation flags, the `gui = 1` menu restriction, the shared `guiitem`
 `751`/`800` → `463` with `493` → `285` kept apart, folder rows never matching,
-report field and cell-format extraction from the real `DataRoot/Setup` payload
-(direct `<FieldName>` grids included), SQL detection without leakage, the
-adapter's fixed parameterized statements and error mapping via a fake
-`pyodbc`, and an end-to-end stdio handshake (`initialize`, `tools/list`,
-`tools/call`) against `--demo`.
+inactive and non-main form references with per-node flags, nested `CellFormat`
+isolation, deterministic cycle paths, an empty demo catalog, report field
+extraction from the real `DataRoot/Setup` payload (direct `<FieldName>` grids
+included), SQL detection without leakage, the adapter's fixed parameterized
+statements, separate login and query timeouts, and error mapping via a fake
+`pyodbc`, and a bounded end-to-end stdio handshake (`initialize`, `tools/list`,
+`tools/call`) against `--demo` with timed reads and process cleanup.
 
 The tests never open a database connection.
 

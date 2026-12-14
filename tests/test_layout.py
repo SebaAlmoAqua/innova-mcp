@@ -150,3 +150,19 @@ def test_real_payload_never_leaks_the_statement_into_fields():
 
 def test_malformed_payload_yields_no_fields():
     assert catalog.parse_layout("<DataRoot><Setup><GridLayout").fields == ()
+
+
+def test_nested_control_format_does_not_bleed_into_parent_control():
+    layout = catalog.parse_layout(
+        real_payload(
+            '<property name="ItemOuter"><property name="FieldName">TOTAL</property>'
+            '<property name="ItemInner"><property name="FieldName">NRO</property>'
+            '<property name="CellFormat"><property name="FormatString">d</property>'
+            "</property></property></property>"
+        )
+    )
+
+    assert [(field.control, field.field, field.format) for field in layout.fields] == [
+        ("ItemOuter", "TOTAL", None),
+        ("ItemInner", "NRO", "d"),
+    ]

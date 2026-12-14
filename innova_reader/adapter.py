@@ -15,6 +15,7 @@ from .catalog import Node
 DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 CONNECTION_TIMEOUT = 15
+QUERY_TIMEOUT = 30
 
 _SELECT = (
     "SELECT n.guinode, n.parent, n.gui, n.sequence, n.active, n.displayname,"
@@ -77,6 +78,7 @@ class SqlCatalog:
             connection = pyodbc.connect(
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
+            connection.timeout = QUERY_TIMEOUT
             with connection:
                 cursor = connection.cursor()
                 if params:
