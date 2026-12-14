@@ -15,7 +15,7 @@ from pydantic import BeforeValidator
 
 from . import __version__, catalog, cosecha
 from .adapter import CatalogUnavailable, QueryResult, SqlCatalog
-from .catalog import Node
+from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
 
 INSTRUCTIONS = (
@@ -63,6 +63,12 @@ class _Unconfigured:
     def menu(self) -> Sequence[Node]:
         raise CatalogUnavailable(self._detail)
 
+    def menu_index(self) -> Sequence[Node]:
+        raise CatalogUnavailable(self._detail)
+
+    def item_xml(self, guiitems: Sequence[int]) -> dict[int, str | None]:
+        raise CatalogUnavailable(self._detail)
+
     def form(self, guiitem: int | None) -> Sequence[Node]:
         raise CatalogUnavailable(self._detail)
 
@@ -83,17 +89,42 @@ def build_server(source: Source) -> MCPServer:
         except CatalogUnavailable as exc:
             return {"error": "catalog_unavailable", "detail": str(exc)}
 
+    def menu_source() -> tuple[Sequence[Node], XmlLoader | None]:
+        menu_index = getattr(source, "menu_index", None)
+        item_xml = getattr(source, "item_xml", None)
+        if callable(menu_index) and callable(item_xml):
+            return menu_index(), item_xml
+        return source.menu(), None
+
+    def index_nodes() -> Sequence[Node]:
+        menu_index = getattr(source, "menu_index", None)
+        if callable(menu_index):
+            return menu_index()
+        return source.menu()
+
     @server.tool(
         description="Page the active Innova menu tree in display order, with depth and ancestry path."
     )
     def menu_list(page: int = 1, page_size: int = 25) -> dict:
-        return safe(lambda: catalog.menu_page(source.menu(), page, page_size))
+        def action() -> dict:
+            nodes, xml_loader = menu_source()
+            return catalog.menu_page(
+                nodes, page, page_size, xml_loader=xml_loader
+            )
+
+        return safe(action)
 
     @server.tool(
         description="Search active Innova menu nodes by display name or form class."
     )
     def menu_search(query: str, page: int = 1, page_size: int = 25) -> dict:
-        return safe(lambda: catalog.menu_search(source.menu(), query, page, page_size))
+        def action() -> dict:
+            nodes, xml_loader = menu_source()
+            return catalog.menu_search(
+                nodes, query, page, page_size, xml_loader=xml_loader
+            )
+
+        return safe(action)
 
     @server.tool(
         description=(
@@ -111,7 +142,7 @@ def build_server(source: Source) -> MCPServer:
                         "error": "invalid_request",
                         "detail": "provide guiitem or guinode",
                     }
-                nodes = [n for n in source.menu() if n.guinode == guinode and n.active]
+                nodes = [n for n in index_nodes() if n.guinode == guinode and n.active]
                 if not nodes:
                     return {
                         "error": "not_found",

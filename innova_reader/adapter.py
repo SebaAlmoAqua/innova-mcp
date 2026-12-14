@@ -69,9 +69,17 @@ _SELECT = (
     " FROM dbo.base_guinodes AS n"
     " LEFT JOIN dbo.base_guiitems AS i ON i.guiitem = n.guiitem"
 )
+_SELECT_INDEX = (
+    "SELECT n.guinode, n.parent, n.gui, n.sequence, n.active, n.displayname,"
+    " n.guiitem, i.controllerextclass"
+    " FROM dbo.base_guinodes AS n"
+    " LEFT JOIN dbo.base_guiitems AS i ON i.guiitem = n.guiitem"
+)
 _ORDER = " ORDER BY n.parent, n.sequence, n.guinode"
 _MENU = _SELECT + " WHERE n.gui = 1" + _ORDER
+_MENU_INDEX = _SELECT_INDEX + " WHERE n.gui = 1" + _ORDER
 _FORM = _SELECT + " WHERE n.guiitem = ? AND n.guiitem IS NOT NULL" + _ORDER
+_XML_CHUNK_SIZE = 200
 
 
 class CatalogUnavailable(RuntimeError):
@@ -100,7 +108,7 @@ def _node(row: Sequence[Any]) -> Node:
         displayname=(row[5] or "").strip(),
         guiitem=int(row[6]) if row[6] is not None else None,
         controllerextclass=row[7] or None,
-        xmldata=row[8],
+        xmldata=row[8] if len(row) > 8 else None,
     )
 
 
@@ -149,6 +157,51 @@ class SqlCatalog:
         parameterized LIKE query when the tree outgrows a single read.
         """
         return self._fetch(_MENU)
+
+    def menu_index(self) -> list[Node]:
+        """Menu rows without XML payloads for narrow navigation reads."""
+        return self._fetch(_MENU_INDEX)
+
+    def item_xml(self, guiitems: Sequence[int | None]) -> dict[int, str | None]:
+        """Fetch stored XML only for the requested form item ids."""
+        ordered: list[int] = []
+        for item in guiitems:
+            if item is None:
+                continue
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError("guiitems must contain integer ids or None")
+            ordered.append(item)
+        unique = list(dict.fromkeys(ordered))
+        if not unique:
+            return {}
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        result: dict[int, str | None] = {}
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                for start in range(0, len(unique), _XML_CHUNK_SIZE):
+                    chunk = unique[start : start + _XML_CHUNK_SIZE]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    statement = (
+                        "SELECT i.guiitem, i.xmldata FROM dbo.base_guiitems AS i"
+                        f" WHERE i.guiitem IN ({placeholders})"
+                    )
+                    cursor.execute(statement, list(chunk))
+                    for row in cursor.fetchall():
+                        result[int(row[0])] = row[1]
+            return result
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server name.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
 
     def form(self, guiitem: int | None) -> list[Node]:
         """Every menu node sharing one form item; folders have no ``guiitem``."""

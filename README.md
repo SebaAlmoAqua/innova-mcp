@@ -107,6 +107,14 @@ presence is reported without returning or executing the embedded statement.
 Cycle paths are deterministic regardless of input order. Not every form has a
 layout, a SQL query or even configuration XML.
 
+Menu paging and search use a two-stage read for fast navigation. The adapter
+first loads a narrow menu index without XML payloads, slices the visible page
+in memory, and only then fetches stored XML for the page's unique non-null
+`guiitem` values in bounded parameterized chunks. Off-page XML is never read or
+parsed, folder-only or empty pages skip the XML query entirely, and there is no
+cross-call cache: every request reflects live catalog state. The resulting
+`menu_list` and `menu_search` payloads are identical to the single-stage read.
+
 ## Cosecha definition inspection
 
 `cosecha_definition` only reads historical form item `285` through

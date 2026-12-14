@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import html
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -481,3 +482,144 @@ def test_cosecha_run_maps_catalog_unavailable_safely(monkeypatch):
         "error": "catalog_unavailable",
         "detail": "Historical Cosecha execution is unavailable in demo mode",
     }
+
+
+class TwoStageCatalog:
+    """Source exposing the narrow index and page-scoped XML seam."""
+
+    def __init__(self, nodes=None):
+        self.nodes = tuple(demo_nodes() if nodes is None else nodes)
+        self.menu_calls = 0
+        self.menu_index_calls = 0
+        self.item_xml_calls = []
+        self.form_calls = []
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.nodes
+
+    def menu_index(self):
+        self.menu_index_calls += 1
+        return tuple(replace(node, xmldata=None) for node in self.nodes)
+
+    def item_xml(self, guiitems):
+        self.item_xml_calls.append(tuple(guiitems))
+        payloads = {}
+        for node in self.nodes:
+            if node.guiitem is not None:
+                payloads.setdefault(node.guiitem, node.xmldata)
+        return {item: payloads[item] for item in guiitems if item in payloads}
+
+    def form(self, guiitem):
+        self.form_calls.append(guiitem)
+        return tuple(node for node in self.nodes if node.guiitem == guiitem)
+
+
+def test_menu_list_uses_two_stage_read_without_loading_the_full_menu():
+    source = TwoStageCatalog()
+
+    payload = counting_call(source, "menu_list", {"page": 1, "page_size": 2})
+
+    assert payload == counting_call(
+        CountingCatalog(), "menu_list", {"page": 1, "page_size": 2}
+    )
+    assert source.menu_calls == 0
+    assert source.menu_index_calls == 1
+    assert source.item_xml_calls == [(463,)]
+
+
+def test_menu_search_uses_two_stage_read_and_matches_single_stage_payload():
+    source = TwoStageCatalog()
+
+    payload = counting_call(
+        source, "menu_search", {"query": "producción", "page": 1, "page_size": 25}
+    )
+
+    assert payload == counting_call(
+        CountingCatalog(),
+        "menu_search",
+        {"query": "producción", "page": 1, "page_size": 25},
+    )
+    assert source.menu_calls == 0
+    assert source.menu_index_calls == 1
+    assert source.item_xml_calls == [(463,)]
+
+
+def test_form_lookup_guinode_reads_narrow_index_without_menu_xml():
+    source = TwoStageCatalog()
+
+    payload = counting_call(source, "form_lookup", {"guinode": 751})
+
+    assert payload["nodes"] == [751, 800]
+    assert source.menu_calls == 0
+    assert source.menu_index_calls == 1
+    assert source.item_xml_calls == []
+    assert source.form_calls == [463]
+
+
+def test_two_stage_server_reads_live_source_without_cross_call_caching():
+    source = TwoStageCatalog()
+    first = counting_call(source, "menu_search", {"query": "Nueva"})
+    assert first["total"] == 0
+    assert source.item_xml_calls == []
+
+    source.nodes = (
+        Node(
+            1,
+            None,
+            catalog.MENU_GUI,
+            10,
+            True,
+            "Nueva Estación",
+            700,
+            "TFrmNew",
+            "<DataRoot><Sql>SELECT 1</Sql></DataRoot>",
+        ),
+    )
+    second = counting_call(source, "menu_search", {"query": "Nueva"})
+
+    assert [item["name"] for item in second["items"]] == ["Nueva Estación"]
+    assert second["items"][0]["sql_detected"] is True
+    assert source.menu_calls == 0
+    assert source.menu_index_calls == 2
+    assert source.item_xml_calls == [(700,)]
+
+    source.nodes = (
+        Node(
+            1,
+            None,
+            catalog.MENU_GUI,
+            10,
+            True,
+            "Nueva Estación",
+            700,
+            "TFrmNew",
+            None,
+        ),
+    )
+    third = counting_call(source, "menu_search", {"query": "Nueva"})
+
+    assert third["items"][0]["sql_detected"] is False
+    assert source.item_xml_calls == [(700,), (700,)]
+
+
+def test_minimal_source_without_two_stage_seam_falls_back_to_menu():
+    source = CountingCatalog()
+
+    payload = counting_call(source, "menu_list", {"page": 1, "page_size": 2})
+
+    assert payload == call("menu_list", {"page": 1, "page_size": 2})
+    assert source.menu_calls == 1
+
+
+def test_unconfigured_source_exposes_two_stage_methods_as_catalog_unavailable():
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    with pytest.raises(CatalogUnavailable):
+        source.menu_index()
+    with pytest.raises(CatalogUnavailable):
+        source.item_xml([463])
+
+    payload = counting_call(source, "menu_list", {})
+    assert payload["error"] == "catalog_unavailable"

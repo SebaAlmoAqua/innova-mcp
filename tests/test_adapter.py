@@ -298,3 +298,127 @@ def test_demo_catalog_refuses_historical_execution():
     assert str(caught.value) == (
         "Historical Cosecha execution is unavailable in demo mode"
     )
+
+
+def test_menu_index_projects_metadata_without_loading_xml(monkeypatch):
+    rows = [
+        (751, 100, 1, 10, 1, "Órdenes de Producción", 463, "TFrmProductionOrders"),
+        (179, 100, 1, 20, 0, "Órdenes heredadas", 470, "TFrmOldOrders"),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    nodes = adapter.SqlCatalog("DRIVER={x};SERVER=s").menu_index()
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT n.guinode")
+    assert "base_guinodes" in statement
+    assert "LEFT JOIN dbo.base_guiitems" in statement
+    assert "i.controllerextclass" in statement
+    assert "i.xmldata" not in statement
+    assert "n.gui = 1" in statement
+    assert "n.active = 1" not in statement
+    assert params is None
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert [node.guinode for node in nodes] == [751, 179]
+    assert nodes[0].guiitem == 463
+    assert nodes[0].controllerextclass == "TFrmProductionOrders"
+    assert nodes[0].xmldata is None
+    assert nodes[1].active is False
+
+
+def test_menu_index_failure_is_redacted(monkeypatch):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT n.guinode FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").menu_index()
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message
+
+
+def test_item_xml_empty_request_skips_the_database(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    assert catalog.item_xml([]) == {}
+    assert catalog.item_xml([None, None]) == {}
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_item_xml_deduplicates_ids_with_parameterized_placeholders(monkeypatch):
+    rows = [(463, "<payload-463/>"), (285, None)]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+
+    xml = adapter.SqlCatalog("DRIVER={x};SERVER=s").item_xml([463, 285, 463])
+
+    assert xml == {463: "<payload-463/>", 285: None}
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    assert len(connection.cursor_instance.executed) == 1
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith(
+        "SELECT i.guiitem, i.xmldata FROM dbo.base_guiitems AS i"
+    )
+    assert "WHERE i.guiitem IN (?, ?)" in statement
+    assert statement.count("?") == 2
+    assert "463" not in statement and "285" not in statement
+    assert params == [463, 285]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+
+
+def test_item_xml_rejects_boolean_identifiers(monkeypatch):
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").item_xml([True])
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_item_xml_chunks_large_requests_below_parameter_limit(monkeypatch):
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    ids = list(range(1, 206))
+
+    assert adapter.SqlCatalog("DRIVER={x};SERVER=s").item_xml(ids) == {}
+
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 2
+    first_statement, first_params = executed[0]
+    second_statement, second_params = executed[1]
+    assert first_params == ids[:200]
+    assert second_params == ids[200:]
+    assert first_statement.count("?") == 200
+    assert second_statement.count("?") == 5
+    assert connection.cursor_instance.timeouts == [
+        adapter.QUERY_TIMEOUT,
+        adapter.QUERY_TIMEOUT,
+    ]
+
+
+def test_item_xml_failure_is_redacted(monkeypatch):
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT i.xmldata FROM [innova-sql] login failed for domain\\operator",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").item_xml([463])
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "innova-sql" not in message
+    assert "operator" not in message

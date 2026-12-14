@@ -9,9 +9,11 @@ Values are invented; no production data is embedded here.
 from __future__ import annotations
 
 import html
+from dataclasses import replace
+from typing import Sequence
 
 from .adapter import CatalogUnavailable, QueryResult
-from .catalog import MENU_GUI, Node
+from .catalog import MENU_GUI, Node, parse_layout
 
 
 def _layout(
@@ -115,6 +117,12 @@ def demo_nodes() -> tuple[Node, ...]:
     )
 
 
+def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
+    if not xmldata or not xmldata.strip():
+        return (False, False)
+    return (parse_layout(xmldata).sql_detected, True)
+
+
 class DemoCatalog:
     """In-memory catalog with the same seam as the read-only adapter."""
 
@@ -123,6 +131,33 @@ class DemoCatalog:
 
     def menu(self) -> tuple[Node, ...]:
         return self._nodes
+
+    def menu_index(self) -> tuple[Node, ...]:
+        return tuple(replace(node, xmldata=None) for node in self._nodes)
+
+    def item_xml(self, guiitems: Sequence[int | None]) -> dict[int, str | None]:
+        ordered: list[int] = []
+        for item in guiitems:
+            if item is None:
+                continue
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError("guiitems must contain integer ids or None")
+            ordered.append(item)
+        requested = list(dict.fromkeys(ordered))
+        result: dict[int, str | None] = {}
+        for guiitem in requested:
+            candidates = [node for node in self._nodes if node.guiitem == guiitem]
+            if not candidates:
+                continue
+            best = candidates[0]
+            best_score = _payload_score(best.xmldata)
+            for node in candidates[1:]:
+                score = _payload_score(node.xmldata)
+                if score > best_score:
+                    best = node
+                    best_score = score
+            result[guiitem] = best.xmldata
+        return result
 
     def form(self, guiitem: int | None) -> tuple[Node, ...]:
         if guiitem is None:

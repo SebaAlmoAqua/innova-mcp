@@ -17,7 +17,7 @@ from __future__ import annotations
 import html
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable, Mapping, Sequence
 
 MAX_PAGE_SIZE = 200
 MENU_GUI = 1
@@ -196,8 +196,11 @@ def _tree(nodes: Iterable[Node]) -> list[tuple[Node, int, tuple[str, ...]]]:
     return ordered
 
 
-def _entry(node: Node, depth: int, path: tuple[str, ...]) -> dict:
-    layout = parse_layout(node.xmldata)
+XmlLoader = Callable[[Sequence[int]], Mapping[int, str | None]]
+
+
+def _entry(node: Node, depth: int, path: tuple[str, ...], xmldata: str | None) -> dict:
+    layout = parse_layout(xmldata)
     return {
         "guinode": node.guinode,
         "name": node.displayname,
@@ -218,38 +221,81 @@ def _as_int(value: object, default: int) -> int:
         return default
 
 
-def _page(entries: list[dict], page: int, page_size: int) -> dict:
+def _visible_entries(
+    visible: list[tuple[Node, int, tuple[str, ...]]],
+    xml_loader: XmlLoader | None,
+) -> list[dict]:
+    if xml_loader is None:
+        return [
+            _entry(node, depth, path, node.xmldata)
+            for node, depth, path in visible
+        ]
+    guiitems = tuple(
+        dict.fromkeys(
+            node.guiitem for node, _, _ in visible if node.guiitem is not None
+        )
+    )
+    xml_by_item = xml_loader(guiitems) if guiitems else {}
+    return [
+        _entry(
+            node,
+            depth,
+            path,
+            xml_by_item.get(node.guiitem) if node.guiitem is not None else None,
+        )
+        for node, depth, path in visible
+    ]
+
+
+def _page(
+    tree: list[tuple[Node, int, tuple[str, ...]]],
+    page: int,
+    page_size: int,
+    xml_loader: XmlLoader | None,
+) -> dict:
     page = max(1, _as_int(page, 1))
     page_size = min(MAX_PAGE_SIZE, max(1, _as_int(page_size, 25)))
     start = (page - 1) * page_size
+    total = len(tree)
+    visible = tree[start : start + page_size]
     return {
         "page": page,
         "page_size": page_size,
-        "total": len(entries),
-        "items": entries[start : start + page_size],
-        "has_more": start + page_size < len(entries),
+        "total": total,
+        "items": _visible_entries(visible, xml_loader),
+        "has_more": start + page_size < total,
     }
 
 
-def menu_page(nodes: Iterable[Node], page: int = 1, page_size: int = 25) -> dict:
+def menu_page(
+    nodes: Iterable[Node],
+    page: int = 1,
+    page_size: int = 25,
+    *,
+    xml_loader: XmlLoader | None = None,
+) -> dict:
     """Page the active menu tree in display order, carrying ancestry."""
-    entries = [_entry(node, depth, path) for node, depth, path in _tree(nodes)]
-    return _page(entries, page, page_size)
+    return _page(_tree(nodes), page, page_size, xml_loader)
 
 
 def menu_search(
-    nodes: Iterable[Node], query: str, page: int = 1, page_size: int = 25
+    nodes: Iterable[Node],
+    query: str,
+    page: int = 1,
+    page_size: int = 25,
+    *,
+    xml_loader: XmlLoader | None = None,
 ) -> dict:
     """Search active nodes by display name or form class, in display order."""
     needle = str(query or "").strip().casefold()
-    entries = [
-        _entry(node, depth, path)
-        for node, depth, path in _tree(nodes)
+    matching = [
+        entry
+        for entry in _tree(nodes)
         if not needle
-        or needle in node.displayname.casefold()
-        or needle in (node.controllerextclass or "").casefold()
+        or needle in entry[0].displayname.casefold()
+        or needle in (entry[0].controllerextclass or "").casefold()
     ]
-    return _page(entries, page, page_size)
+    return _page(matching, page, page_size, xml_loader)
 
 
 def form_view(nodes: Iterable[Node], guiitem: int | None) -> dict:

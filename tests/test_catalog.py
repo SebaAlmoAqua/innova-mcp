@@ -1,5 +1,8 @@
+from dataclasses import replace
+
 from innova_reader import catalog
-from innova_reader.demo import demo_nodes
+from innova_reader.catalog import MENU_GUI, Node
+from innova_reader.demo import DemoCatalog, demo_nodes
 
 
 def test_menu_page_reports_total_and_ancestry():
@@ -149,3 +152,140 @@ def test_cycle_paths_are_deterministic_regardless_of_input_order():
         (item["guinode"], item["path"]) for item in backward
     ]
     assert [(item["guinode"], item["path"]) for item in forward] == expected
+
+
+SQL_XML = "<DataRoot><Sql>SELECT 1</Sql></DataRoot>"
+PLAIN_XML = "<DataRoot/>"
+
+
+def _parity_nodes():
+    return (
+        Node(1, None, MENU_GUI, 10, True, "Root"),
+        Node(2, 1, MENU_GUI, 10, True, "Alpha", 101, "TFrmAlpha", SQL_XML),
+        Node(3, 1, MENU_GUI, 20, True, "Beta", 202, "TFrmBeta", PLAIN_XML),
+        Node(4, 1, MENU_GUI, 30, True, "Shared Alpha", 101, "TFrmAlpha", SQL_XML),
+        Node(5, 1, MENU_GUI, 40, True, "Folder Only"),
+        Node(6, 1, MENU_GUI, 50, False, "Inactive", 303, "TFrmInactive", PLAIN_XML),
+    )
+
+
+def _two_stage(nodes):
+    index = tuple(replace(node, xmldata=None) for node in nodes)
+    payloads = {}
+    for node in nodes:
+        if node.guiitem is not None:
+            payloads.setdefault(node.guiitem, node.xmldata)
+
+    def loader(guiitems):
+        return {item: payloads[item] for item in guiitems if item in payloads}
+
+    return index, loader
+
+
+def test_two_stage_menu_page_matches_single_stage_exactly():
+    nodes = _parity_nodes()
+    index, loader = _two_stage(nodes)
+
+    for page, size in ((1, 2), (2, 2), (1, 4), (3, 2), (1, 200)):
+        assert catalog.menu_page(
+            index, page, size, xml_loader=loader
+        ) == catalog.menu_page(nodes, page, size)
+
+    for query in ("", "alpha", "TFrmBeta", "folder", "missing"):
+        for page, size in ((1, 2), (1, 200)):
+            assert catalog.menu_search(
+                index, query, page, size, xml_loader=loader
+            ) == catalog.menu_search(nodes, query, page, size)
+
+
+def test_two_stage_menu_page_loads_only_visible_unique_guiitems():
+    nodes = _parity_nodes()
+    index, _ = _two_stage(nodes)
+    calls = []
+
+    def loader(guiitems):
+        calls.append(tuple(guiitems))
+        return {}
+
+    first = catalog.menu_page(index, 1, 2, xml_loader=loader)
+    assert [item["guinode"] for item in first["items"]] == [1, 2]
+    assert calls == [(101,)]
+
+    calls.clear()
+    catalog.menu_page(index, 2, 2, xml_loader=loader)
+    assert calls == [(202, 101)]
+
+    calls.clear()
+    catalog.menu_page(index, 1, 4, xml_loader=loader)
+    assert calls == [(101, 202)]
+
+
+def test_two_stage_menu_page_skips_loader_for_empty_or_folder_only_pages():
+    nodes = _parity_nodes()
+    index, _ = _two_stage(nodes)
+    calls = []
+
+    def loader(guiitems):
+        calls.append(tuple(guiitems))
+        return {}
+
+    catalog.menu_page(index, 1, 1, xml_loader=loader)
+    catalog.menu_page(index, 5, 2, xml_loader=loader)
+    catalog.menu_page((), 1, 10, xml_loader=loader)
+    folder_only = (Node(9, None, MENU_GUI, 10, True, "Solo carpeta"),)
+    catalog.menu_page(folder_only, 1, 10, xml_loader=loader)
+    catalog.menu_search(index, "Folder", 1, 10, xml_loader=loader)
+    catalog.menu_search(index, "missing", 1, 10, xml_loader=loader)
+
+    assert calls == []
+
+
+def test_two_stage_menu_page_hydrates_visible_entries_from_loader():
+    index = (
+        Node(2, None, MENU_GUI, 10, True, "Alpha", 101, "TFrmAlpha", None),
+    )
+
+    page = catalog.menu_page(
+        index, 1, 10, xml_loader=lambda _items: {101: SQL_XML}
+    )
+
+    assert page["items"][0]["sql_detected"] is True
+    assert page["items"][0]["form"] == "TFrmAlpha"
+
+
+def test_demo_catalog_two_stage_reads_match_single_stage_menu():
+    demo = DemoCatalog()
+
+    for page, size in ((1, 4), (2, 4), (3, 4)):
+        assert catalog.menu_page(
+            demo.menu_index(), page, size, xml_loader=demo.item_xml
+        ) == catalog.menu_page(demo.menu(), page, size)
+
+    for query in ("", "producción", "Impresoras", "TFrmCosecha"):
+        assert catalog.menu_search(
+            demo.menu_index(), query, 1, 200, xml_loader=demo.item_xml
+        ) == catalog.menu_search(demo.menu(), query, 1, 200)
+
+
+def test_demo_catalog_menu_index_omits_xml_and_item_xml_prefers_sql_payload():
+    nodes = (
+        Node(1, None, MENU_GUI, 10, True, "Root"),
+        Node(
+            2, 1, MENU_GUI, 10, True, "Shared Empty", 463, "TFrmOrders", None
+        ),
+        Node(
+            3, 1, MENU_GUI, 20, True, "Shared Plain", 463, "TFrmOrders", PLAIN_XML
+        ),
+        Node(
+            4, 1, MENU_GUI, 30, True, "Shared Sql", 463, "TFrmOrders", SQL_XML
+        ),
+        Node(5, 1, MENU_GUI, 40, True, "Other", 285, "TFrmOther", PLAIN_XML),
+    )
+    demo = DemoCatalog(nodes)
+
+    index = demo.menu_index()
+    assert all(node.xmldata is None for node in index)
+    assert [node.guinode for node in index] == [1, 2, 3, 4, 5]
+
+    assert demo.item_xml([463, 285, 463]) == {463: SQL_XML, 285: PLAIN_XML}
+    assert demo.item_xml([]) == {}
