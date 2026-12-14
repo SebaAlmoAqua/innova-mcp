@@ -1,0 +1,238 @@
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from mcp.types import LATEST_PROTOCOL_VERSION
+
+ROOT = Path(__file__).resolve().parent.parent
+REPLY_TIMEOUT = 15
+
+INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": LATEST_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "innova-reader-tests", "version": "0"},
+    },
+}
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+LIST_TOOLS = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+SEARCH = {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {"name": "menu_search", "arguments": {"query": "Impresoras"}},
+}
+COSECHA = {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {"name": "cosecha_definition", "arguments": {}},
+}
+COSECHA_RUN = {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+        "name": "cosecha_run",
+        "arguments": {"start": "2026-11-24T01:00", "end": "2026-11-24T02:00"},
+    },
+}
+SQL_TABLES = {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_tables",
+        "arguments": {"query": "demo", "page": 1, "page_size": 2},
+    },
+}
+SQL_COLUMNS = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_columns",
+        "arguments": {"table": "demo_lots", "page": 1, "page_size": 2},
+    },
+}
+SQL_COUNT = {
+    "jsonrpc": "2.0",
+    "id": 8,
+    "method": "tools/call",
+    "params": {
+        "name": "sql_count",
+        "arguments": {"table": "demo_lots"},
+    },
+}
+
+
+def _send(process, message):
+    process.stdin.write(json.dumps(message) + "\n")
+    process.stdin.flush()
+
+
+def _readline(process, timeout):
+    if timeout <= 0:
+        raise AssertionError("timed out waiting for server output")
+    result = []
+
+    def read():
+        try:
+            result.append(process.stdout.readline())
+        except (OSError, ValueError):
+            result.append("")
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        raise AssertionError(f"timed out after {timeout:.1f}s waiting for server output")
+    return result[0]
+
+
+def _reply(process, request_id, budget=25, timeout=REPLY_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    for _ in range(budget):
+        line = _readline(process, deadline - time.monotonic())
+        if not line:
+            raise AssertionError(f"server closed stdout before replying to {request_id}")
+        if not line.strip():
+            continue
+        message = json.loads(line)
+        if message.get("id") == request_id:
+            return message
+    raise AssertionError(f"no reply to {request_id} within {budget} lines")
+
+
+def _cleanup(process, timeout=2):
+    try:
+        process.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=timeout)
+    stderr = ""
+    try:
+        if process.stderr is not None:
+            stderr = process.stderr.read()
+    except (OSError, ValueError):
+        pass
+    for stream in (process.stdout, process.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+    return stderr
+
+
+def test_reply_timeout_is_bounded_and_process_is_cleaned_up():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(60)"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(AssertionError):
+            _reply(process, 1, timeout=0.5)
+        assert time.monotonic() - started < 5
+    finally:
+        _cleanup(process, timeout=1)
+    assert process.poll() is not None
+
+
+def test_stdio_server_serves_the_demo_catalog():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    env.pop("INNOVA_SERVER", None)
+    env.pop("INNOVA_COSECHA_RUN", None)
+    env.pop("INNOVA_COSECHA_REVEAL_SQL", None)
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-m", "innova_reader", "--demo"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        _send(process, INITIALIZE)
+        assert _reply(process, 1)["result"]["serverInfo"]["name"] == "innova-reader"
+        _send(process, INITIALIZED)
+
+        _send(process, LIST_TOOLS)
+        tools = _reply(process, 2)["result"]["tools"]
+        assert {tool["name"] for tool in tools} == {
+            "menu_list",
+            "menu_search",
+            "form_lookup",
+            "cosecha_definition",
+            "cosecha_run",
+            "sql_tables",
+            "sql_columns",
+            "sql_count",
+        }
+
+        _send(process, SEARCH)
+        payload = json.loads(_reply(process, 3)["result"]["content"][0]["text"])
+        assert [item["guinode"] for item in payload["items"]] == [820]
+        assert payload["items"][0]["path"] == ["Configuración", "Impresoras"]
+
+        _send(process, COSECHA)
+        payload = json.loads(_reply(process, 4)["result"]["content"][0]["text"])
+        assert payload["error"] == "malformed_definition"
+
+        _send(process, COSECHA_RUN)
+        payload = json.loads(_reply(process, 5)["result"]["content"][0]["text"])
+        assert payload["error"] == "execution_disabled"
+        assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
+
+        _send(process, SQL_TABLES)
+        payload = json.loads(_reply(process, 6)["result"]["content"][0]["text"])
+        assert [item["full_name"] for item in payload["items"]] == [
+            "dbo.demo_lots",
+            "dbo.demo_orders",
+        ]
+        assert payload["returned"] == 2
+        assert payload["has_more"] is True
+
+        _send(process, SQL_COLUMNS)
+        payload = json.loads(_reply(process, 7)["result"]["content"][0]["text"])
+        assert payload["full_name"] == "dbo.demo_lots"
+        assert payload["total"] == 4
+        assert [column["name"] for column in payload["columns"]] == [
+            "lot",
+            "regtime",
+        ]
+        assert payload["has_more"] is True
+
+        _send(process, SQL_COUNT)
+        payload = json.loads(_reply(process, 8)["result"]["content"][0]["text"])
+        assert payload["full_name"] == "dbo.demo_lots"
+        assert payload["approximate"] is True
+        assert payload["source"] == "sys.partitions"
+        assert payload["approx_rows"] > 0
+    finally:
+        stderr = _cleanup(process)
+        assert process.returncode == 0, stderr
