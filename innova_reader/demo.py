@@ -491,6 +491,16 @@ def _lot_sort_key(record: LotRecord):
     )
 
 
+def _demo_positive_ids(values: Sequence[int]) -> set[int]:
+    wanted: set[int] = set()
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("lot ids must contain integers")
+        if value > 0:
+            wanted.add(value)
+    return wanted
+
+
 def _layout(
     items: tuple[tuple[str, str, str | None], ...], sql: str | None = None
 ) -> str:
@@ -789,6 +799,31 @@ class DemoCatalog:
         visible = matches[start : start + request.page_size]
         has_more = start + len(visible) < len(matches)
         return visible, has_more
+
+    def lots_by_ids(self, lot_ids: Sequence[int]) -> list[LotRecord]:
+        wanted = _demo_positive_ids(lot_ids)
+        return [lot for lot in _DEMO_LOTS if lot.lot in wanted]
+
+    def orders_by_source_lots(
+        self, lot_ids: Sequence[int]
+    ) -> list[dict[str, Any]]:
+        wanted = _demo_positive_ids(lot_ids)
+        rows: list[dict[str, Any]] = []
+        for order in _DEMO_ORDERS:
+            for line in order.lines:
+                if line.sourcelot not in wanted:
+                    continue
+                rows.append(
+                    {
+                        "sourcelot": line.sourcelot,
+                        "order": order.order,
+                        "order_code": order.code,
+                        "amount": line.amount,
+                        "curamount": line.curamount,
+                        "pndamount": line.pndamount,
+                    }
+                )
+        return rows
 
     def sql_tables(
         self,

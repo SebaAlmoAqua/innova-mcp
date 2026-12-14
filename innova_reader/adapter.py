@@ -100,6 +100,7 @@ _MENU_INDEX = _SELECT_INDEX + " WHERE n.gui = 1" + _ORDER
 _FORM = _SELECT + " WHERE n.guiitem = ? AND n.guiitem IS NOT NULL" + _ORDER
 _XML_CHUNK_SIZE = 200
 _LOOKUP_CHUNK_SIZE = 200
+MAX_ORDER_LINE_ROWS = 2000
 
 _MATERIAL_SELECT = (
     "SELECT m.material, m.code, m.name, m.shname, m.extcode, m.active,"
@@ -151,10 +152,35 @@ _LOT_SELECT = (
 _LOT_ORDER = (
     " ORDER BY l.created DESC, l.lot DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
 )
+def _source_lot_orders_select(limit: int) -> str:
+    return (
+        f"SELECT TOP ({limit}) ol.sourcelot, ol.[order], o.code,"
+        " ol.amount, ol.curamount, ol.pndamount"
+        " FROM dbo.proc_orderl AS ol"
+        " INNER JOIN dbo.proc_orders AS o ON o.[order] = ol.[order]"
+    )
+
+
+_SOURCE_LOT_ORDERS_ORDER = " ORDER BY ol.sourcelot, o.[order], ol.sequence"
 
 
 class CatalogUnavailable(RuntimeError):
     """Raised when the read-only catalog cannot be reached or queried."""
+
+
+class OrderLineLimitError(RuntimeError):
+    """Raised when source-lot order lines exceed the bounded row cap."""
+
+    code = "order_line_limit"
+
+    def __init__(self, detail: str | None = None) -> None:
+        super().__init__(
+            detail
+            or (
+                f"Order lines for source lots exceed the {MAX_ORDER_LINE_ROWS}-row"
+                " cap; narrow the date or lot filters and retry."
+            )
+        )
 
 
 def connection_string() -> str | None:
@@ -192,6 +218,16 @@ def _chunks(values: Sequence[Any], size: int) -> list[list[Any]]:
         list(values[start : start + size])
         for start in range(0, len(values), size)
     ]
+
+
+def _unique_positive_ids(values: Sequence[int]) -> list[int]:
+    ordered: list[int] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("lot ids must contain integers")
+        if value > 0:
+            ordered.append(value)
+    return list(dict.fromkeys(ordered))
 
 
 def _packaging_line(row: Sequence[Any]) -> PackagingLine:
@@ -731,6 +767,65 @@ class SqlCatalog:
             has_more = len(rows) > request.page_size
             selected = rows[: request.page_size]
             return [_lot_record(row) for row in selected], has_more
+
+        return self._read(action)
+
+    def lots_by_ids(self, lot_ids: Sequence[int]) -> list[LotRecord]:
+        """Fetch matching lot master rows for unique positive lot ids."""
+        ids = _unique_positive_ids(lot_ids)
+        if not ids:
+            return []
+
+        def action(cursor: Any) -> list[LotRecord]:
+            records: list[LotRecord] = []
+            for chunk in _chunks(ids, _LOOKUP_CHUNK_SIZE):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor.execute(
+                    _LOT_SELECT
+                    + f" WHERE l.lot IN ({placeholders})"
+                    + " ORDER BY l.lot",
+                    chunk,
+                )
+                records.extend(_lot_record(row) for row in cursor.fetchall())
+            return records
+
+        return self._read(action)
+
+    def orders_by_source_lots(
+        self, lot_ids: Sequence[int]
+    ) -> list[dict[str, Any]]:
+        """Fetch bounded order lines for unique positive source lot ids."""
+        ids = _unique_positive_ids(lot_ids)
+        if not ids:
+            return []
+
+        def action(cursor: Any) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for chunk in _chunks(ids, _LOOKUP_CHUNK_SIZE):
+                limit = MAX_ORDER_LINE_ROWS + 1 - len(rows)
+                if limit < 1:
+                    raise OrderLineLimitError()
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor.execute(
+                    _source_lot_orders_select(limit)
+                    + f" WHERE ol.sourcelot IN ({placeholders})"
+                    + _SOURCE_LOT_ORDERS_ORDER,
+                    chunk,
+                )
+                for row in cursor.fetchmany(limit):
+                    rows.append(
+                        {
+                            "sourcelot": _json_value(row[0]),
+                            "order": _json_value(row[1]),
+                            "order_code": _json_value(row[2]),
+                            "amount": _json_value(row[3]),
+                            "curamount": _json_value(row[4]),
+                            "pndamount": _json_value(row[5]),
+                        }
+                    )
+                if len(rows) > MAX_ORDER_LINE_ROWS:
+                    raise OrderLineLimitError()
+            return rows
 
         return self._read(action)
 

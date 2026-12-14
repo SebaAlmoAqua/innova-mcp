@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from innova_reader import catalog, cosecha, plant_lookups, sql_catalog
+from innova_reader import adapter, catalog, cosecha, plant_lookups, sql_catalog
 from innova_reader.adapter import CatalogUnavailable, QueryResult
 from innova_reader.catalog import Node
 from innova_reader.demo import DemoCatalog, demo_nodes
@@ -64,6 +64,8 @@ def test_lists_only_the_catalog_tools():
         "material_lookup",
         "order_lookup",
         "lot_lookup",
+        "report_analyze",
+        "lot_cross_report",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
@@ -117,6 +119,16 @@ def test_lists_only_the_catalog_tools():
         "active_only",
         "page",
         "page_size",
+    }
+    assert set(tools["report_analyze"].input_schema["properties"]) == {
+        "guiitem",
+        "guinode",
+    }
+    assert set(tools["lot_cross_report"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "lot",
+        "max_rows",
     }
 
 
@@ -1133,3 +1145,462 @@ def test_unconfigured_source_exposes_plant_lookup_methods_as_catalog_unavailable
         payload = counting_call(source, name, arguments)
         assert payload["error"] == "catalog_unavailable"
         assert "INNOVA_SERVER" in payload["detail"]
+
+
+DEMO_REPORT_SQL = "SELECT COD_CLIENTE, NOMBRE FROM CLIENTES WHERE ACTIVO = 1"
+
+
+def test_report_analyze_tool_reads_menu_node_and_guiitem_equivalently():
+    by_guiitem = call("report_analyze", {"guiitem": 9010})
+    by_node = call("report_analyze", {"guinode": 810})
+
+    assert by_guiitem == by_node
+    assert by_guiitem["guiitem"] == 9010
+    assert by_guiitem["nodes"] == [810]
+    assert by_guiitem["statement_kind"] == "select"
+    assert by_guiitem["readonly_eligible"] is True
+    assert by_guiitem["tables"] == ["CLIENTES"]
+    assert by_guiitem["optimization_status"] == "original_only"
+    assert by_guiitem["drift_detected"] is False
+    assert by_guiitem["sql_sha256"] == hashlib.sha256(
+        DEMO_REPORT_SQL.encode("utf-8")
+    ).hexdigest()
+    blob = json.dumps(by_guiitem)
+    assert DEMO_REPORT_SQL not in blob
+    assert "sql" not in by_guiitem
+
+
+def test_report_analyze_tool_handles_missing_sql_folder_and_invalid_targets(
+    monkeypatch,
+):
+    assert call("report_analyze", {"guiitem": 285})["error"] == "no_sql_found"
+    assert call("report_analyze", {"guinode": 100})["error"] == "not_a_form"
+    assert call("report_analyze", {"guinode": 999999})["error"] == "not_found"
+    assert call("report_analyze", {})["error"] == "invalid_request"
+
+    source = CountingCatalog()
+    for arguments in (
+        {"guiitem": True},
+        {"guiitem": 0},
+        {"guiitem": -3},
+        {"guinode": True},
+        {"guinode": 0},
+        {"guinode": -1},
+    ):
+        payload = counting_call(source, "report_analyze", arguments)
+        assert payload["error"] == "invalid_request"
+    assert source.menu_calls == 0
+    assert source.form_calls == []
+
+
+def test_report_analyze_tool_detects_cosecha_drift_without_sql_leak(monkeypatch):
+    approve_synthetic(monkeypatch)
+    source = CosechaSource()
+    monkeypatch.setenv(cosecha.SQL_DISCLOSURE_ENV, "1")
+
+    payload = counting_call(source, "report_analyze", {"guiitem": 285})
+
+    assert payload["optimization_status"] == "drift_detected"
+    assert payload["drift_detected"] is True
+    assert payload["guiitem"] == 285
+    blob = json.dumps(payload)
+    assert SYNTHETIC_SQL not in blob
+    assert "SELECT" not in blob
+    assert "sql" not in payload
+
+
+class ReportSource:
+    """Catalog stand-in exposing one synthetic report form."""
+
+    def __init__(self, nodes):
+        self.nodes = tuple(nodes)
+        self.menu_calls = 0
+        self.form_calls = []
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.nodes
+
+    def form(self, guiitem):
+        self.form_calls.append(guiitem)
+        return tuple(node for node in self.nodes if node.guiitem == guiitem)
+
+
+def test_report_analyze_tool_returns_filters_tables_and_findings():
+    sql = (
+        "SELECT l.lot, COUNT(*) FROM dbo.synthetic_lots AS l WITH (NOLOCK) "
+        "JOIN dbo.synthetic_reg AS r ON r.lot = l.lot "
+        "GROUP BY l.lot"
+    )
+    source = ReportSource(
+        (
+            Node(
+                555,
+                None,
+                catalog.MENU_GUI,
+                10,
+                True,
+                "Synthetic report",
+                555,
+                "TFrmSynthetic",
+                synthetic_payload(sql=sql),
+            ),
+        )
+    )
+
+    payload = counting_call(source, "report_analyze", {"guiitem": 555})
+
+    assert source.form_calls == [555]
+    assert payload["nodes"] == [555]
+    assert payload["tables"] == ["dbo.synthetic_lots", "dbo.synthetic_reg"]
+    assert [(f["param_name"], f["table_name"], f["column_name"]) for f in payload["filters"]] == [
+        ("lot", "l", "lot"),
+        ("regtime", "r", "Fecha"),
+    ]
+    assert payload["metrics"]["has_group_by"] is True
+    assert payload["metrics"]["has_nolock"] is True
+    codes = {finding["code"] for finding in payload["findings"]}
+    assert "nolock_hint" in codes
+    assert sql not in json.dumps(payload)
+
+
+class CrossSource(CosechaSource):
+    """Cosecha source with bounded lot and order helpers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lot_calls = []
+        self.order_calls = []
+
+    def lots_by_ids(self, lot_ids):
+        self.lot_calls.append(list(lot_ids))
+        return DemoCatalog().lots_by_ids(lot_ids)
+
+    def orders_by_source_lots(self, lot_ids):
+        self.order_calls.append(list(lot_ids))
+        return DemoCatalog().orders_by_source_lots(lot_ids)
+
+
+class OrderBoundCrossSource(CrossSource):
+    """Cross-report source with injectable order rows or failure."""
+
+    def __init__(self, *args, order_rows=None, order_error=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.injected_order_rows = order_rows
+        self.injected_order_error = order_error
+
+    def orders_by_source_lots(self, lot_ids):
+        self.order_calls.append(list(lot_ids))
+        if self.injected_order_error is not None:
+            raise self.injected_order_error
+        if self.injected_order_rows is not None:
+            return self.injected_order_rows
+        return DemoCatalog().orders_by_source_lots(lot_ids)
+
+
+def source_order_payload(lot, count):
+    return [
+        {
+            "sourcelot": lot,
+            "order": 9501,
+            "order_code": "SYN-ORD-101",
+            "amount": 1.0,
+            "curamount": 0.5,
+            "pndamount": 0.5,
+        }
+        for _ in range(count)
+    ]
+
+
+def test_lot_cross_report_requires_opt_in_before_any_source_read(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.delenv(cosecha.SQL_EXECUTION_ENV, raising=False)
+    monkeypatch.setenv(cosecha.SQL_DISCLOSURE_ENV, "1")
+    source = CrossSource()
+
+    payload = counting_call(
+        source,
+        "lot_cross_report",
+        {"start": "2026-11-24T01:00", "end": "2026-11-24T02:00", "lot": 5},
+    )
+
+    assert payload == {
+        "error": "execution_disabled",
+        "detail": "Set INNOVA_COSECHA_RUN=1 to enable verified historical Cosecha execution.",
+    }
+    assert source.form_calls == []
+    assert source.execute_calls == []
+    assert source.lot_calls == []
+    assert source.order_calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({}, "invalid_filter"),
+        ({"start": "2026-11-24T01:00"}, "invalid_filter"),
+        (
+            {"start": "2026-11-24T01:00", "end": "2026-11-24T01:00"},
+            "invalid_filter",
+        ),
+        ({"lot": 0}, "invalid_filter"),
+        ({"lot": True}, "invalid_filter"),
+        ({"lot": 1, "max_rows": 0}, "invalid_limit"),
+        ({"lot": 1, "max_rows": True}, "invalid_limit"),
+    ],
+)
+def test_lot_cross_report_validates_parameters_before_source_reads(
+    monkeypatch, arguments, code
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = CrossSource()
+
+    payload = counting_call(source, "lot_cross_report", arguments)
+
+    assert payload["error"] == code
+    assert source.form_calls == []
+    assert source.execute_calls == []
+    assert source.lot_calls == []
+    assert source.order_calls == []
+
+
+def test_lot_cross_report_rejects_drift_before_execution_or_joins(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    drifted = synthetic_payload(sql=RUN_SQL + " AND 1 = 1")
+    source = CrossSource(payload=drifted)
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 5})
+
+    assert payload["error"] == "definition_drift"
+    assert source.form_calls == [285]
+    assert source.execute_calls == []
+    assert source.lot_calls == []
+    assert source.order_calls == []
+    assert RUN_SQL not in json.dumps(payload)
+
+
+def test_lot_cross_report_joins_cosecha_lot_master_and_aggregated_orders(
+    monkeypatch,
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    monkeypatch.setenv(cosecha.SQL_DISCLOSURE_ENV, "1")
+    result = QueryResult(
+        columns=("lot", "Fecha", "kg"),
+        rows=(
+            {"lot": 9701, "Fecha": "2026-11-24T01:30:00", "kg": 10.0},
+            {"lot": 8801, "Fecha": "2026-11-24T01:40:00", "kg": 4.0},
+        ),
+        truncated=False,
+    )
+    source = CrossSource(
+        payload=synthetic_payload(sql=RUN_SQL), result=result
+    )
+
+    payload = counting_call(
+        source,
+        "lot_cross_report",
+        {
+            "start": "2026-11-24T01:00",
+            "end": "2026-11-24T02:00",
+            "lot": 77,
+            "max_rows": 25,
+        },
+    )
+
+    assert source.form_calls == [285]
+    assert source.lot_calls == [[9701, 8801]]
+    assert source.order_calls == [[9701, 8801]]
+    assert len(source.execute_calls) == 1
+    statement, params, max_rows = source.execute_calls[0]
+    assert "AND r.Fecha >= ? AND r.Fecha < ? AND l.lot = ?" in statement
+    assert len(params) == 3
+    assert max_rows == 25
+    assert payload["guiitem"] == 285
+    assert payload["sql_sha256"] == RUN_SHA
+    assert payload["grain"] == "lot"
+    assert payload["row_count"] == 2
+    assert payload["max_rows"] == 25
+    assert payload["truncated"] is False
+    assert payload["filters"]["lot"] == 77
+    assert payload["filters"]["timezone"] == "server_local"
+    assert payload["summary"] == {"matched_lot_master": 1, "lots_with_orders": 1}
+    rows = {row["lot"]: row for row in payload["rows"]}
+    assert [row["lot"] for row in payload["rows"]] == [9701, 8801]
+    first = rows[9701]
+    assert first["has_cosecha"] is True
+    assert first["has_lot_master"] is True
+    assert first["has_orders"] is False
+    assert first["cosecha"] == {
+        "lot": 9701,
+        "Fecha": "2026-11-24T01:30:00",
+        "kg": 10.0,
+    }
+    assert first["lot_master"]["code"] == "SYN-LOT-001"
+    assert first["orders"] is None
+    second = rows[8801]
+    assert second["has_lot_master"] is False
+    assert second["lot_master"] is None
+    assert second["has_orders"] is True
+    assert second["orders"]["lot"] == 8801
+    assert second["orders"]["order_count"] == 2
+    assert second["orders"]["line_count"] == 2
+    assert second["orders"]["order_codes"] == ["SYN-ORD-101", "SYN-ORD-103"]
+    assert second["orders"]["total_amount"] == 240.0
+    assert second["orders"]["total_curamount"] == 40.0
+    assert second["orders"]["total_pndamount"] == 200.0
+    assert "NOLOCK" in payload["warning"]
+    assert "UI parity" in payload["warning"]
+    assert "verify live Innova" in payload["warning"]
+    blob = json.dumps(payload)
+    assert RUN_SQL not in blob
+    assert "SELECT" not in blob
+    assert "sql" not in payload
+
+
+def test_lot_cross_report_rejects_fanout_when_cosecha_duplicates_lot(
+    monkeypatch,
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    result = QueryResult(
+        columns=("lot",),
+        rows=({"lot": 9701}, {"lot": 9701}),
+        truncated=True,
+    )
+    source = CrossSource(
+        payload=synthetic_payload(sql=RUN_SQL), result=result
+    )
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 77})
+
+    assert payload["error"] == "grain_fanout_risk"
+    assert source.lot_calls == [[9701]]
+    assert RUN_SQL not in json.dumps(payload)
+
+
+def test_lot_cross_report_counts_only_positive_integer_lot_ids_and_propagates_truncation(
+    monkeypatch,
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    result = QueryResult(
+        columns=("lot",),
+        rows=(
+            {"lot": 9701},
+            {"lot": None},
+            {"lot": 0},
+            {"lot": "bad"},
+        ),
+        truncated=True,
+    )
+    source = CrossSource(
+        payload=synthetic_payload(sql=RUN_SQL), result=result
+    )
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 77})
+
+    assert source.lot_calls == [[9701]]
+    assert source.order_calls == [[9701]]
+    assert payload["truncated"] is True
+    assert payload["row_count"] == 4
+
+
+def test_lot_cross_report_surfaces_typed_order_line_limit_error(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = OrderBoundCrossSource(
+        payload=synthetic_payload(sql=RUN_SQL),
+        result=QueryResult(
+            columns=("lot",), rows=({"lot": 9701},), truncated=False
+        ),
+        order_error=adapter.OrderLineLimitError(),
+    )
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 77})
+
+    assert payload["error"] == "order_line_limit"
+    assert set(payload) == {"error", "detail"}
+    assert "2000" in payload["detail"]
+    assert "narrow" in payload["detail"].lower()
+    assert "filter" in payload["detail"].lower()
+    assert "SELECT" not in payload["detail"]
+    assert "innova" not in payload["detail"].lower()
+    assert RUN_SQL not in json.dumps(payload)
+    assert source.order_calls == [[9701]]
+
+
+def test_lot_cross_report_refuses_more_than_2000_order_rows_from_source(
+    monkeypatch,
+):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = OrderBoundCrossSource(
+        payload=synthetic_payload(sql=RUN_SQL),
+        result=QueryResult(
+            columns=("lot",), rows=({"lot": 9701},), truncated=False
+        ),
+        order_rows=source_order_payload(9701, 2001),
+    )
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 77})
+
+    assert payload["error"] == "order_line_limit"
+    assert set(payload) == {"error", "detail"}
+    assert "rows" not in payload
+    assert "summary" not in payload
+    assert "2000" in payload["detail"]
+    assert "narrow" in payload["detail"].lower()
+    assert source.order_calls == [[9701]]
+
+
+def test_lot_cross_report_accepts_exactly_2000_order_rows(monkeypatch):
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    source = OrderBoundCrossSource(
+        payload=synthetic_payload(sql=RUN_SQL),
+        result=QueryResult(
+            columns=("lot",), rows=({"lot": 9701},), truncated=False
+        ),
+        order_rows=source_order_payload(9701, 2000),
+    )
+
+    payload = counting_call(source, "lot_cross_report", {"lot": 77})
+
+    assert "error" not in payload
+    assert payload["row_count"] == 1
+    assert payload["summary"] == {
+        "matched_lot_master": 1,
+        "lots_with_orders": 1,
+    }
+    orders = payload["rows"][0]["orders"]
+    assert orders["lot"] == 9701
+    assert orders["line_count"] == 2000
+    assert orders["order_count"] == 1
+    assert orders["total_amount"] == 2000.0
+    assert orders["total_curamount"] == 1000.0
+    assert orders["total_pndamount"] == 1000.0
+
+
+def test_unconfigured_source_exposes_report_tools_as_catalog_unavailable(
+    monkeypatch,
+):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    with pytest.raises(CatalogUnavailable):
+        source.lots_by_ids([9701])
+    with pytest.raises(CatalogUnavailable):
+        source.orders_by_source_lots([8801])
+
+    report = counting_call(source, "report_analyze", {"guiitem": 463})
+    assert report["error"] == "catalog_unavailable"
+    assert "INNOVA_SERVER" in report["detail"]
+
+    approve_run(monkeypatch)
+    monkeypatch.setenv(cosecha.SQL_EXECUTION_ENV, "1")
+    cross = counting_call(source, "lot_cross_report", {"lot": 77})
+    assert cross["error"] == "catalog_unavailable"
+    assert "INNOVA_SERVER" in cross["detail"]
