@@ -246,3 +246,11 @@ def test_extract_report_reports_not_found_when_only_inactive_nodes_exist():
 
     assert caught.value.code == "not_found"
     assert "synthetic_inactive" not in str(caught.value)
+
+@pytest.mark.parametrize("alias", ["Supplier's weight", "Weight -- kg", "A]]B /* kg"])
+def test_bracket_alias_preserves_report_source(alias):
+    result = analyze_report_sql(
+        f"SELECT p.weight AS [{alias}] FROM dbo.proc_packs p", guiitem=42
+    )
+    assert result.tables == ("dbo.proc_packs",)
+    assert result.readonly_eligible

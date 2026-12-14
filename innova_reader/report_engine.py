@@ -185,11 +185,12 @@ def _scan_sql(sql: str) -> _ScannedSql:
             blank_comments(index, cursor)
             index = cursor
             continue
-        if char == "'":
+        if char in ("'", "["):
+            delimiter = "]" if char == "[" else "'"
             cursor = index + 1
             while cursor < length:
-                if sql[cursor] == "'":
-                    if cursor + 1 < length and sql[cursor + 1] == "'":
+                if sql[cursor] == delimiter:
+                    if cursor + 1 < length and sql[cursor + 1] == delimiter:
                         cursor += 2
                         continue
                     break
@@ -199,7 +200,9 @@ def _scan_sql(sql: str) -> _ScannedSql:
                 blank_literal(index, length)
                 break
             end = cursor + 1
-            blank_literal(index, end)
+            # Preserve identifiers for dependency extraction, but skip their contents.
+            if char == "'":
+                blank_literal(index, end)
             index = end
             continue
         index += 1
