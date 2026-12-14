@@ -8,12 +8,23 @@ Windows authentication is used, so no credential is stored here.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Callable, Sequence
 
 from .catalog import Node
+from .plant_lookups import (
+    MAX_LINES_PER_ORDER,
+    LotLookupRequest,
+    LotRecord,
+    MaterialLookupRequest,
+    MaterialRecord,
+    OrderLineRecord,
+    OrderLookupRequest,
+    OrderRecord,
+    PackagingLine,
+)
 from .sql_catalog import (
     SqlColumn,
     SqlRowCount,
@@ -88,6 +99,58 @@ _MENU = _SELECT + " WHERE n.gui = 1" + _ORDER
 _MENU_INDEX = _SELECT_INDEX + " WHERE n.gui = 1" + _ORDER
 _FORM = _SELECT + " WHERE n.guiitem = ? AND n.guiitem IS NOT NULL" + _ORDER
 _XML_CHUNK_SIZE = 200
+_LOOKUP_CHUNK_SIZE = 200
+
+_MATERIAL_SELECT = (
+    "SELECT m.material, m.code, m.name, m.shname, m.extcode, m.active,"
+    " m.systemtype, m.materialtype, mt.name, m.bom, b.code, b.name,"
+    " m.pkweight, m.pieceweight, m.packsize, m.stacksize, m.palletpsize,"
+    " m.palletssize, m.pklength, m.pkwidth, m.pkheight, m.barcode,"
+    " m.itlabels, m.pklabels, m.stlabels, m.palabels, m.expire1, m.expire2,"
+    " m.expire3, m.modified"
+    " FROM dbo.proc_materials AS m"
+    " LEFT JOIN dbo.proc_materialtypes AS mt ON mt.materialtype = m.materialtype"
+    " LEFT JOIN dbo.proc_boms AS b ON b.bom = m.bom"
+)
+_MATERIAL_ORDER = (
+    " ORDER BY m.code, m.material OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+)
+_PACKAGING_SELECT = (
+    "SELECT pl.parent, pl.sequence, pl.packaging, pm.code, pm.name,"
+    " pl.[count], pl.custom_pkweight, pl.custom_istare, pm.pkweight"
+    " FROM dbo.proc_packagingl AS pl"
+    " LEFT JOIN dbo.proc_materials AS pm ON pm.material = pl.packaging"
+)
+_PACKAGING_ORDER = " ORDER BY pl.parent, pl.sequence, pl.id"
+_ORDER_SELECT = (
+    "SELECT o.[order], o.code, o.name, o.extcode, o.active, o.orderstatus,"
+    " o.ordertype, o.priority, o.validfrom, o.validto, o.begtime, o.endtime,"
+    " o.dispatchtime, o.amount, o.curamount, o.pndamount,"
+    " o.completepercentage, o.modified"
+    " FROM dbo.proc_orders AS o"
+)
+_ORDER_SORT = (
+    " ORDER BY o.modified DESC, o.[order] DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+)
+_ORDER_LINE_SELECT = (
+    "SELECT ol.[order], ol.sequence, ol.material, pm.code, pm.name,"
+    " ol.olstatus, ol.amount, ol.curamount, ol.pndamount,"
+    " ol.completepercentage, ol.sourcelot, ol.bom, ol.prdaymin,"
+    " ol.prdaymax, ol.expire1, ol.packsize"
+    " FROM dbo.proc_orderl AS ol"
+    " LEFT JOIN dbo.proc_materials AS pm ON pm.material = ol.material"
+)
+_ORDER_LINE_ORDER = " ORDER BY ol.[order], ol.sequence, ol.id"
+_LOT_SELECT = (
+    "SELECT l.lot, l.code, l.name, l.shname, l.extcode, l.active,"
+    " l.lotstatus, l.lottype, l.created, l.modified, l.begtime, l.endtime,"
+    " l.validfrom, l.validto, l.bom, l.expectedcount, l.currentcount,"
+    " l.cus_ncert, l.plot"
+    " FROM dbo.proc_lots AS l"
+)
+_LOT_ORDER = (
+    " ORDER BY l.created DESC, l.lot DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+)
 
 
 class CatalogUnavailable(RuntimeError):
@@ -120,6 +183,181 @@ def _node(row: Sequence[Any]) -> Node:
     )
 
 
+def _where_clause(clauses: Sequence[str]) -> str:
+    return f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+
+def _chunks(values: Sequence[Any], size: int) -> list[list[Any]]:
+    return [
+        list(values[start : start + size])
+        for start in range(0, len(values), size)
+    ]
+
+
+def _packaging_line(row: Sequence[Any]) -> PackagingLine:
+    return PackagingLine(
+        sequence=_json_value(row[1]),
+        packaging_material=_json_value(row[2]),
+        packaging_code=_json_value(row[3]),
+        packaging_name=_json_value(row[4]),
+        count=_json_value(row[5]),
+        custom_pkweight=_json_value(row[6]),
+        custom_istare=_json_value(row[7]),
+        packaging_pkweight=_json_value(row[8]),
+    )
+
+
+def _material_record(
+    row: Sequence[Any], packaging: tuple[PackagingLine, ...] = ()
+) -> MaterialRecord:
+    return MaterialRecord(
+        material=_json_value(row[0]),
+        code=_json_value(row[1]),
+        name=_json_value(row[2]),
+        shname=_json_value(row[3]),
+        extcode=_json_value(row[4]),
+        active=bool(row[5]),
+        systemtype=_json_value(row[6]),
+        materialtype=_json_value(row[7]),
+        materialtype_name=_json_value(row[8]),
+        bom=_json_value(row[9]),
+        bom_code=_json_value(row[10]),
+        bom_name=_json_value(row[11]),
+        pkweight=_json_value(row[12]),
+        pieceweight=_json_value(row[13]),
+        packsize=_json_value(row[14]),
+        stacksize=_json_value(row[15]),
+        palletpsize=_json_value(row[16]),
+        palletssize=_json_value(row[17]),
+        pklength=_json_value(row[18]),
+        pkwidth=_json_value(row[19]),
+        pkheight=_json_value(row[20]),
+        barcode=_json_value(row[21]),
+        itlabels=_json_value(row[22]),
+        pklabels=_json_value(row[23]),
+        stlabels=_json_value(row[24]),
+        palabels=_json_value(row[25]),
+        expire1=_json_value(row[26]),
+        expire2=_json_value(row[27]),
+        expire3=_json_value(row[28]),
+        modified=_json_value(row[29]),
+        packaging=packaging,
+    )
+
+
+def _order_record(row: Sequence[Any]) -> OrderRecord:
+    return OrderRecord(
+        order=_json_value(row[0]),
+        code=_json_value(row[1]),
+        name=_json_value(row[2]),
+        extcode=_json_value(row[3]),
+        active=bool(row[4]),
+        orderstatus=_json_value(row[5]),
+        ordertype=_json_value(row[6]),
+        priority=_json_value(row[7]),
+        validfrom=_json_value(row[8]),
+        validto=_json_value(row[9]),
+        begtime=_json_value(row[10]),
+        endtime=_json_value(row[11]),
+        dispatchtime=_json_value(row[12]),
+        amount=_json_value(row[13]),
+        curamount=_json_value(row[14]),
+        pndamount=_json_value(row[15]),
+        completepercentage=_json_value(row[16]),
+        modified=_json_value(row[17]),
+    )
+
+
+def _order_line_record(row: Sequence[Any]) -> OrderLineRecord:
+    return OrderLineRecord(
+        sequence=_json_value(row[1]),
+        material=_json_value(row[2]),
+        material_code=_json_value(row[3]),
+        material_name=_json_value(row[4]),
+        olstatus=_json_value(row[5]),
+        amount=_json_value(row[6]),
+        curamount=_json_value(row[7]),
+        pndamount=_json_value(row[8]),
+        completepercentage=_json_value(row[9]),
+        sourcelot=_json_value(row[10]),
+        bom=_json_value(row[11]),
+        prdaymin=_json_value(row[12]),
+        prdaymax=_json_value(row[13]),
+        expire1=_json_value(row[14]),
+        packsize=_json_value(row[15]),
+    )
+
+
+def _lot_record(row: Sequence[Any]) -> LotRecord:
+    return LotRecord(
+        lot=_json_value(row[0]),
+        code=_json_value(row[1]),
+        name=_json_value(row[2]),
+        shname=_json_value(row[3]),
+        extcode=_json_value(row[4]),
+        active=bool(row[5]),
+        lotstatus=_json_value(row[6]),
+        lottype=_json_value(row[7]),
+        created=_json_value(row[8]),
+        modified=_json_value(row[9]),
+        begtime=_json_value(row[10]),
+        endtime=_json_value(row[11]),
+        validfrom=_json_value(row[12]),
+        validto=_json_value(row[13]),
+        bom=_json_value(row[14]),
+        expectedcount=_json_value(row[15]),
+        currentcount=_json_value(row[16]),
+        cus_ncert=_json_value(row[17]),
+        plot=_json_value(row[18]),
+    )
+
+
+def _fetch_packaging(
+    cursor: Any, material_ids: Sequence[Any]
+) -> dict[Any, tuple[PackagingLine, ...]]:
+    grouped: dict[Any, list[PackagingLine]] = {}
+    for chunk in _chunks(material_ids, _LOOKUP_CHUNK_SIZE):
+        placeholders = ", ".join("?" for _ in chunk)
+        statement = (
+            _PACKAGING_SELECT
+            + f" WHERE pl.parent IN ({placeholders})"
+            + _PACKAGING_ORDER
+        )
+        cursor.execute(statement, chunk)
+        for row in cursor.fetchall():
+            grouped.setdefault(row[0], []).append(_packaging_line(row))
+    return {
+        parent: tuple(lines) for parent, lines in grouped.items()
+    }
+
+
+def _fetch_order_lines(
+    cursor: Any, order_ids: Sequence[Any]
+) -> dict[Any, tuple[tuple[OrderLineRecord, ...], bool]]:
+    grouped: dict[Any, list[OrderLineRecord]] = {}
+    counts: dict[Any, int] = {}
+    for chunk in _chunks(order_ids, _LOOKUP_CHUNK_SIZE):
+        placeholders = ", ".join("?" for _ in chunk)
+        statement = (
+            _ORDER_LINE_SELECT
+            + f" WHERE ol.[order] IN ({placeholders})"
+            + _ORDER_LINE_ORDER
+        )
+        cursor.execute(statement, chunk)
+        for row in cursor.fetchall():
+            order_id = row[0]
+            counts[order_id] = counts.get(order_id, 0) + 1
+            if counts[order_id] <= MAX_LINES_PER_ORDER:
+                grouped.setdefault(order_id, []).append(_order_line_record(row))
+    return {
+        order_id: (
+            tuple(lines),
+            counts[order_id] > MAX_LINES_PER_ORDER,
+        )
+        for order_id, lines in grouped.items()
+    }
+
+
 class SqlCatalog:
     """Fixed, parameterized reads against the historical catalog."""
 
@@ -148,6 +386,25 @@ class SqlCatalog:
                 else:
                     cursor.execute(statement)
                 return [_node(row) for row in cursor.fetchall()]
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server name.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
+
+    def _read(self, action: Callable[[Any], Any]) -> Any:
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                return action(cursor)
         except pyodbc.Error as exc:
             # Deliberately drops the message: it can echo the server name.
             raise CatalogUnavailable(
@@ -332,6 +589,150 @@ class SqlCatalog:
         return SqlRowCount(
             schema=str(row[0]), table=str(row[1]), approx_rows=int(row[2])
         )
+
+    def material_lookup(
+        self, request: MaterialLookupRequest
+    ) -> tuple[list[MaterialRecord], bool]:
+        """Page material rows with optional packaging lines."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if request.active_only:
+            clauses.append("m.active = 1")
+        if request.material is not None:
+            clauses.append("m.material = ?")
+            params.append(request.material)
+        if request.code is not None:
+            clauses.append("(m.code = ? OR m.extcode = ?)")
+            params.extend((request.code, request.code))
+        if request.query is not None:
+            pattern = f"%{escape_like(request.query)}%"
+            clauses.append(
+                "(m.code LIKE ? ESCAPE '\\' OR m.name LIKE ? ESCAPE '\\'"
+                " OR m.shname LIKE ? ESCAPE '\\' OR m.extcode LIKE ? ESCAPE '\\')"
+            )
+            params.extend((pattern, pattern, pattern, pattern))
+        offset = (request.page - 1) * request.page_size
+        params.extend((offset, request.page_size + 1))
+        statement = (
+            _MATERIAL_SELECT
+            + _where_clause(clauses)
+            + _MATERIAL_ORDER
+        )
+
+        def action(cursor: Any) -> tuple[list[MaterialRecord], bool]:
+            cursor.execute(statement, params)
+            rows = cursor.fetchmany(request.page_size + 1)
+            has_more = len(rows) > request.page_size
+            selected = rows[: request.page_size]
+            records = [_material_record(row) for row in selected]
+            if request.include_packaging and records:
+                packaging = _fetch_packaging(
+                    cursor, [record.material for record in records]
+                )
+                records = [
+                    replace(
+                        record,
+                        packaging=packaging.get(record.material, ()),
+                    )
+                    for record in records
+                ]
+            return records, has_more
+
+        return self._read(action)
+
+    def order_lookup(
+        self, request: OrderLookupRequest
+    ) -> tuple[list[OrderRecord], bool]:
+        """Page order rows with optional bounded order lines."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if request.active_only:
+            clauses.append("o.active = 1")
+        if request.order is not None:
+            clauses.append("o.[order] = ?")
+            params.append(request.order)
+        if request.code is not None:
+            clauses.append("(o.code = ? OR o.extcode = ?)")
+            params.extend((request.code, request.code))
+        if request.query is not None:
+            pattern = f"%{escape_like(request.query)}%"
+            clauses.append(
+                "(o.code LIKE ? ESCAPE '\\' OR o.name LIKE ? ESCAPE '\\'"
+                " OR o.extcode LIKE ? ESCAPE '\\')"
+            )
+            params.extend((pattern, pattern, pattern))
+        if request.material is not None:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM dbo.proc_orderl AS ol"
+                " WHERE ol.[order] = o.[order] AND ol.material = ?)"
+            )
+            params.append(request.material)
+        if request.material_code is not None:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM dbo.proc_orderl AS ol"
+                " INNER JOIN dbo.proc_materials AS pm ON pm.material = ol.material"
+                " WHERE ol.[order] = o.[order]"
+                " AND (pm.code = ? OR pm.extcode = ?))"
+            )
+            params.extend((request.material_code, request.material_code))
+        offset = (request.page - 1) * request.page_size
+        params.extend((offset, request.page_size + 1))
+        statement = _ORDER_SELECT + _where_clause(clauses) + _ORDER_SORT
+
+        def action(cursor: Any) -> tuple[list[OrderRecord], bool]:
+            cursor.execute(statement, params)
+            rows = cursor.fetchmany(request.page_size + 1)
+            has_more = len(rows) > request.page_size
+            selected = rows[: request.page_size]
+            records = [_order_record(row) for row in selected]
+            if request.include_lines and records:
+                line_map = _fetch_order_lines(
+                    cursor, [record.order for record in records]
+                )
+                attached: list[OrderRecord] = []
+                for record in records:
+                    lines, truncated = line_map.get(record.order, ((), False))
+                    attached.append(
+                        replace(record, lines=lines, lines_truncated=truncated)
+                    )
+                records = attached
+            return records, has_more
+
+        return self._read(action)
+
+    def lot_lookup(
+        self, request: LotLookupRequest
+    ) -> tuple[list[LotRecord], bool]:
+        """Page lot rows, newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if request.active_only:
+            clauses.append("l.active = 1")
+        if request.lot is not None:
+            clauses.append("l.lot = ?")
+            params.append(request.lot)
+        if request.code is not None:
+            clauses.append("(l.code = ? OR l.extcode = ?)")
+            params.extend((request.code, request.code))
+        if request.query is not None:
+            pattern = f"%{escape_like(request.query)}%"
+            clauses.append(
+                "(l.code LIKE ? ESCAPE '\\' OR l.name LIKE ? ESCAPE '\\'"
+                " OR l.extcode LIKE ? ESCAPE '\\' OR l.cus_ncert LIKE ? ESCAPE '\\')"
+            )
+            params.extend((pattern, pattern, pattern, pattern))
+        offset = (request.page - 1) * request.page_size
+        params.extend((offset, request.page_size + 1))
+        statement = _LOT_SELECT + _where_clause(clauses) + _LOT_ORDER
+
+        def action(cursor: Any) -> tuple[list[LotRecord], bool]:
+            cursor.execute(statement, params)
+            rows = cursor.fetchmany(request.page_size + 1)
+            has_more = len(rows) > request.page_size
+            selected = rows[: request.page_size]
+            return [_lot_record(row) for row in selected], has_more
+
+        return self._read(action)
 
     def execute_readonly(
         self,

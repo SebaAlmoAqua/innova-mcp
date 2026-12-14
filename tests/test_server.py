@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from innova_reader import catalog, cosecha, sql_catalog
+from innova_reader import catalog, cosecha, plant_lookups, sql_catalog
 from innova_reader.adapter import CatalogUnavailable, QueryResult
 from innova_reader.catalog import Node
 from innova_reader.demo import DemoCatalog, demo_nodes
@@ -61,6 +61,9 @@ def test_lists_only_the_catalog_tools():
         "sql_tables",
         "sql_columns",
         "sql_count",
+        "material_lookup",
+        "order_lookup",
+        "lot_lookup",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
@@ -86,6 +89,34 @@ def test_lists_only_the_catalog_tools():
     assert set(tools["sql_count"].input_schema["properties"]) == {
         "table",
         "schema",
+    }
+    assert set(tools["material_lookup"].input_schema["properties"]) == {
+        "query",
+        "code",
+        "material",
+        "active_only",
+        "include_packaging",
+        "page",
+        "page_size",
+    }
+    assert set(tools["order_lookup"].input_schema["properties"]) == {
+        "code",
+        "order",
+        "material",
+        "material_code",
+        "query",
+        "active_only",
+        "include_lines",
+        "page",
+        "page_size",
+    }
+    assert set(tools["lot_lookup"].input_schema["properties"]) == {
+        "lot",
+        "code",
+        "query",
+        "active_only",
+        "page",
+        "page_size",
     }
 
 
@@ -815,6 +846,289 @@ def test_unconfigured_source_exposes_sql_catalog_methods_as_catalog_unavailable(
         ("sql_tables", {}),
         ("sql_columns", {"table": "demo_lots"}),
         ("sql_count", {"table": "demo_lots"}),
+    ):
+        payload = counting_call(source, name, arguments)
+        assert payload["error"] == "catalog_unavailable"
+        assert "INNOVA_SERVER" in payload["detail"]
+
+
+class PlantCountingCatalog(DemoCatalog):
+    """Demo catalog that records validated plant lookup requests."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def material_lookup(self, request):
+        self.calls.append(("material_lookup", request))
+        return super().material_lookup(request)
+
+    def order_lookup(self, request):
+        self.calls.append(("order_lookup", request))
+        return super().order_lookup(request)
+
+    def lot_lookup(self, request):
+        self.calls.append(("lot_lookup", request))
+        return super().lot_lookup(request)
+
+
+def test_material_lookup_tool_pages_and_filters_demo_catalog():
+    default = call("material_lookup", {})
+
+    assert [item["code"] for item in default["items"]] == [
+        "SYN-PACK-001",
+        "SYN-PKG-005",
+        "SYN-RAW-001",
+        "SYN-RAW-002",
+    ]
+    assert default["returned"] == 4
+    assert default["has_more"] is False
+    assert default["page"] == 1
+    assert default["page_size"] == 25
+    assert default["warning"] == plant_lookups.REPLICA_WARNING
+    assert default["filters"] == {
+        "material": None,
+        "code": None,
+        "query": None,
+        "active_only": True,
+        "include_packaging": True,
+    }
+    raw = next(item for item in default["items"] if item["material"] == 9001)
+    assert raw["packaging"][0]["packaging_material"] == 9005
+    assert raw["packaging"][0]["count"] == 1.0
+    assert len(raw["packaging"]) == 2
+
+    inactive = call("material_lookup", {"active_only": False})
+    assert [item["code"] for item in inactive["items"]] == [
+        "SYN-PACK-001",
+        "SYN-PACK-002",
+        "SYN-PKG-005",
+        "SYN-RAW-001",
+        "SYN-RAW-002",
+    ]
+    assert len(inactive["items"]) == 5
+
+    page_one = call("material_lookup", {"page": 1, "page_size": 2})
+    page_two = call("material_lookup", {"page": 2, "page_size": 2})
+    assert [item["code"] for item in page_one["items"]] == [
+        "SYN-PACK-001",
+        "SYN-PKG-005",
+    ]
+    assert page_one["has_more"] is True
+    assert [item["code"] for item in page_two["items"]] == [
+        "SYN-RAW-001",
+        "SYN-RAW-002",
+    ]
+    assert page_two["has_more"] is False
+
+    by_code = call("material_lookup", {"code": "EXT-RAW-002"})
+    assert [item["material"] for item in by_code["items"]] == [9002]
+    assert by_code["items"][0]["packaging"][0]["packaging_code"] == "SYN-PACK-001"
+
+    by_query = call("material_lookup", {"query": "RAW"})
+    assert [item["code"] for item in by_query["items"]] == [
+        "SYN-RAW-001",
+        "SYN-RAW-002",
+    ]
+
+    escaped = call("material_lookup", {"query": "SYN-RAW-00%"})
+    assert escaped["items"] == []
+
+    no_packaging = call(
+        "material_lookup", {"material": 9001, "include_packaging": False}
+    )
+    assert [item["material"] for item in no_packaging["items"]] == [9001]
+    assert no_packaging["items"][0]["packaging"] == []
+
+
+def test_order_lookup_tool_pages_and_filters_demo_catalog():
+    default = call("order_lookup", {})
+
+    assert [item["order"] for item in default["items"]] == [9502, 9501, 9504]
+    assert default["returned"] == 3
+    assert default["has_more"] is False
+    assert default["warning"] == plant_lookups.REPLICA_WARNING
+    assert default["filters"] == {
+        "order": None,
+        "code": None,
+        "material": None,
+        "material_code": None,
+        "query": None,
+        "active_only": True,
+        "include_lines": True,
+    }
+    by_order = {item["order"]: item for item in default["items"]}
+    assert len(by_order[9501]["lines"]) == 2
+    assert by_order[9501]["lines_truncated"] is False
+    assert by_order[9501]["lines"][0]["material_code"] == "SYN-RAW-001"
+    assert by_order[9504]["lines_truncated"] is True
+    assert len(by_order[9504]["lines"]) == plant_lookups.MAX_LINES_PER_ORDER
+
+    inactive = call("order_lookup", {"active_only": False})
+    assert [item["order"] for item in inactive["items"]] == [9502, 9501, 9503, 9504]
+
+    by_material = call("order_lookup", {"material": 9001})
+    assert [item["order"] for item in by_material["items"]] == [9501, 9504]
+
+    by_material_code = call("order_lookup", {"material_code": "EXT-RAW-002"})
+    assert [item["order"] for item in by_material_code["items"]] == [9501]
+
+    by_code = call("order_lookup", {"code": "EXT-ORD-102"})
+    assert [item["order"] for item in by_code["items"]] == [9502]
+
+    by_query = call("order_lookup", {"query": "legacy", "active_only": False})
+    assert [item["order"] for item in by_query["items"]] == [9503]
+
+    by_id = call("order_lookup", {"order": 9502})
+    assert [item["order"] for item in by_id["items"]] == [9502]
+
+    no_lines = call("order_lookup", {"order": 9504, "include_lines": False})
+    assert no_lines["items"][0]["lines"] == []
+    assert no_lines["items"][0]["lines_truncated"] is False
+
+    page_one = call("order_lookup", {"page": 1, "page_size": 2})
+    page_two = call("order_lookup", {"page": 2, "page_size": 2})
+    assert [item["order"] for item in page_one["items"]] == [9502, 9501]
+    assert page_one["has_more"] is True
+    assert [item["order"] for item in page_two["items"]] == [9504]
+    assert page_two["has_more"] is False
+
+
+def test_lot_lookup_tool_pages_and_filters_demo_catalog():
+    default = call("lot_lookup", {})
+
+    assert [item["lot"] for item in default["items"]] == [9702, 9701, 9703]
+    assert default["returned"] == 3
+    assert default["has_more"] is False
+    assert default["warning"] == plant_lookups.REPLICA_WARNING
+    assert default["filters"] == {
+        "lot": None,
+        "code": None,
+        "query": None,
+        "active_only": False,
+    }
+
+    active = call("lot_lookup", {"active_only": True})
+    assert [item["lot"] for item in active["items"]] == [9702, 9701]
+
+    by_id = call("lot_lookup", {"lot": 9701})
+    assert [item["lot"] for item in by_id["items"]] == [9701]
+    assert by_id["items"][0]["plot"] == "PLOT-A"
+
+    by_code = call("lot_lookup", {"code": "EXT-LOT-002"})
+    assert [item["lot"] for item in by_code["items"]] == [9702]
+
+    by_query = call("lot_lookup", {"query": "CERT-001"})
+    assert [item["lot"] for item in by_query["items"]] == [9701]
+
+    escaped = call("lot_lookup", {"query": "SYN_LOT"})
+    assert escaped["items"] == []
+
+
+@pytest.mark.parametrize(
+    "name, arguments, code",
+    [
+        ("material_lookup", {"material": 0}, "invalid_filter"),
+        ("material_lookup", {"material": True}, "invalid_filter"),
+        ("material_lookup", {"code": "\tcode"}, "invalid_filter"),
+        ("material_lookup", {"query": "x" * 129}, "invalid_filter"),
+        ("material_lookup", {"page": 0}, "invalid_pagination"),
+        ("material_lookup", {"page": True}, "invalid_pagination"),
+        ("material_lookup", {"page_size": 101}, "invalid_pagination"),
+        ("material_lookup", {"page_size": True}, "invalid_pagination"),
+        ("order_lookup", {"order": 0}, "invalid_filter"),
+        ("order_lookup", {"material": True}, "invalid_filter"),
+        ("order_lookup", {"material_code": "bad\x00code"}, "invalid_filter"),
+        ("order_lookup", {"page": True}, "invalid_pagination"),
+        ("order_lookup", {"page_size": 0}, "invalid_pagination"),
+        ("lot_lookup", {"lot": False}, "invalid_filter"),
+        ("lot_lookup", {"query": "x" * 129}, "invalid_filter"),
+        ("lot_lookup", {"page_size": True}, "invalid_pagination"),
+    ],
+)
+def test_plant_lookup_tools_validate_before_touching_source(name, arguments, code):
+    source = PlantCountingCatalog()
+
+    payload = counting_call(source, name, arguments)
+
+    assert payload["error"] == code
+    assert source.calls == []
+
+
+def test_plant_lookup_tools_pass_validated_requests_and_shape_views():
+    source = PlantCountingCatalog()
+
+    materials = counting_call(
+        source,
+        "material_lookup",
+        {
+            "query": "  raw  ",
+            "active_only": True,
+            "include_packaging": False,
+            "page": 1,
+            "page_size": 1,
+        },
+    )
+
+    material_request = source.calls[-1][1]
+    assert isinstance(material_request, plant_lookups.MaterialLookupRequest)
+    assert material_request.query == "raw"
+    assert material_request.active_only is True
+    assert material_request.include_packaging is False
+    assert materials["filters"] == {
+        "material": None,
+        "code": None,
+        "query": "raw",
+        "active_only": True,
+        "include_packaging": False,
+    }
+    assert materials["items"][0]["code"] == "SYN-RAW-001"
+    assert materials["items"][0]["packaging"] == []
+    assert materials["has_more"] is True
+    assert materials["warning"] == plant_lookups.REPLICA_WARNING
+
+    orders = counting_call(
+        source,
+        "order_lookup",
+        {"material": 9001, "include_lines": False, "page": 1, "page_size": 1},
+    )
+
+    order_request = source.calls[-1][1]
+    assert isinstance(order_request, plant_lookups.OrderLookupRequest)
+    assert order_request.material == 9001
+    assert order_request.include_lines is False
+    assert orders["items"][0]["order"] == 9501
+    assert orders["items"][0]["lines"] == []
+    assert orders["has_more"] is True
+    assert orders["warning"] == plant_lookups.REPLICA_WARNING
+
+    lots = counting_call(
+        source, "lot_lookup", {"query": "  cert-001  ", "active_only": False}
+    )
+
+    lot_request = source.calls[-1][1]
+    assert isinstance(lot_request, plant_lookups.LotLookupRequest)
+    assert lot_request.query == "cert-001"
+    assert lot_request.active_only is False
+    assert [item["lot"] for item in lots["items"]] == [9701]
+    assert lots["warning"] == plant_lookups.REPLICA_WARNING
+
+
+def test_unconfigured_source_exposes_plant_lookup_methods_as_catalog_unavailable():
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    with pytest.raises(CatalogUnavailable):
+        source.material_lookup(plant_lookups.parse_material_request())
+    with pytest.raises(CatalogUnavailable):
+        source.order_lookup(plant_lookups.parse_order_request())
+    with pytest.raises(CatalogUnavailable):
+        source.lot_lookup(plant_lookups.parse_lot_request())
+
+    for name, arguments in (
+        ("material_lookup", {}),
+        ("order_lookup", {}),
+        ("lot_lookup", {}),
     ):
         payload = counting_call(source, name, arguments)
         assert payload["error"] == "catalog_unavailable"

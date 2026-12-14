@@ -1,9 +1,10 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Eight tools, no arbitrary SQL: paged menu, menu search, form/report field
+Eleven tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, verified Cosecha definition inspection, opt-in bounded Cosecha
-execution, and read-only SQL Server table, column and approximate row-count
-metadata. Run with ``--demo`` for the synthetic catalog.
+execution, read-only SQL Server table, column and approximate row-count
+metadata, and bounded read-only plant lookups for materials, orders and lots.
+Run with ``--demo`` for the synthetic catalog.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from typing import Annotated, Any, Callable, Protocol, Sequence
 from mcp.server.mcpserver import MCPServer
 from pydantic import BeforeValidator
 
-from . import __version__, catalog, cosecha, sql_catalog
+from . import __version__, catalog, cosecha, plant_lookups, sql_catalog
 from .adapter import CatalogUnavailable, QueryResult, SqlCatalog
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
@@ -34,7 +35,10 @@ INSTRUCTIONS = (
     "endpoint. Embedded SQL is never executed except through cosecha_run "
     "after local env opt-in (INNOVA_COSECHA_RUN); cosecha_run never returns "
     "SQL text, and cosecha SQL text is only returned by cosecha_definition "
-    "with local env opt-in plus an explicit request."
+    "with local env opt-in plus an explicit request. "
+    "Use material_lookup, order_lookup and lot_lookup for bounded, "
+    "parameterized read-only plant lookups against the historical replica; "
+    "verify live Innova before operational changes."
 )
 
 
@@ -68,6 +72,18 @@ class Source(Protocol):
     def execute_readonly(
         self, statement: str, params: Sequence[Any] = (), *, max_rows: int = 100
     ) -> QueryResult: ...
+
+    def material_lookup(
+        self, request: plant_lookups.MaterialLookupRequest
+    ) -> tuple[list[plant_lookups.MaterialRecord], bool]: ...
+
+    def order_lookup(
+        self, request: plant_lookups.OrderLookupRequest
+    ) -> tuple[list[plant_lookups.OrderRecord], bool]: ...
+
+    def lot_lookup(
+        self, request: plant_lookups.LotLookupRequest
+    ) -> tuple[list[plant_lookups.LotRecord], bool]: ...
 
 
 class _Unconfigured:
@@ -109,6 +125,21 @@ class _Unconfigured:
     def execute_readonly(
         self, statement: str, params: Sequence[Any] = (), *, max_rows: int = 100
     ) -> QueryResult:
+        raise CatalogUnavailable(self._detail)
+
+    def material_lookup(
+        self, request: plant_lookups.MaterialLookupRequest
+    ) -> tuple[list[plant_lookups.MaterialRecord], bool]:
+        raise CatalogUnavailable(self._detail)
+
+    def order_lookup(
+        self, request: plant_lookups.OrderLookupRequest
+    ) -> tuple[list[plant_lookups.OrderRecord], bool]:
+        raise CatalogUnavailable(self._detail)
+
+    def lot_lookup(
+        self, request: plant_lookups.LotLookupRequest
+    ) -> tuple[list[plant_lookups.LotRecord], bool]:
         raise CatalogUnavailable(self._detail)
 
 
@@ -363,6 +394,117 @@ def build_server(source: Source) -> MCPServer:
                 return sql_catalog.count_view(row_count, target)
             except sql_catalog.SqlCatalogError as exc:
                 return {"error": exc.code, "detail": str(exc)}
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Page read-only historical replica materials with optional "
+            "packaging lines. Bounded, parameterized lookup; verify live "
+            "Innova before operational changes."
+        )
+    )
+    def material_lookup(
+        query: str | None = None,
+        code: str | None = None,
+        material: _ToolInt | None = None,
+        active_only: bool = True,
+        include_packaging: bool = True,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = plant_lookups.DEFAULT_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = plant_lookups.parse_material_request(
+                material=material,
+                code=code,
+                query=query,
+                active_only=active_only,
+                include_packaging=include_packaging,
+                page=page,
+                page_size=page_size,
+            )
+        except plant_lookups.PlantLookupError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            records, has_more = source.material_lookup(request)
+            return plant_lookups.materials_view(
+                records, request, has_more=has_more
+            )
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Page read-only historical replica production orders with "
+            "optional bounded order lines. Bounded, parameterized lookup; "
+            "verify live Innova before operational changes."
+        )
+    )
+    def order_lookup(
+        code: str | None = None,
+        order: _ToolInt | None = None,
+        material: _ToolInt | None = None,
+        material_code: str | None = None,
+        query: str | None = None,
+        active_only: bool = True,
+        include_lines: bool = True,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = plant_lookups.DEFAULT_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = plant_lookups.parse_order_request(
+                order=order,
+                code=code,
+                material=material,
+                material_code=material_code,
+                query=query,
+                active_only=active_only,
+                include_lines=include_lines,
+                page=page,
+                page_size=page_size,
+            )
+        except plant_lookups.PlantLookupError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            records, has_more = source.order_lookup(request)
+            return plant_lookups.orders_view(
+                records, request, has_more=has_more
+            )
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Page read-only historical replica lots, newest first. Bounded, "
+            "parameterized lookup; verify live Innova before operational "
+            "changes."
+        )
+    )
+    def lot_lookup(
+        lot: _ToolInt | None = None,
+        code: str | None = None,
+        query: str | None = None,
+        active_only: bool = False,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = plant_lookups.DEFAULT_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = plant_lookups.parse_lot_request(
+                lot=lot,
+                code=code,
+                query=query,
+                active_only=active_only,
+                page=page,
+                page_size=page_size,
+            )
+        except plant_lookups.PlantLookupError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        def action() -> dict:
+            records, has_more = source.lot_lookup(request)
+            return plant_lookups.lots_view(records, request, has_more=has_more)
 
         return safe(action)
 

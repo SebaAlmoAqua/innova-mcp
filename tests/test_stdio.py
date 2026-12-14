@@ -72,6 +72,33 @@ SQL_COUNT = {
         "arguments": {"table": "demo_lots"},
     },
 }
+MATERIAL_LOOKUP = {
+    "jsonrpc": "2.0",
+    "id": 9,
+    "method": "tools/call",
+    "params": {
+        "name": "material_lookup",
+        "arguments": {"query": "raw", "page": 1, "page_size": 1},
+    },
+}
+ORDER_LOOKUP = {
+    "jsonrpc": "2.0",
+    "id": 10,
+    "method": "tools/call",
+    "params": {
+        "name": "order_lookup",
+        "arguments": {"material": 9001, "include_lines": False},
+    },
+}
+LOT_LOOKUP = {
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+        "name": "lot_lookup",
+        "arguments": {"query": "cert-001"},
+    },
+}
 
 
 def _send(process, message):
@@ -192,6 +219,9 @@ def test_stdio_server_serves_the_demo_catalog():
             "sql_tables",
             "sql_columns",
             "sql_count",
+            "material_lookup",
+            "order_lookup",
+            "lot_lookup",
         }
 
         _send(process, SEARCH)
@@ -233,6 +263,27 @@ def test_stdio_server_serves_the_demo_catalog():
         assert payload["approximate"] is True
         assert payload["source"] == "sys.partitions"
         assert payload["approx_rows"] > 0
+
+        _send(process, MATERIAL_LOOKUP)
+        payload = json.loads(_reply(process, 9)["result"]["content"][0]["text"])
+        assert [item["code"] for item in payload["items"]] == ["SYN-RAW-001"]
+        assert payload["returned"] == 1
+        assert payload["has_more"] is True
+        assert len(payload["items"][0]["packaging"]) == 2
+        assert "verify live Innova" in payload["warning"]
+
+        _send(process, ORDER_LOOKUP)
+        payload = json.loads(_reply(process, 10)["result"]["content"][0]["text"])
+        assert [item["order"] for item in payload["items"]] == [9501, 9504]
+        assert payload["items"][0]["lines"] == []
+        assert payload["items"][0]["lines_truncated"] is False
+        assert "verify live Innova" in payload["warning"]
+
+        _send(process, LOT_LOOKUP)
+        payload = json.loads(_reply(process, 11)["result"]["content"][0]["text"])
+        assert [item["lot"] for item in payload["items"]] == [9701]
+        assert payload["filters"]["query"] == "cert-001"
+        assert "verify live Innova" in payload["warning"]
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
