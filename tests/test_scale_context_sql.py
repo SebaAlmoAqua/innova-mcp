@@ -271,7 +271,9 @@ def test_target_query_is_bound_and_requires_exact_controller_and_scripting_error
     assert f"b.obj LIKE '{CONTROLLER_PREFIX}[1-9]%'" in statement
     assert "NOT LIKE '%[^0-9]%'" in statement
     assert "LEN(b.obj) - LEN('" + CONTROLLER_PREFIX + "') <= 10" in statement
-    assert "CAST(" in statement and "AS BIGINT" in statement
+    assert "TRY_CONVERT(BIGINT" in statement
+    assert "SUBSTRING(b.obj, LEN('" + CONTROLLER_PREFIX + "') + 1," in statement
+    assert "LEN(b.obj))" in statement
     lowered = statement.lower()
     assert "b.info" not in lowered
     assert "b.application" not in lowered
@@ -297,13 +299,16 @@ def test_initialization_query_joins_same_full_object_and_application_in_window(
     assert "e.obj = i.obj" in statement
     assert "e.application = i.application" in statement
     assert "i.message LIKE 'Initializing %'" in statement
-    assert "i.regtime >= ? AND i.regtime <= ?" in statement
+    assert "i.regtime >= ? AND i.regtime < ?" in statement
     assert "i.id <> e.id" in statement
     assert "ORDER BY i.regtime, i.id" in statement
     assert "LIKE 'Initializing Empaque [1-9]% took _%'" in statement
     assert "NOT LIKE '%[^0-9]%'" in statement
-    assert "THEN CAST(" in statement and "AS INT)" in statement
+    assert "THEN TRY_CONVERT(INT," in statement
     assert "ELSE NULL END" in statement
+    assert "SUBSTRING(i.message, 22," in statement
+    assert "CASE WHEN CHARINDEX(' took ', i.message) >= 23" in statement
+    assert "CHARINDEX(' took ', i.message) - 22 ELSE 1 END" in statement
     assert statement.count("?") == 3
     assert params == [
         EVENT_ID,
@@ -346,6 +351,52 @@ def test_device_query_selects_only_active_scale_and_printer_candidates(
     assert params is None
     assert connection.cursor_instance.fetchmany_limits[-1] == 101
     assert MAX_DEVICE_ROWS == 100
+
+
+def test_initialization_rows_outside_strict_window_are_ignored(monkeypatch):
+    enable_sources(monkeypatch)
+    _connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        row_sets=[
+            [target_row()],
+            [
+                init_row(
+                    event_ref=6993,
+                    regtime=datetime(2026, 12, 14, 10, 0),
+                    station_number=3,
+                ),
+                init_row(
+                    event_ref=6989,
+                    regtime=datetime(2026, 12, 14, 9, 59),
+                    station_number=4,
+                ),
+                init_row(
+                    event_ref=6990,
+                    regtime=EVENT_TIME,
+                    station_number=1,
+                ),
+                init_row(
+                    event_ref=6991,
+                    regtime=EVENT_TIME + timedelta(minutes=1),
+                    station_number=2,
+                ),
+                init_row(
+                    event_ref=6992,
+                    regtime=datetime(2026, 12, 14, 11, 59),
+                    station_number=5,
+                ),
+            ],
+            [],
+        ],
+    )
+
+    result = catalog().scale_context(EVENT_ID, 2)
+
+    assert [item["event_ref"] for item in result["initializations"]] == [
+        6993,
+        6992,
+    ]
+    assert result["truncated"] is False
 
 
 def test_unknown_initialization_abstains_through_truncated_flag(monkeypatch):

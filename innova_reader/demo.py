@@ -59,6 +59,38 @@ _DEMO_SCALE_EVENTS: tuple[ScaleEvent, ...] = (
     ),
 )
 
+_DEMO_SCALE_CONTEXT: dict[int, dict[str, Any]] = {
+    1042: {
+        "controller_id": 105,
+        "event_time": datetime(2026, 12, 14, 12, 31, tzinfo=PLANT_TIMEZONE),
+        "initializations": (
+            {
+                "controller_id": 105,
+                "time": datetime(
+                    2026, 12, 14, 12, 1, tzinfo=PLANT_TIMEZONE
+                ),
+                "station_number": 1,
+                "event_ref": 1001,
+            },
+        ),
+        "devices": (
+            {
+                "device": 101,
+                "name": "M2200 Empaque 1",
+                "active": True,
+                "devicetype": 177,
+            },
+            {
+                "device": 102,
+                "name": "Impresora Empaque 1",
+                "active": True,
+                "devicetype": 156,
+            },
+        ),
+        "truncated": False,
+    },
+}
+
 _DEMO_DEVICES: tuple[DeviceRecord, ...] = (
     DeviceRecord(
         101, "Balanza Demo Recepción", True, 1, "10.20.0.11"
@@ -974,6 +1006,9 @@ class DemoCatalog:
             schema=matched.schema, table=matched.table, approx_rows=approx_rows
         )
 
+    def scale_events_available(self) -> bool:
+        return True
+
     def scale_events(
         self, start: datetime, end: datetime, limit: int
     ) -> tuple[ScaleEvent, ...]:
@@ -983,6 +1018,36 @@ class DemoCatalog:
             if start <= event.time < end
         ]
         return tuple(matches[:limit])
+
+    def scale_context(
+        self, event_ref: int, lookback_hours: int
+    ) -> dict[str, Any] | None:
+        if (
+            isinstance(event_ref, bool)
+            or not isinstance(event_ref, int)
+            or event_ref < 1
+        ):
+            raise ValueError("event_ref must be a positive integer")
+        if (
+            isinstance(lookback_hours, bool)
+            or not isinstance(lookback_hours, int)
+            or not 1 <= lookback_hours <= 24
+        ):
+            raise ValueError(
+                "lookback_hours must be an integer between 1 and 24"
+            )
+        template = _DEMO_SCALE_CONTEXT.get(event_ref)
+        if template is None:
+            return None
+        return {
+            "controller_id": template["controller_id"],
+            "event_time": template["event_time"],
+            "initializations": [
+                dict(item) for item in template["initializations"]
+            ],
+            "devices": [dict(item) for item in template["devices"]],
+            "truncated": template["truncated"],
+        }
 
     def device_inventory(
         self, request: DeviceInventoryRequest

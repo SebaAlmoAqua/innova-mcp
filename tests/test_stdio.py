@@ -192,6 +192,24 @@ DEVICE_STATUS_UNAVAILABLE = {
         "arguments": {"device_id": 101},
     },
 }
+SCALE_INCIDENT_CONTEXT_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 22,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_context",
+        "arguments": {"event_ref": "demo-scale-001", "lookback_hours": 24},
+    },
+}
+SCALE_INCIDENT_CONTEXT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 23,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_context",
+        "arguments": {"event_ref": "1042", "lookback_hours": 24},
+    },
+}
 
 
 def _send(process, message):
@@ -320,6 +338,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "report_analyze",
             "lot_cross_report",
             "scale_incident_search",
+            "scale_incident_context",
             "device_inventory",
             "device_status",
         }
@@ -425,6 +444,11 @@ def test_stdio_server_serves_the_demo_catalog():
         assert payload["error"] == "invalid_datetime"
         assert set(payload) == {"error", "detail"}
 
+        _send(process, SCALE_INCIDENT_CONTEXT_INVALID)
+        payload = json.loads(_reply(process, 22)["result"]["content"][0]["text"])
+        assert payload["error"] == "invalid_event_ref"
+        assert set(payload) == {"error", "detail"}
+
         _send(process, DEVICE_INVENTORY)
         payload = json.loads(_reply(process, 17)["result"]["content"][0]["text"])
         assert payload["status"] == "ok"
@@ -513,6 +537,18 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
         assert status["demo"] is False
         assert status["device"] is None
         assert "Balanza Demo" not in json.dumps(status)
+
+        _send(process, SCALE_INCIDENT_CONTEXT_UNAVAILABLE)
+        context = json.loads(
+            _reply(process, 23)["result"]["content"][0]["text"]
+        )
+        assert context["status"] == "source_unavailable"
+        assert context["demo"] is False
+        assert context["event_ref"] == "1042"
+        assert context["lookback_hours"] == 24
+        assert context["correlation"] is None
+        assert "indirect" in context["warning"].lower()
+        assert "demo-scale-001" not in json.dumps(context)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

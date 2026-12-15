@@ -22,30 +22,36 @@ CONTROLLER_PREFIX = (
 )
 _DEVICE_TYPES = (177, 156)
 
+_PREFIX_LEN = f"LEN('{CONTROLLER_PREFIX}')"
+_OBJ_SUFFIX = (
+    f"SUBSTRING(b.obj, {_PREFIX_LEN} + 1, LEN(b.obj))"
+)
+_TOOK_INDEX = "CHARINDEX(' took ', i.message)"
+_DURATION_TEXT = (
+    "SUBSTRING(i.message, 22,"
+    f" CASE WHEN {_TOOK_INDEX} >= 23 THEN {_TOOK_INDEX} - 22 ELSE 1 END)"
+)
+
 _TARGET_QUERY = (
     "SELECT TOP (2) b.id, b.regtime,"
-    " CAST(SUBSTRING(b.obj, LEN('" + CONTROLLER_PREFIX + "') + 1,"
-    " LEN(b.obj) - LEN('" + CONTROLLER_PREFIX + "')) AS BIGINT)"
+    f" TRY_CONVERT(BIGINT, {_OBJ_SUFFIX})"
     " FROM dbo.base_log AS b"
     " WHERE b.id = ?"
     " AND b.message LIKE '%ScriptingError%'"
     f" AND b.obj LIKE '{CONTROLLER_PREFIX}[1-9]%'"
-    " AND SUBSTRING(b.obj, LEN('" + CONTROLLER_PREFIX + "') + 1,"
-    " LEN(b.obj) - LEN('" + CONTROLLER_PREFIX + "')) NOT LIKE '%[^0-9]%'"
-    f" AND LEN(b.obj) - LEN('{CONTROLLER_PREFIX}') <= 10"
+    f" AND LEN(b.obj) > {_PREFIX_LEN}"
+    f" AND LEN(b.obj) - {_PREFIX_LEN} <= 10"
+    f" AND {_OBJ_SUFFIX} NOT LIKE '%[^0-9]%'"
 )
 
 _INITIALIZATIONS_QUERY = (
     "SELECT TOP (21) i.id, i.regtime,"
     " CASE"
     " WHEN i.message LIKE 'Initializing Empaque [1-9]% took _%'"
-    " AND CHARINDEX(' took ', i.message) >= 23"
-    " AND SUBSTRING(i.message, 22,"
-    " CHARINDEX(' took ', i.message) - 22) NOT LIKE '%[^0-9]%'"
-    " AND LEN(SUBSTRING(i.message, 22,"
-    " CHARINDEX(' took ', i.message) - 22)) <= 9"
-    " THEN CAST(SUBSTRING(i.message, 22,"
-    " CHARINDEX(' took ', i.message) - 22) AS INT)"
+    f" AND {_TOOK_INDEX} >= 23"
+    f" AND {_DURATION_TEXT} NOT LIKE '%[^0-9]%'"
+    f" AND LEN({_DURATION_TEXT}) <= 9"
+    f" THEN TRY_CONVERT(INT, {_DURATION_TEXT})"
     " ELSE NULL END"
     " FROM dbo.base_log AS i"
     " INNER JOIN dbo.base_log AS e ON e.id = ?"
@@ -53,7 +59,7 @@ _INITIALIZATIONS_QUERY = (
     " AND e.application = i.application"
     " WHERE i.id <> e.id"
     " AND i.message LIKE 'Initializing %'"
-    " AND i.regtime >= ? AND i.regtime <= ?"
+    " AND i.regtime >= ? AND i.regtime < ?"
     " ORDER BY i.regtime, i.id"
 )
 
@@ -149,6 +155,9 @@ def read_scale_context(
             raise ValueError("initialization row is incomplete")
         event_ref = _positive_sql_int(row[0], "initialization event ref")
         init_time = _plant_aware_time(row[1], "initialization time")
+        init_naive = init_time.astimezone(PLANT_TIMEZONE).replace(tzinfo=None)
+        if not start_naive <= init_naive < event_naive:
+            continue
         station = row[2]
         if station is None:
             truncated = True

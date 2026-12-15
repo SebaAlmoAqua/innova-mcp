@@ -13,9 +13,10 @@ a JSON-safe dictionary with only typed identifiers, a station number, candidate
 scale/printer device identifiers, a status of ``indirect``, ``ambiguous`` or
 ``insufficient``, a typed reason, missing-evidence codes, and fixed warnings.
 
-Only prior (at or before the event time) initialization records from the same
-controller in the supplied evidence are considered. Future and other-controller
-records are ignored. Conflicting prior station numbers or ``truncated=True``
+Only strictly prior (before the event time) initialization records from the
+same controller in the supplied evidence are considered. Equal, future and
+other-controller records are ignored. Conflicting prior station numbers or
+``truncated=True``
 abstain without candidates. Device matches require exact active device types
 and exact equipment names; substring matches and suffix-derived identifiers are
 never accepted. Output never asserts a box, a successful print, a cable fault,
@@ -235,7 +236,7 @@ def correlate_scale(
         for init_controller_id, init_time, station_number, event_ref in (
             parsed_initializations
         )
-        if init_controller_id == parsed_controller_id and init_time <= event_utc
+        if init_controller_id == parsed_controller_id and init_time < event_utc
     ]
     if not prior:
         result["reason"] = REASON_NO_PRIOR_INITIALIZATION

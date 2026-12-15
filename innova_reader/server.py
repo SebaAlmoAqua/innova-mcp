@@ -1,11 +1,12 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Sixteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Seventeen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
 plant lookups for materials, orders and lots, bounded scale incident
-evidence search with opt-in historical log reads, bounded passive device
+evidence search with opt-in historical log reads, bounded single-event scale
+historical context with opt-in log and device reads, bounded passive device
 inventory with opt-in historical configuration reads, and passive device
 status evidence with opt-in historical reads.
 Run with ``--demo`` for the synthetic catalog.
@@ -14,6 +15,7 @@ Run with ``--demo`` for the synthetic catalog.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Annotated, Any, Callable, Protocol, Sequence
 
@@ -28,6 +30,7 @@ from . import (
     incidents,
     plant_lookups,
     report_engine,
+    scale_correlation,
     sql_catalog,
 )
 from .adapter import (
@@ -39,13 +42,18 @@ from .adapter import (
 )
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
-from .device_status import DeviceStatusError, get_device_status
+from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 CROSS_REPORT_WARNING = (
     "Read-only historical NOLOCK query against the replica; not a transactional "
     "snapshot, UI parity is pending, and verify live Innova before operational "
     "changes."
+)
+MAX_SCALE_CONTEXT_LOOKBACK_HOURS = 24
+SCALE_CONTEXT_WARNING = (
+    "Indirect historical correlation only; never proves a specific box, a "
+    "successful print, live connectivity or root cause."
 )
 
 INSTRUCTIONS = (
@@ -77,6 +85,13 @@ INSTRUCTIONS = (
     "source_unavailable instead of falling back to demo data. In --demo it "
     "returns synthetic deterministic events marked demo=true. Raw log "
     "messages are never echoed. "
+    "scale_incident_context correlates one numeric event_ref from "
+    "scale_incident_search with bounded historical station and device "
+    "evidence up to 24 hours before the event; outside --demo it requires both "
+    "INNOVA_SCALE_LOGS and INNOVA_DEVICES opt-ins and otherwise returns "
+    "source_unavailable. It returns indirect historical evidence only, never "
+    "raw source mapping, raw messages, a specific box, a successful print or "
+    "root cause. "
     "device_inventory pages passive historical device configuration from "
     "dbo.base_devices with keyset pagination; historical reads require "
     "INNOVA_DEVICES opt-in and otherwise return source_unavailable without "
@@ -811,6 +826,113 @@ def build_server(source: Source) -> MCPServer:
             return {"error": exc.code, "detail": str(exc)}
         result["demo"] = bool(getattr(source, "is_demo", False))
         return result
+
+    @server.tool(
+        description=(
+            "Correlate one scale script-error event_ref (canonical positive "
+            "SQL integer string from scale_incident_search) with bounded "
+            "historical station initialization and device evidence up to "
+            "lookback_hours (integer 1-24) before the event. Outside --demo it "
+            "requires both scale log and device historical opt-ins and "
+            "otherwise returns status source_unavailable without demo "
+            "fallback. Returns the domain correlation under a separate key as "
+            "indirect historical evidence only; never returns the raw source "
+            "mapping, raw messages, a specific box, a successful print, live "
+            "connectivity or root cause. In --demo links the explicit "
+            "synthetic numeric event example 1042."
+        )
+    )
+    def scale_incident_context(
+        event_ref: str,
+        lookback_hours: _ToolInt,
+    ) -> dict:
+        if (
+            not isinstance(event_ref, str)
+            or not event_ref
+            or len(event_ref) > 10
+            or not event_ref.isascii()
+            or not event_ref.isdigit()
+            or event_ref[0] == "0"
+        ):
+            return {
+                "error": "invalid_event_ref",
+                "detail": (
+                    "event_ref must be a canonical positive SQL integer string"
+                ),
+            }
+        event_ref_number = int(event_ref)
+        if not 1 <= event_ref_number <= SQL_INT_MAX:
+            return {
+                "error": "invalid_event_ref",
+                "detail": (
+                    "event_ref must be a canonical positive SQL integer string"
+                ),
+            }
+        if (
+            isinstance(lookback_hours, bool)
+            or not isinstance(lookback_hours, int)
+            or not 1 <= lookback_hours <= MAX_SCALE_CONTEXT_LOOKBACK_HOURS
+        ):
+            return {
+                "error": "invalid_lookback_hours",
+                "detail": (
+                    "lookback_hours must be an integer between 1 and "
+                    f"{MAX_SCALE_CONTEXT_LOOKBACK_HOURS}"
+                ),
+            }
+        demo = bool(getattr(source, "is_demo", False))
+
+        def result(
+            status: str, correlation: dict | None = None
+        ) -> dict:
+            return {
+                "status": status,
+                "demo": demo,
+                "event_ref": event_ref,
+                "lookback_hours": lookback_hours,
+                "correlation": correlation,
+                "warning": SCALE_CONTEXT_WARNING,
+            }
+
+        context_callable = getattr(source, "scale_context", None)
+        if not callable(context_callable):
+            return result("source_unavailable")
+        if not demo:
+            for gate_name in (
+                "scale_events_available",
+                "device_status_available",
+            ):
+                gate = getattr(source, gate_name, None)
+                if not callable(gate):
+                    return result("source_unavailable")
+                try:
+                    allowed = bool(gate())
+                except Exception:
+                    return result("source_unavailable")
+                if not allowed:
+                    return result("source_unavailable")
+        try:
+            mapping = context_callable(
+                event_ref_number, lookback_hours
+            )
+        except TimeoutError:
+            return result("source_timeout")
+        except Exception:
+            return result("source_error")
+        if mapping is None:
+            return result("not_found")
+        if not isinstance(mapping, Mapping):
+            return result("source_error")
+        try:
+            correlation = scale_correlation.correlate_scale(**mapping)
+            if not isinstance(correlation, Mapping):
+                return result("source_error")
+            normalized = dict(correlation)
+        except TimeoutError:
+            return result("source_timeout")
+        except Exception:
+            return result("source_error")
+        return result("ok", normalized)
 
     @server.tool(
         description=(

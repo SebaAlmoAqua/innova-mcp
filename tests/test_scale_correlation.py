@@ -136,12 +136,16 @@ def test_future_initializations_are_ignored_for_selection_and_conflicts():
     assert only_future["missing_evidence"] == ["prior_initialization"]
 
 
-def test_equal_timestamp_initialization_is_prior():
+def test_equal_timestamp_initialization_is_not_prior():
     result = run(initializations=[init(time=EVENT_TIME)])
 
-    assert result["status"] == "indirect"
-    assert result["station_number"] == 5
-    assert result["evidence_event_refs"] == [1001]
+    assert result["status"] == "insufficient"
+    assert result["reason"] == "no_prior_initialization"
+    assert result["station_number"] is None
+    assert result["evidence_event_refs"] == []
+    assert result["candidate_scale_ids"] == []
+    assert result["candidate_printer_ids"] == []
+    assert result["missing_evidence"] == ["prior_initialization"]
 
 
 def test_other_controller_initializations_are_ignored():

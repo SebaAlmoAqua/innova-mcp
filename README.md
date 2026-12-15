@@ -23,6 +23,7 @@ flowchart TD
     B --> W["order_lookup: bounded orders and lines"]
     B --> X["lot_lookup: bounded lots"]
     B --> AC["scale_incident_search: bounded scale script-error evidence"]
+    B --> AG["scale_incident_context: bounded single-event historical context"]
     B --> AE["device_inventory: bounded passive device configuration"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
@@ -50,6 +51,10 @@ flowchart TD
     AD -->|"--demo"| H
     AD -->|"INNOVA_SCALE_LOGS=1 historical adapter"| I
     AD -->|"not opted in or no source"| AF["source_unavailable"]
+    AG --> AH["Scale correlation domain: indirect historical evidence only"]
+    AH -->|"--demo"| H
+    AH -->|"INNOVA_SCALE_LOGS=1 and INNOVA_DEVICES=1 historical adapter"| I
+    AH -->|"not opted in or no source"| AF
     AE --> AFE["Device inventory domain: validation, keyset paging, IPv4-only exposure"]
     AFE -->|"--demo"| H
     AFE -->|"INNOVA_DEVICES=1 historical adapter"| I
@@ -139,6 +144,16 @@ root, select the virtual environment's Python executable and pass
     `demo: false`, never synthetic evidence. Results never prove live
     connectivity, event codes are never diagnosed, and raw printer text,
     event info and addresses are never returned.
+17. Call `scale_incident_context` with
+    `{"event_ref":"1042","lookback_hours":24}` to correlate one numeric scale
+    event with bounded historical station and device evidence. Outside
+    `--demo` it requires both `INNOVA_SCALE_LOGS=1` and `INNOVA_DEVICES=1`;
+    without both it returns `status: "source_unavailable"` and `demo: false`,
+    never synthetic rows. In `--demo` the explicit synthetic numeric event
+    example `1042` links deterministic synthetic evidence; the existing
+    nonnumeric search event refs are rejected. Results are indirect historical
+    evidence only and never assert a specific box, successful print, cable
+    fault or root cause.
 
 ## Safety boundaries
 
@@ -292,6 +307,56 @@ Example MCP arguments for the demo window:
     "start": "2026-12-14T12:30:00-03:00",
     "end": "2026-12-14T16:35:00-03:00",
     "max_rows": 50
+  }
+}
+```
+
+## Scale incident context
+
+`scale_incident_context(event_ref, lookback_hours)` correlates one scale
+script-error event with bounded historical station initialization and device
+evidence through the pure `innova_reader/scale_correlation.py` domain. Both
+arguments are required.
+
+- `event_ref` must be a canonical positive SQL integer string as returned by
+  `scale_incident_search` (`"1"` to `"2147483647"` with no sign, whitespace,
+  leading zero or non-ASCII digits). Other values fail with
+  `error: "invalid_event_ref"`.
+- `lookback_hours` must be a strict integer from 1 to 24; booleans and values
+  outside the range fail with `error: "invalid_lookback_hours"`. Validation
+  runs before any source read and returns only `error` and a safe `detail`.
+- The server calls optional `source.scale_context(int(event_ref),
+  lookback_hours)` only. Outside `--demo`, the source must also expose both
+  `scale_events_available` and `device_status_available` callables returning
+  truthy; missing, disabled or unconfigured sources return
+  `status: "source_unavailable"` with `correlation: null`, `demo: false` and
+  no demo fallback. No implicit window expansion, device probe, raw log
+  storage or memory write occurs.
+- A source returning `None` yields `status: "not_found"`. Otherwise the
+  returned kwargs mapping is passed to `correlate_scale(**mapping)` and never
+  returned itself: the response holds the domain correlation under a separate
+  `correlation` key together with `status`, `demo`, `event_ref`,
+  `lookback_hours` and an indirect-historical-only warning. Status is `ok`,
+  `not_found`, `source_unavailable`, `source_timeout` or `source_error`;
+  source and domain failures map to redacted `source_timeout`/`source_error`
+  without echoing exception details.
+- In `--demo` mode event_ref `"1042"` links a deterministic synthetic
+  initialization on station 1 from controller 105 and exact synthetic
+  `M2200 Empaque 1` (devicetype 177) and `Impresora Empaque 1` (devicetype
+  156) device rows at the synthetic `2026-12-14T12:31:00-03:00` event time.
+  The existing nonnumeric `demo-scale-001` search event ref is left unchanged
+  and is not accepted by this tool; use the explicit numeric example `1042`.
+  Unknown numeric refs return `not_found`, and demo responses are marked
+  `demo: true`.
+
+Example MCP arguments for the demo:
+
+```json
+{
+  "name": "scale_incident_context",
+  "arguments": {
+    "event_ref": "1042",
+    "lookback_hours": 24
   }
 }
 ```
@@ -583,7 +648,7 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-16-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
+17-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
 without demo fallback, typed invalid-window/limit validation before source
@@ -591,7 +656,14 @@ reads, optional `scale_events` invocation, timeout redaction, opt-in
 `INNOVA_SCALE_LOGS=1` gating without reads, the fixed parameterized
 `base_log` adapter query, plant-time window conversion, allowlisted evidence
 codes, redacted adapter failures, and end-to-end stdio calls in demo and
-unconfigured modes. Device inventory coverage includes typed filter and
+unconfigured modes. Scale incident context coverage includes required
+arguments and canonical numeric event-ref validation, strict 1-24 hour
+validation before source reads, both-gate non-demo availability,
+`source_unavailable` without demo fallback, controlled domain-stub
+transport, separate `correlation` key with no raw mapping or raw device
+names, redacted source and domain timeout/error failures, deterministic
+demo linking for synthetic numeric event `1042`, `not_found` handling, and
+offline stdio discovery/invalid-input/unconfigured calls. Device inventory coverage includes typed filter and
 keyset validation before source reads, env opt-in gates without reads,
 fixed `TOP (?)`/`CHARINDEX` parameterized `base_devices` SQL, `fetchmany`
 `max_rows + 1` pagination, IPv4-only address validation with
@@ -616,6 +688,7 @@ innova_reader/report_engine.py pure generic report analysis, equivalence and gra
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
+innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure
 innova_reader/device_status.py pure passive device status view, freshness and safe codes
 innova_reader/device_status_sql.py fixed parameterized device status evidence reader
@@ -633,7 +706,10 @@ lookups are read-only, bounded previews of the historical replica and must be
 verified against live Innova before operational use. Historical scale log
 reads are opt-in only (`INNOVA_SCALE_LOGS=1`) and this offline pilot makes no
 live-query claim; `scale_incident_search` returns synthetic evidence in demo
-mode and `source_unavailable` when not opted in. Passive device inventory is
+mode and `source_unavailable` when not opted in, and
+`scale_incident_context` is indirect historical evidence only, requiring both
+`INNOVA_SCALE_LOGS=1` and `INNOVA_DEVICES=1` outside demo and never proving a
+specific box, successful print, cable fault or root cause. Passive device inventory is
 opt-in configuration evidence only (`INNOVA_DEVICES=1`, optional validated
 IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`) plus opt-in passive historical
 device status evidence (`device_status`, same `INNOVA_DEVICES=1` gate); it
