@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import kg_query
+from . import kg_query, kg_traversal
 from .kg_model import (
     GraphEdge,
     GraphNode,
@@ -701,6 +701,193 @@ def search_graph(
     try:
         status = _read_status_from_connection(connection)
         return _search_from_connection(connection, status, request)
+    except KnowledgeGraphError:
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise KnowledgeGraphError("graph source is unreadable") from exc
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+
+_EDGE_COLUMNS = (
+    "src_id, dst_id, rel_type, confidence, edge_class, "
+    "impact_reverse, impact_forward, path_allowed, evidence_ref"
+)
+_IN_CHUNK_SIZE = 500
+
+
+def _snapshot_fields(status: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "snapshot_id": status["snapshot_id"],
+        "schema_version": status["schema_version"],
+        "builder_version": status["builder_version"],
+        "built_at": status["built_at"],
+        "source_hash": status["source_hash"],
+        "demo": status["demo"],
+    }
+
+
+def _edge_views_from_rows(
+    rows: Sequence[sqlite3.Row],
+) -> list[dict[str, Any]]:
+    return [kg_traversal.normalize_edge(dict(row)) for row in rows]
+
+
+def _neighbors_from_connection(
+    connection: sqlite3.Connection,
+    status: dict[str, Any],
+    request: kg_traversal.GraphNeighborsRequest,
+) -> dict[str, Any]:
+    focus_row = connection.execute(
+        f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n WHERE n.node_id = ?",
+        (request.node_id,),
+    ).fetchone()
+    if focus_row is None:
+        payload = {
+            "status": "not_found",
+            "node": None,
+            "edges": [],
+            "neighbors": [],
+            "total_edges": 0,
+            "truncated": False,
+            "rebuild_hint": kg_traversal.REBUILD_HINT,
+        }
+        payload.update(_snapshot_fields(status))
+        return payload
+    focus = kg_query.row_to_summary(dict(focus_row))
+    degree_row = connection.execute(
+        "SELECT COUNT(*) FROM kg_edges WHERE src_id = ? OR dst_id = ?",
+        (request.node_id, request.node_id),
+    ).fetchone()
+    total_degree = int(degree_row[0])
+    if request.direction == "out":
+        rows = connection.execute(
+            f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE src_id = ?",
+            (request.node_id,),
+        ).fetchall()
+    elif request.direction == "in":
+        rows = connection.execute(
+            f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE dst_id = ?",
+            (request.node_id,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            f"SELECT {_EDGE_COLUMNS} FROM kg_edges "
+            "WHERE src_id = ? OR dst_id = ?",
+            (request.node_id, request.node_id),
+        ).fetchall()
+    edge_views = _edge_views_from_rows(rows)
+    node_summaries: dict[str, dict[str, Any]] = {request.node_id: focus}
+    neighbor_ids = sorted(
+        (
+            {view["src_id"] for view in edge_views}
+            | {view["dst_id"] for view in edge_views}
+        )
+        - {request.node_id}
+    )
+    for start in range(0, len(neighbor_ids), _IN_CHUNK_SIZE):
+        chunk = neighbor_ids[start : start + _IN_CHUNK_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        node_rows = connection.execute(
+            f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n "
+            f"WHERE n.node_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for row in node_rows:
+            summary = kg_query.row_to_summary(dict(row))
+            node_summaries[summary["node_id"]] = summary
+    payload = kg_traversal._compute_neighbors_core(
+        request, node_summaries, edge_views, total_degree
+    )
+    payload.update(_snapshot_fields(status))
+    return payload
+
+
+def _impact_from_connection(
+    connection: sqlite3.Connection,
+    status: dict[str, Any],
+    request: kg_traversal.GraphImpactRequest,
+) -> dict[str, Any]:
+    def get_node(node_id: str) -> dict[str, Any] | None:
+        row = connection.execute(
+            f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n WHERE n.node_id = ?",
+            (node_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return kg_query.row_to_summary(dict(row))
+
+    def get_degree(node_id: str) -> int:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM kg_edges WHERE src_id = ? OR dst_id = ?",
+            (node_id, node_id),
+        ).fetchone()
+        return int(row[0])
+
+    if request.direction == "forward":
+        edge_sql = (
+            f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE src_id = ?"
+        )
+    else:
+        edge_sql = (
+            f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE dst_id = ?"
+        )
+
+    def get_edges(node_id: str) -> list[dict[str, Any]]:
+        rows = connection.execute(edge_sql, (node_id,)).fetchall()
+        return _edge_views_from_rows(rows)
+
+    payload = kg_traversal.compute_impact_core(
+        request, get_node, get_degree, get_edges
+    )
+    payload.update(_snapshot_fields(status))
+    return payload
+
+
+def read_graph_neighbors(
+    configured_path: Path,
+    request: kg_traversal.GraphNeighborsRequest,
+) -> dict[str, Any] | None:
+    """Read bounded 1-hop adjacency from one snapshot, read-only per call."""
+    if not isinstance(request, kg_traversal.GraphNeighborsRequest):
+        raise KnowledgeGraphValidationError(
+            "request must be a GraphNeighborsRequest"
+        )
+    connection = _open_readonly_connection(configured_path)
+    if connection is None:
+        return None
+    try:
+        status = _read_status_from_connection(connection)
+        return _neighbors_from_connection(connection, status, request)
+    except KnowledgeGraphError:
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise KnowledgeGraphError("graph source is unreadable") from exc
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+
+def read_graph_impact(
+    configured_path: Path,
+    request: kg_traversal.GraphImpactRequest,
+) -> dict[str, Any] | None:
+    """Run bounded impact or shortest path from one snapshot, read-only."""
+    if not isinstance(request, kg_traversal.GraphImpactRequest):
+        raise KnowledgeGraphValidationError(
+            "request must be a GraphImpactRequest"
+        )
+    connection = _open_readonly_connection(configured_path)
+    if connection is None:
+        return None
+    try:
+        status = _read_status_from_connection(connection)
+        return _impact_from_connection(connection, status, request)
     except KnowledgeGraphError:
         raise
     except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:

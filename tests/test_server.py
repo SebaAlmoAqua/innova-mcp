@@ -16,6 +16,7 @@ from innova_reader import (
     incident_memory,
     kg_model,
     kg_sqlite,
+    kg_traversal,
     plant_lookups,
     sap_packing,
     scale_correlation,
@@ -89,8 +90,33 @@ def test_lists_only_the_catalog_tools():
         "incident_memory_record",
         "innova_graph_status",
         "innova_graph_search",
+        "innova_graph_neighbors",
+        "innova_graph_impact",
     }
     assert set(tools["innova_graph_status"].input_schema["properties"]) == set()
+    assert set(tools["innova_graph_neighbors"].input_schema["properties"]) == {
+        "node_id",
+        "direction",
+        "rel_types",
+        "include_inactive",
+        "max_edges",
+    }
+    assert set(
+        tools["innova_graph_neighbors"].input_schema.get("required", [])
+    ) == {"node_id"}
+    assert set(tools["innova_graph_impact"].input_schema["properties"]) == {
+        "node_id",
+        "direction",
+        "target_node_id",
+        "max_depth",
+        "max_nodes",
+        "rel_types",
+        "allow_hubs",
+        "include_inactive",
+    }
+    assert set(
+        tools["innova_graph_impact"].input_schema.get("required", [])
+    ) == {"node_id"}
     assert set(tools["innova_graph_search"].input_schema["properties"]) == {
         "query",
         "kind",
@@ -4154,3 +4180,370 @@ def test_innova_graph_search_reads_direct_sqlite_and_manifest_end_to_end(
         )
         assert diacritic["status"] == "ok"
         assert diacritic["items"][0]["node_id"] == "form:285"
+
+
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("innova_graph_neighbors", {"node_id": "bad node"}),
+        ("innova_graph_neighbors", {"node_id": "form:285", "direction": "sideways"}),
+        ("innova_graph_neighbors", {"node_id": "form:285", "max_edges": 0}),
+        ("innova_graph_neighbors", {"node_id": "form:285", "max_edges": 201}),
+        ("innova_graph_neighbors", {"node_id": "form:285", "max_edges": True}),
+        ("innova_graph_neighbors", {"node_id": "form:285", "rel_types": ["bad rel"]}),
+        (
+            "innova_graph_neighbors",
+            {
+                "node_id": "form:285",
+                "rel_types": [f"rel_{index}" for index in range(21)],
+            },
+        ),
+        ("innova_graph_impact", {"node_id": "form:285", "direction": "both"}),
+        ("innova_graph_impact", {"node_id": "form:285", "direction": "out"}),
+        ("innova_graph_impact", {"node_id": "bad node"}),
+        (
+            "innova_graph_impact",
+            {"node_id": "form:285", "target_node_id": "bad target"},
+        ),
+        ("innova_graph_impact", {"node_id": "form:285", "max_depth": 5}),
+        ("innova_graph_impact", {"node_id": "form:285", "max_depth": True}),
+        ("innova_graph_impact", {"node_id": "form:285", "max_nodes": 201}),
+        ("innova_graph_impact", {"node_id": "form:285", "max_nodes": True}),
+        (
+            "innova_graph_impact",
+            {"node_id": "form:285", "rel_types": ["bad rel"]},
+        ),
+    ],
+)
+def test_graph_traversal_tools_validate_before_any_disk_or_env_access(
+    monkeypatch, name, arguments
+):
+    def forbidden_resolve():
+        raise AssertionError("graph path must not be resolved before validation")
+
+    monkeypatch.setattr(kg_model, "resolve_graph_path", forbidden_resolve)
+    payload = call(name, arguments)
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+
+
+def test_innova_graph_neighbors_demo_is_deterministic_and_ignores_env(
+    tmp_path, monkeypatch
+):
+    from innova_reader.demo import demo_graph_data
+
+    snapshot, _, _ = demo_graph_data()
+    missing = tmp_path / "missing.sqlite"
+    for env_value in (str(missing), ":memory:"):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", env_value)
+        first = call("innova_graph_neighbors", {"node_id": "form:285"})
+        second = call("innova_graph_neighbors", {"node_id": "form:285"})
+        assert first == second
+        assert first["status"] == "ok"
+        assert first["demo"] is True
+        assert first["snapshot_id"] == 1
+        assert first["schema_version"] == snapshot.schema_version
+        assert first["builder_version"] == snapshot.builder_version
+        assert first["built_at"] == snapshot.built_at
+        assert first["source_hash"] == snapshot.source_hash
+        assert first["node"]["node_id"] == "form:285"
+        assert first["node"]["degree"] == 3
+        assert first["node"]["hub"] is False
+        assert [item["node_id"] for item in first["neighbors"]] == [
+            "menu_node:751",
+            "table:dbo.proc_lots",
+            "table:dbo.proc_packs",
+        ]
+        assert first["total_edges"] == 3
+        assert first["truncated"] is False
+        assert first["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert first["warning"] == kg_model.GRAPH_WARNING
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_impact_demo_blast_radius_and_shortest_path(
+    tmp_path, monkeypatch
+):
+    from innova_reader.demo import demo_graph_data
+
+    snapshot, _, _ = demo_graph_data()
+    missing = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(missing))
+
+    blast = call(
+        "innova_graph_impact",
+        {
+            "node_id": "table:dbo.proc_packs",
+            "direction": "reverse",
+            "max_depth": 1,
+        },
+    )
+    assert blast["status"] == "ok"
+    assert blast["demo"] is True
+    assert blast["mode"] == "impact"
+    assert blast["direction"] == "reverse"
+    assert blast["snapshot_id"] == 1
+    assert blast["schema_version"] == snapshot.schema_version
+    assert blast["start_node"]["node_id"] == "table:dbo.proc_packs"
+    assert [
+        (item["node_id"], item["depth"]) for item in blast["impacted_nodes"]
+    ] == [("form:285", 1)]
+    assert blast["impacted_nodes"][0]["via_rel_type"] == "reads"
+    assert blast["impacted_nodes"][0]["via_confidence"] == "static_parse"
+    assert blast["impacted_nodes"][0]["via_evidence_ref"] == "demo_form_packs"
+    assert blast["counts_by_kind"] == {"form": 1}
+    assert blast["hub_skipped"] == []
+    assert blast["truncated"] is False
+    assert blast["nodes_omitted"] == 0
+    assert blast["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+    assert blast["warning"] == kg_model.GRAPH_WARNING
+
+    path = call(
+        "innova_graph_impact",
+        {
+            "node_id": "menu_node:751",
+            "target_node_id": "table:dbo.proc_lots",
+            "direction": "forward",
+            "max_depth": 3,
+        },
+    )
+    assert path["status"] == "ok"
+    assert path["demo"] is True
+    assert path["mode"] == "shortest_path"
+    assert path["path_found"] is True
+    assert path["hop_count"] == 2
+    assert [node["node_id"] for node in path["path_nodes"]] == [
+        "menu_node:751",
+        "form:285",
+        "table:dbo.proc_lots",
+    ]
+    assert [
+        (edge["src_id"], edge["dst_id"]) for edge in path["path_edges"]
+    ] == [
+        ("menu_node:751", "form:285"),
+        ("form:285", "table:dbo.proc_lots"),
+    ]
+    assert path["hub_skipped"] == []
+    assert path["truncated"] is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_traversal_live_unavailable_and_no_demo_fallback(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    monkeypatch.delenv("INNOVA_GRAPH_DB", raising=False)
+
+    neighbors = counting_call(
+        source, "innova_graph_neighbors", {"node_id": "form:285"}
+    )
+    assert neighbors["status"] == "source_unavailable"
+    assert neighbors["demo"] is False
+    assert neighbors["node"] is None
+    assert neighbors["edges"] == []
+    assert neighbors["neighbors"] == []
+    assert neighbors["total_edges"] == 0
+    assert neighbors["truncated"] is False
+    assert neighbors["warning"] == kg_model.GRAPH_WARNING
+    assert neighbors["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+    assert "form:285" not in json.dumps(neighbors)
+
+    impact = counting_call(
+        source, "innova_graph_impact", {"node_id": "table:dbo.proc_packs"}
+    )
+    assert impact["status"] == "source_unavailable"
+    assert impact["demo"] is False
+    assert impact["mode"] == "impact"
+    assert impact["direction"] == "reverse"
+    assert impact["start_node"] is None
+    assert impact["impacted_nodes"] == []
+    assert impact["counts_by_kind"] == {}
+    assert impact["traversed_edges"] == []
+    assert impact["hub_skipped"] == []
+    assert impact["truncated"] is False
+    assert impact["nodes_omitted"] == 0
+    assert impact["edges_examined"] == 0
+    assert impact["warning"] == kg_model.GRAPH_WARNING
+    assert impact["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+    assert "table:dbo.proc_packs" not in json.dumps(impact)
+
+    shortest_failure = counting_call(
+        source,
+        "innova_graph_impact",
+        {"node_id": "form:285", "target_node_id": "table:dbo.proc_packs"},
+    )
+    assert shortest_failure["status"] == "source_unavailable"
+    assert shortest_failure["mode"] == "shortest_path"
+    assert shortest_failure["path_found"] is False
+    assert shortest_failure["hop_count"] is None
+
+    for invalid in (
+        "",
+        "   ",
+        ":memory:",
+        "file:graph.sqlite",
+        "relative/graph.sqlite",
+        "\\\\server\\share\\graph.sqlite",
+        "//server/share/graph.sqlite",
+    ):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", invalid)
+        assert counting_call(
+            source, "innova_graph_neighbors", {"node_id": "form:285"}
+        ) == neighbors
+        assert counting_call(
+            source, "innova_graph_impact", {"node_id": "table:dbo.proc_packs"}
+        ) == impact
+
+    missing = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(missing))
+    assert counting_call(
+        source, "innova_graph_neighbors", {"node_id": "form:285"}
+    ) == neighbors
+    assert counting_call(
+        source, "innova_graph_impact", {"node_id": "table:dbo.proc_packs"}
+    ) == impact
+    assert not missing.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_traversal_live_reports_schema_and_redacted_errors(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    snapshot, nodes, edges = _server_graph()
+
+    incompatible = tmp_path / "schema.sqlite"
+    kg_sqlite.write_snapshot(incompatible, snapshot, nodes, edges)
+    connection = sqlite3.connect(str(incompatible))
+    try:
+        connection.execute(
+            "UPDATE kg_snapshots SET schema_version = '9.9.9' WHERE snapshot_id = 1"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(incompatible))
+    for name, arguments in (
+        ("innova_graph_neighbors", {"node_id": "form:285"}),
+        ("innova_graph_impact", {"node_id": "form:285"}),
+    ):
+        payload = counting_call(source, name, arguments)
+        assert payload["status"] == "schema_incompatible"
+        assert payload["demo"] is False
+        assert str(incompatible) not in json.dumps(payload)
+
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(directory))
+    corrupt = tmp_path / "corrupt.sqlite"
+    corrupt.write_bytes(b"not a sqlite database secret detail")
+    malformed = tmp_path / "current.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    for target in (directory, corrupt, malformed):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", str(target))
+        for name, arguments in (
+            ("innova_graph_neighbors", {"node_id": "form:285"}),
+            ("innova_graph_impact", {"node_id": "form:285"}),
+        ):
+            payload = counting_call(source, name, arguments)
+            assert payload["status"] == "source_error"
+            assert payload["demo"] is False
+            assert str(target) not in json.dumps(payload)
+            assert "not a sqlite database" not in json.dumps(payload)
+
+
+def test_innova_graph_traversal_live_direct_and_manifest_end_to_end(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    snapshot, nodes, edges = _server_graph()
+    source = _Unconfigured()
+
+    for use_manifest in (False, True):
+        case_dir = tmp_path / ("manifest" if use_manifest else "direct")
+        case_dir.mkdir()
+        if use_manifest:
+            generation, pointer = kg_sqlite.publish_generation(
+                case_dir, snapshot, nodes, edges
+            )
+            target = pointer
+        else:
+            generation = case_dir / "direct.sqlite"
+            kg_sqlite.write_snapshot(generation, snapshot, nodes, edges)
+            target = generation
+        before = generation.read_bytes()
+        monkeypatch.setenv("INNOVA_GRAPH_DB", str(target))
+
+        neighbors = counting_call(
+            source, "innova_graph_neighbors", {"node_id": "form:285"}
+        )
+        assert neighbors["status"] == "ok"
+        assert neighbors["demo"] is False
+        assert neighbors["snapshot_id"] == 1
+        assert neighbors["schema_version"] == snapshot.schema_version
+        assert neighbors["builder_version"] == snapshot.builder_version
+        assert neighbors["built_at"] == snapshot.built_at
+        assert neighbors["source_hash"] == snapshot.source_hash
+        assert neighbors["node"]["node_id"] == "form:285"
+        assert neighbors["total_edges"] == 3
+        assert neighbors["truncated"] is False
+        assert neighbors["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert neighbors["warning"] == kg_model.GRAPH_WARNING
+
+        impact = counting_call(
+            source,
+            "innova_graph_impact",
+            {"node_id": "layout:412", "direction": "reverse", "max_depth": 2},
+        )
+        assert impact["status"] == "ok"
+        assert impact["demo"] is False
+        assert impact["mode"] == "impact"
+        assert [
+            (item["node_id"], item["depth"]) for item in impact["impacted_nodes"]
+        ] == [("form:285", 1)]
+        assert impact["impacted_nodes"][0]["via_rel_type"] == "uses_layout"
+        assert impact["impacted_nodes"][0]["via_confidence"] == "explicit_fk"
+        assert impact["impacted_nodes"][0]["via_evidence_ref"] == "demo_form_layout"
+        assert impact["counts_by_kind"] == {"form": 1}
+        assert impact["hub_skipped"] == []
+        assert impact["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert impact["warning"] == kg_model.GRAPH_WARNING
+
+        shortest = counting_call(
+            source,
+            "innova_graph_impact",
+            {
+                "node_id": "layout:412",
+                "target_node_id": "form:285",
+                "direction": "reverse",
+                "max_depth": 2,
+            },
+        )
+        assert shortest["status"] == "ok"
+        assert shortest["mode"] == "shortest_path"
+        assert shortest["path_found"] is True
+        assert shortest["hop_count"] == 1
+        assert [node["node_id"] for node in shortest["path_nodes"]] == [
+            "layout:412",
+            "form:285",
+        ]
+
+        missing_node = counting_call(
+            source, "innova_graph_neighbors", {"node_id": "form:missing"}
+        )
+        assert missing_node["status"] == "not_found"
+        assert missing_node["rebuild_hint"] == kg_traversal.REBUILD_HINT
+        assert missing_node["node"] is None
+
+        assert generation.read_bytes() == before
+        blob = json.dumps(neighbors) + json.dumps(impact) + json.dumps(shortest)
+        assert str(case_dir) not in blob
+        if use_manifest:
+            assert generation.name not in blob

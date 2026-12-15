@@ -30,6 +30,8 @@ flowchart TD
     B --> AL["incident_memory_record: gated append-only incident revision write"]
     B --> BA["innova_graph_status: read-only derived structural graph status"]
     B --> BG["innova_graph_search: read-only derived structural graph search"]
+    B --> BH["innova_graph_neighbors: bounded 1-hop graph adjacency"]
+    B --> BJ["innova_graph_impact: bounded directed impact and shortest path"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -76,6 +78,9 @@ flowchart TD
     BA --> BB["Knowledge Graph domain: strict allowlists, redaction, canonical metadata"]
     BG --> BI["Graph search domain: literal FTS5 tokens, exact lookup, tier/active ranking, LIKE fallback"]
     BI --> BB
+    BH --> BK["Graph traversal domain: deterministic edge order, self-loop reporting, hub gating, directed BFS"]
+    BJ --> BK
+    BK --> BB
     BB -->|"--demo"| H
     BB -->|"INNOVA_GRAPH_DB configured"| BC[("Derived local SQLite graph snapshot")]
     BB -->|"unset, invalid, or missing"| AF
@@ -220,6 +225,32 @@ root, select the virtual environment's Python executable and pass
     return `source_unavailable` with `demo: false` without creating files,
     corrupt or unsafe sources return redacted `source_error`, and schema
     mismatch returns `schema_incompatible`.
+23. Call `innova_graph_neighbors` with `{"node_id":"form:285"}` or options
+    such as
+    `{"node_id":"form:285","direction":"out","rel_types":["reads"],"include_inactive":false,"max_edges":50}`
+    to read bounded 1-hop adjacency around one node. Direction is `out`, `in`
+    or `both` (default `both`); `rel_types` filters at most 20 safe relation
+    type identifiers; edges are deduplicated and ordered deterministically;
+    self-loops are reported once with `self_loop: true`. The focus node reports
+    `degree` and `hub`; a missing node returns `not_found` with a rebuild hint.
+    In `--demo` it runs over the synthetic mini-graph in memory marked
+    `demo: true` without touching `INNOVA_GRAPH_DB`.
+24. Call `innova_graph_impact` with `{"node_id":"table:dbo.proc_packs"}`
+    (reverse blast radius) or
+    `{"node_id":"menu_node:751","target_node_id":"table:dbo.proc_lots","direction":"forward","max_depth":3}`
+    (directed shortest path). Direction is `reverse` (default, follows
+    `impact_reverse` edges) or `forward` (follows `impact_forward` edges);
+    `both` is rejected. Without `target_node_id` the tool returns bounded
+    impacted nodes with depth, hub flag and first-hop evidence, plus
+    `hub_skipped`, `traversed_edges`, `counts_by_kind`, `truncated`,
+    `nodes_omitted` and `edges_examined`. Generic hubs (`department`,
+    `application`, `assembly` or degree >= 50) are never expanded as
+    intermediates unless `allow_hubs: true`; the start node itself is never
+    hub-blocked. With `target_node_id` it searches shortest paths on
+    `path_allowed` edges only, never undirected shortcuts, and allows an
+    inactive target to match with `active: false`. In `--demo` it runs the
+    pure traversal over the synthetic mini-graph marked `demo: true` without
+    touching `INNOVA_GRAPH_DB`.
 
 ## Safety boundaries
 
@@ -338,6 +369,40 @@ metadata (`snapshot_id`, `schema_version`, `builder_version`, `built_at`,
 paths or exception details. `--demo` searches the synthetic mini-graph in
 memory without touching `INNOVA_GRAPH_DB`.
 
+`innova_graph_neighbors` is strictly read-only and validates its request
+before any disk or environment access; unset, invalid or missing configured
+paths return `status: "source_unavailable"` with `demo: false` and no demo
+fallback, schema mismatch returns `schema_incompatible`, and corrupt, unsafe or
+unreadable sources return redacted `source_error` without leaking paths or
+exception details. It reads only indexed incident edges for the focus node and
+the referenced neighbor rows, reports multi-edge duplicates with
+`evidence_count`, excludes inactive neighbors unless `include_inactive: true`,
+reports an inactive focus node honestly with `active: false`, marks hubs by
+kind or total degree, caps edges to `max_edges` (1-200, default 50) and reports
+`total_edges` plus `truncated` without creating or modifying files. `--demo`
+uses the synthetic mini-graph in memory and never reads `INNOVA_GRAPH_DB`.
+
+`innova_graph_impact` is strictly read-only and validates its request before
+any disk or environment access; it uses the same safe status mapping and
+snapshot metadata as `innova_graph_search`. Impact traversal is always
+directed (`direction` is `reverse` or `forward`, never undirected `both`),
+cycle-safe, skips self-loops in breadth-first search, skips inactive
+intermediates unless `include_inactive: true`, and applies hub gating:
+generic hub kinds (`department`, `application`, `assembly`) and high-degree
+nodes (degree >= 50) are included when discovered but not expanded unless
+`allow_hubs: true`, and are recorded in `hub_skipped`. The start node is never
+hub-blocked. Depth (1-4, default 2), returned nodes (1-200, default 100),
+per-node fan-out (100) and total examined edges (5,000) are bounded; the
+response reports `truncated` and exact `nodes_omitted` when a cap drops work.
+Shortest-path mode requires `direction` too, traverses only `path_allowed`
+edges, never crosses edges backwards or connects nodes through a shared table
+undirected, and allows an inactive target node to match while reporting
+`active: false`. Missing start or target nodes return `status: "not_found"`
+with `missing_node_ids` and a rebuild hint. Outside `--demo` it reads only
+indexed frontier edges from the configured local SQLite snapshot and never
+loads the whole edge table; `--demo` runs the pure traversal in memory and
+never touches `INNOVA_GRAPH_DB`.
+
 ## Incident memory
 
 `incident_memory_search(case_id?, component?, operation?, error_code?,
@@ -393,10 +458,15 @@ The derived Innova Knowledge Graph core lives in `innova_reader/kg_model.py`
 tokenization, `LIKE` escaping, ranking and in-memory search),
 `innova_reader/kg_build.py` (hardened pure core graph builder and gated offline
 CLI), `innova_reader/kg_sql_loader.py` (bounded read-only SQL Server input
-loader) and `innova_reader/kg_sqlite.py` (immutable SQLite snapshot writes with
-`journal_mode=DELETE`, `synchronous=FULL`, integrity checks and zero-sidecar
-atomic publication plus a plain `current.json` manifest).
-`innova_graph_status` and `innova_graph_search` open existing snapshots
+loader), `innova_reader/kg_traversal.py` (pure bounded 1-hop adjacency,
+deterministic edge ordering, hub-gated directed impact and shortest-path
+traversal with shared validation) and `innova_reader/kg_sqlite.py` (immutable
+SQLite snapshot writes with `journal_mode=DELETE`, `synchronous=FULL`,
+integrity checks and zero-sidecar atomic publication plus a plain
+`current.json` manifest, and indexed read-only traversal queries).
+The server exposes 24 MCP tools total, including four Knowledge Graph tools:
+`innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors` and
+`innova_graph_impact`. They open existing snapshots
 read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
 manifest generations), verify the required tables, the single snapshot row
 invariant and stored counts, and never create or modify files.

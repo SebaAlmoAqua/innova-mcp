@@ -321,6 +321,47 @@ INNOVA_GRAPH_SEARCH_UNAVAILABLE = {
         "arguments": {"query": "form:285"},
     },
 }
+INNOVA_GRAPH_NEIGHBORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 35,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_neighbors",
+        "arguments": {"node_id": "form:285"},
+    },
+}
+INNOVA_GRAPH_IMPACT_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 36,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_impact",
+        "arguments": {
+            "node_id": "menu_node:751",
+            "target_node_id": "table:dbo.proc_lots",
+            "direction": "forward",
+            "max_depth": 3,
+        },
+    },
+}
+INNOVA_GRAPH_NEIGHBORS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 37,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_neighbors",
+        "arguments": {"node_id": "form:285"},
+    },
+}
+INNOVA_GRAPH_IMPACT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 38,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_impact",
+        "arguments": {"node_id": "table:dbo.proc_packs", "direction": "reverse"},
+    },
+}
 
 
 def _send(process, message):
@@ -463,6 +504,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "incident_memory_record",
             "innova_graph_status",
             "innova_graph_search",
+            "innova_graph_neighbors",
+            "innova_graph_impact",
         }
 
         _send(process, SEARCH)
@@ -681,6 +724,42 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert "never proves live" in search["warning"].lower()
         assert "stale" in search["stale_warning"].lower()
         assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_NEIGHBORS_DEMO)
+        neighbors = json.loads(
+            _reply(process, 35)["result"]["content"][0]["text"]
+        )
+        assert neighbors["status"] == "ok"
+        assert neighbors["demo"] is True
+        assert neighbors["node"]["node_id"] == "form:285"
+        assert [item["node_id"] for item in neighbors["neighbors"]] == [
+            "menu_node:751",
+            "table:dbo.proc_lots",
+            "table:dbo.proc_packs",
+        ]
+        assert neighbors["truncated"] is False
+        assert "never proves live" in neighbors["warning"].lower()
+        assert "stale" in neighbors["stale_warning"].lower()
+        assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_IMPACT_DEMO)
+        impact = json.loads(
+            _reply(process, 36)["result"]["content"][0]["text"]
+        )
+        assert impact["status"] == "ok"
+        assert impact["demo"] is True
+        assert impact["mode"] == "shortest_path"
+        assert impact["path_found"] is True
+        assert impact["hop_count"] == 2
+        assert [node["node_id"] for node in impact["path_nodes"]] == [
+            "menu_node:751",
+            "form:285",
+            "table:dbo.proc_lots",
+        ]
+        assert impact["hub_skipped"] == []
+        assert "never proves live" in impact["warning"].lower()
+        assert "stale" in impact["stale_warning"].lower()
+        assert not graph_database.exists()
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -803,6 +882,27 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert search["total_count"] == 0
         assert search["fts5_used"] is False
         assert "form:285" not in json.dumps(search)
+
+        _send(process, INNOVA_GRAPH_NEIGHBORS_UNAVAILABLE)
+        neighbors = json.loads(
+            _reply(process, 37)["result"]["content"][0]["text"]
+        )
+        assert neighbors["status"] == "source_unavailable"
+        assert neighbors["demo"] is False
+        assert neighbors["node"] is None
+        assert neighbors["edges"] == []
+        assert neighbors["neighbors"] == []
+        assert "form:285" not in json.dumps(neighbors)
+
+        _send(process, INNOVA_GRAPH_IMPACT_UNAVAILABLE)
+        impact = json.loads(
+            _reply(process, 38)["result"]["content"][0]["text"]
+        )
+        assert impact["status"] == "source_unavailable"
+        assert impact["demo"] is False
+        assert impact["impacted_nodes"] == []
+        assert impact["counts_by_kind"] == {}
+        assert "table:dbo.proc_packs" not in json.dumps(impact)
 
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []
