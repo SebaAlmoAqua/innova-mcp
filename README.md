@@ -28,6 +28,10 @@ flowchart TD
     B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
     B --> AK["incident_memory_search: gated local SQLite precedent lookup"]
     B --> AL["incident_memory_record: gated append-only incident revision write"]
+    B --> BA["innova_graph_status: read-only derived structural graph status"]
+    B --> BG["innova_graph_search: read-only derived structural graph search"]
+    B --> BH["innova_graph_neighbors: bounded 1-hop graph adjacency"]
+    B --> BJ["innova_graph_impact: bounded directed impact and shortest path"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -71,6 +75,17 @@ flowchart TD
     AM -->|"--demo"| H
     AM -->|"INNOVA_INCIDENT_MEMORY_DB configured"| AN[("Local SQLite incident memory")]
     AM -->|"unset, invalid, or write not opted in"| AF
+    BA --> BB["Knowledge Graph domain: strict allowlists, redaction, canonical metadata"]
+    BG --> BI["Graph search domain: literal FTS5 tokens, exact lookup, tier/active ranking, LIKE fallback"]
+    BI --> BB
+    BH --> BK["Graph traversal domain: deterministic edge order, self-loop reporting, hub gating, directed BFS"]
+    BJ --> BK
+    BK --> BB
+    BB -->|"--demo"| H
+    BB -->|"INNOVA_GRAPH_DB configured"| BC[("Derived local SQLite graph snapshot")]
+    BB -->|"unset, invalid, or missing"| AF
+    BB -->|"directory, symlink, corrupt, or bad manifest"| BD["source_error (redacted)"]
+    BB -->|"schema mismatch"| BE["schema_incompatible"]
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -191,6 +206,51 @@ root, select the virtual environment's Python executable and pass
     `demo: true` without touching disk. `confirmed` and `rejected` decisions
     require structured `cause_code` and `resolution_code` plus
     `decided_by: "human"`.
+21. Call `innova_graph_status` with `{}` to read read-only status of the
+    derived Innova Knowledge Graph snapshot. In `--demo` it returns a
+    deterministic synthetic structural snapshot marked `demo: true` without
+    reading `INNOVA_GRAPH_DB`. Outside `--demo` it reads only the local
+    absolute SQLite graph file or `current.json` pointer manifest configured
+    in `INNOVA_GRAPH_DB`; unset, invalid or missing paths return
+    `source_unavailable` with `demo: false` without creating files, corrupt or
+    unsafe sources return redacted `source_error`, and schema mismatch returns
+    `schema_incompatible`.
+22. Call `innova_graph_search` with `{"query":"form:285"}` or filters such as
+    `{"kind":"form","subsystem":"ui","tier":"core","active_only":true,"page":1,"page_size":25}`
+    to search the derived Innova Knowledge Graph snapshot read-only. In
+    `--demo` it searches the deterministic synthetic mini-graph in memory
+    marked `demo: true` without reading `INNOVA_GRAPH_DB`. Outside `--demo`
+    it reads the local absolute SQLite graph file or `current.json` pointer
+    manifest configured in `INNOVA_GRAPH_DB`; unset, invalid or missing paths
+    return `source_unavailable` with `demo: false` without creating files,
+    corrupt or unsafe sources return redacted `source_error`, and schema
+    mismatch returns `schema_incompatible`.
+23. Call `innova_graph_neighbors` with `{"node_id":"form:285"}` or options
+    such as
+    `{"node_id":"form:285","direction":"out","rel_types":["reads"],"include_inactive":false,"max_edges":50}`
+    to read bounded 1-hop adjacency around one node. Direction is `out`, `in`
+    or `both` (default `both`); `rel_types` filters at most 20 safe relation
+    type identifiers; edges are deduplicated and ordered deterministically;
+    self-loops are reported once with `self_loop: true`. The focus node reports
+    `degree` and `hub`; a missing node returns `not_found` with a rebuild hint.
+    In `--demo` it runs over the synthetic mini-graph in memory marked
+    `demo: true` without touching `INNOVA_GRAPH_DB`.
+24. Call `innova_graph_impact` with `{"node_id":"table:dbo.proc_packs"}`
+    (reverse blast radius) or
+    `{"node_id":"menu_node:751","target_node_id":"table:dbo.proc_lots","direction":"forward","max_depth":3}`
+    (directed shortest path). Direction is `reverse` (default, follows
+    `impact_reverse` edges) or `forward` (follows `impact_forward` edges);
+    `both` is rejected. Without `target_node_id` the tool returns bounded
+    impacted nodes with depth, hub flag and first-hop evidence, plus
+    `hub_skipped`, `traversed_edges`, `counts_by_kind`, `truncated`,
+    `nodes_omitted` and `edges_examined`. Generic hubs (`department`,
+    `application`, `assembly` or degree >= 50) are never expanded as
+    intermediates unless `allow_hubs: true`; the start node itself is never
+    hub-blocked. With `target_node_id` it searches shortest paths on
+    `path_allowed` edges only, never undirected shortcuts, and allows an
+    inactive target to match with `active: false`. In `--demo` it runs the
+    pure traversal over the synthetic mini-graph marked `demo: true` without
+    touching `INNOVA_GRAPH_DB`.
 
 ## Safety boundaries
 
@@ -257,7 +317,7 @@ unconfigured source returns `source_unavailable` with `demo: false` and no
 demo fallback.
 
 `incident_memory_search` and `incident_memory_record` are the only tools that
-touch a local SQLite file, and only after explicit local configuration. The
+write a local SQLite file, and only after explicit local configuration. The
 store is append-only (database triggers reject updates and deletes) and accepts
 only normalized structured codes plus opaque evidence references; raw logs and
 free text are rejected. Both tools validate requests before checking disk or
@@ -274,6 +334,74 @@ precedent marked `demo: true` and record always refuses with
 git-ignored so local operational memory stays out of Git. SQLite and OS
 failures map to a redacted `status: "source_error"` without leaking paths or
 exception details.
+
+`innova_graph_status` is strictly read-only: it never creates, modifies or
+migrates any file on disk. Outside `--demo`, `INNOVA_GRAPH_DB` must point to a
+local absolute SQLite graph file or a `current.json` pointer manifest; `:memory:`,
+`file:` URIs, relative paths, UNC paths and symlinks are rejected. Unset,
+invalid or missing configured paths return `status: "source_unavailable"` with
+`demo: false` and no demo fallback, directories, corrupt files and malformed
+manifests map to redacted `status: "source_error"` without leaking paths or
+exception details, and an incompatible stored `schema_version` returns
+`status: "schema_incompatible"`. The graph is a derived historical structural
+index that may be stale relative to live Innova and never proves live runtime
+state or root cause. Nodes, edges and attributes are restricted to frozen
+allowlists and fail-closed deny patterns that exclude secrets, IPv4 addresses,
+UNC/drive paths, raw SQL/XML, emails and control characters; attributes are
+canonically serialized within 2,048 UTF-8 bytes and FTS5 shadow tables index
+only normalized search text. In `--demo` the tool serves a deterministic
+synthetic mini-graph marked `demo: true` and never reads `INNOVA_GRAPH_DB`.
+
+`innova_graph_search` is strictly read-only: it validates arguments before
+any disk or environment access and never creates, modifies or migrates files.
+Raw user text is never passed to FTS5 `MATCH`: the query is diacritic-folded
+into bounded literal alphanumeric tokens (at most 12) quoted into an `AND`
+expression, and exact `node_id`/`code` matches rank first. Spanish diacritics
+(`Producción`/`produccion`, `Órdenes`/`ordenes`, `Guías`/`guias`, `ñ`) match
+through the folded search text. Ranking is deterministic by exact-match flag,
+tier priority (`core > layout > column`), active flag, relevance (`bm25` when
+FTS5 is used) and node identity; `kind`, `subsystem`, `tier`, `active_only`
+and bounded pagination (`page`, `page_size` 1-100, default 25) filter results.
+When `kg_nodes_fts` is absent the search automatically falls back to escaped
+`LIKE` matching over `search_text` with `ESCAPE '\'`. Responses echo snapshot
+metadata (`snapshot_id`, `schema_version`, `builder_version`, `built_at`,
+`source_hash`), `fts5_used`, `stale_warning` and `warning`, and never leak
+paths or exception details. `--demo` searches the synthetic mini-graph in
+memory without touching `INNOVA_GRAPH_DB`.
+
+`innova_graph_neighbors` is strictly read-only and validates its request
+before any disk or environment access; unset, invalid or missing configured
+paths return `status: "source_unavailable"` with `demo: false` and no demo
+fallback, schema mismatch returns `schema_incompatible`, and corrupt, unsafe or
+unreadable sources return redacted `source_error` without leaking paths or
+exception details. It reads only indexed incident edges for the focus node and
+the referenced neighbor rows, reports multi-edge duplicates with
+`evidence_count`, excludes inactive neighbors unless `include_inactive: true`,
+reports an inactive focus node honestly with `active: false`, marks hubs by
+kind or total degree, caps edges to `max_edges` (1-200, default 50) and reports
+`total_edges` plus `truncated` without creating or modifying files. `--demo`
+uses the synthetic mini-graph in memory and never reads `INNOVA_GRAPH_DB`.
+
+`innova_graph_impact` is strictly read-only and validates its request before
+any disk or environment access; it uses the same safe status mapping and
+snapshot metadata as `innova_graph_search`. Impact traversal is always
+directed (`direction` is `reverse` or `forward`, never undirected `both`),
+cycle-safe, skips self-loops in breadth-first search, skips inactive
+intermediates unless `include_inactive: true`, and applies hub gating:
+generic hub kinds (`department`, `application`, `assembly`) and high-degree
+nodes (degree >= 50) are included when discovered but not expanded unless
+`allow_hubs: true`, and are recorded in `hub_skipped`. The start node is never
+hub-blocked. Depth (1-4, default 2), returned nodes (1-200, default 100),
+per-node fan-out (100) and total examined edges (5,000) are bounded; the
+response reports `truncated` and exact `nodes_omitted` when a cap drops work.
+Shortest-path mode requires `direction` too, traverses only `path_allowed`
+edges, never crosses edges backwards or connects nodes through a shared table
+undirected, and allows an inactive target node to match while reporting
+`active: false`. Missing start or target nodes return `status: "not_found"`
+with `missing_node_ids` and a rebuild hint. Outside `--demo` it reads only
+indexed frontier edges from the configured local SQLite snapshot and never
+loads the whole edge table; `--demo` runs the pure traversal in memory and
+never touches `INNOVA_GRAPH_DB`.
 
 ## Incident memory
 
@@ -320,6 +448,106 @@ and truthy `INNOVA_INCIDENT_MEMORY_WRITE`; missing opt-in returns
 writes return `status: "ok"`, `demo: false`, the new revision and the
 precedent warning. SQLite and OS failures map to redacted
 `status: "source_error"` without leaking paths or exception details.
+
+## Knowledge graph
+
+The derived Innova Knowledge Graph core lives in `innova_reader/kg_model.py`
+(pure frozen dataclasses, allowlists, diacritic-folded search text, S9-compatible
+`kg:<node_id>` evidence references and fail-closed text validation),
+`innova_reader/kg_query.py` (pure search request validation, safe FTS5 literal
+tokenization, `LIKE` escaping, ranking and in-memory search),
+`innova_reader/kg_build.py` (hardened pure core graph builder and gated offline
+CLI), `innova_reader/kg_sql_loader.py` (bounded read-only SQL Server input
+loader), `innova_reader/kg_traversal.py` (pure bounded 1-hop adjacency,
+deterministic edge ordering, hub-gated directed impact and shortest-path
+traversal with shared validation) and `innova_reader/kg_sqlite.py` (immutable
+SQLite snapshot writes with `journal_mode=DELETE`, `synchronous=FULL`,
+integrity checks and zero-sidecar atomic publication plus a plain
+`current.json` manifest, and indexed read-only traversal queries).
+The server exposes 24 MCP tools total, including four Knowledge Graph tools:
+`innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors` and
+`innova_graph_impact`. They open existing snapshots
+read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
+manifest generations), verify the required tables, the single snapshot row
+invariant and stored counts, and never create or modify files.
+
+The builder covers the core pillars with PK-based immutable ASCII node IDs:
+Pillar 1 UI, menus, forms, reports, dashboards and criteria; Pillar 2 SQL schema
+tables, approximate row counts, `base_objects` metadata, `base_excolumns` plus
+live `sys.columns` registry drift (`aligned`, `unregistered`,
+`stale_registry`); and Pillar 3 plant topology, material flow
+(`proc_xactpaths` including self-loops), devices, device types/families,
+services, alarms, interfaces, unit operations, unit operation sets and scripts.
+Real Innova joins only are emitted, including `base_devices.router ->
+base_sysprograms` and `device -> assembly`; it never fabricates `station ->
+unitop` or `prunit -> device` edges. SQL text from `guiitems.xmldata`,
+criteria, criteria dependencies and `excolumns.lookupquery` is analyzed only
+statically: the graph stores a SHA-256 digest and table count, never raw SQL.
+Raw XML, script bodies, `ScriptFile` paths, credentials (`dbpassword`,
+`dbuser`, `DatabaseConnectionString`, `EncryptionPassword`), hosts/URLs/ports,
+IPv4 addresses, `base_devices.address/serial/xmldata`,
+`base_xmldatastore`, `base_persistentdata` and unsafe text are never stored.
+The XML parser rejects `DOCTYPE` and `ENTITY` declarations and enforces byte,
+depth and element caps; the SQL table-reference extractor is comment- and
+string-aware, excludes CTEs and temporary tables, and classifies three-part
+external database references as `external_table` and unknown one/two-part
+references as `unresolved_object`.
+
+Pillars 4-6 extend the same deterministic graph with full structural coverage:
+Pillar 4 layouts (`proc_layouts` with `tier="layout"`, media types, label
+macros, GS1 macros, printer-status media links and `next_layout` chains plus
+self-links); Pillar 5 integrations (`itgr_extsystems`,
+`itgr_importprocesses`, `itgr_importhandlers`, `itgr_importprocessd`,
+`itgr_syncprofiles`, `itgr_syncdatapoints` and `base_servicerepository` with
+assembly, script, unit-operation, process-unit and table edges); and Pillar 6
+operations (Grader systems/graders/programs/gates/grades/algorithms,
+`pack_productlists`, `proc_yieldpointp`, `proc_inventories`,
+`proc_invlocations`, `proc_dayprofiles` and structural master headers
+`proc_materialtypes` and `proc_boms` without bulk material rows). Layout
+`layoutdata` XML is reduced to numeric `process.script.<id>`,
+`process.macro.<id>` and `process.gs1macro.<id>` references plus a
+`StoredProcedureName` count; integration XML uses a strict allowlist
+(`ScriptId`, `UnitOperationToRun`, `DefaultProcessUnit`,
+`DefaultDestinationProcessUnit`, `TableName`) and never inspects
+`DatabaseConnectionString` or `EncryptionPassword`. Nodes carry deterministic
+advisory S9 `incident_hints` normalized against the incident-memory code
+contract, enabling a closed loop from the Knowledge Graph to the 20 live plant
+read tools and S9 `incident_memory` precedent search without mutating memory.
+
+The offline builder CLI is strictly opt-in. Set `INNOVA_GRAPH_BUILD=1` and
+point to an existing absolute output directory (or set
+`INNOVA_GRAPH_OUT_DIR`). Select pillars with `--pillars all`, `core` (default),
+`layouts`, `integrations`, `operations`, or a comma-separated subset:
+
+```powershell
+$env:INNOVA_GRAPH_BUILD = "1"
+python -B -m innova_reader.kg_build --out-dir "C:\graph-output" --pillars all
+```
+
+The CLI refuses `--demo` writes with a non-zero exit, loads bounded
+`SELECT ... WITH (NOLOCK)` configuration rows through
+`kg_sql_loader.load_graph_inputs_from_env(pillars=...)` (with
+`load_core_graph_inputs_from_env()` preserving the core default) using the same
+`INNOVA_SERVER`/`INNOVA_DATABASE`/`INNOVA_ODBC_DRIVER` environment contract as
+the read-only adapter (`Trusted_Connection=yes`,
+`ApplicationIntent=ReadOnly`, 15-second timeout), publishes an immutable
+generation and `current.json` pointer with `publish_generation`, and prints a
+redacted JSON summary with counts and `source_hash` only. `dbo.proc_layouts` is
+streamed in bounded keyset batches (`LAYOUT_BATCH_SIZE = 100`,
+`WHERE layout > ? ORDER BY layout ASC`); `layoutdata` XML is parsed per batch
+and discarded immediately, so large XML never stays in memory or reaches the
+snapshot. The loader never selects sensitive device, program, interface, XML
+store, persistent data, printer status/printersettings, sync source/snapshot or
+service host/port/url/protocol columns and never runs `COUNT(*)` on user
+tables; approximate counts come from `sys.partitions` and small configuration
+line counts are computed in Python. `itgr_importhandlers` and
+`itgr_importprocessd` XML is allowlist-parsed; `base_servicerepository` and
+`itgr_syncprofiles` secrets and `proc_printerstatus` free text are never
+stored. `innova_graph_search` reads the resulting snapshot through safe
+literal FTS5 tokens with automatic escaped `LIKE` fallback, exact
+`node_id`/`code` ranking, tier/active ordering, filters and bounded pagination.
+The graph remains a derived historical structural index that may be stale and
+never proves live runtime state or root cause.
 
 ## Operational plant lookups
 
@@ -848,12 +1076,29 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-20-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
+22-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
 memory coverage includes environment gating, zero-create read-only lookups,
 strict request validation before disk access, deterministic demo precedent and
 write refusal, configured live pending-confirmed-rejected round-trips, history
 preservation, corrupted-database error redaction, and stdio calls in demo and
-unconfigured modes. SAP
+unconfigured modes. Knowledge Graph coverage includes model allowlists, Spanish
+diacritic folding, S9 `kg:<node_id>` reference compatibility, fail-closed deny
+patterns, canonical 2,048-byte attributes, path validation, clean DELETE-journal
+writes, direct and manifest read-only status reads on Windows paths with spaces
+and `#`, zero-create missing-file semantics, schema/count/drift corruption
+errors, symlink/manifest traversal rejection, full-file sentinel scans, demo
+determinism and redacted server/stdio states. Knowledge Graph builder and
+search coverage includes hardened XML DTD/ENTITY rejection and caps,
+comment/string-aware SQL extraction with CTEs and external databases,
+Pillars 1-3 nodes and edges, registry drift, self-loop material flow, unit
+operation opdef parsing, orphan unit sets, script classification, Pillars 4-6
+layouts/macros/integrations/Grader/plant masters and S9 `incident_hints`,
+hardened layout and integration XML extraction with secret exclusion,
+keyset-batched layout streaming, full-SQLite-byte Pillar 4-6 sentinel scans,
+gated CLI publication with `--pillars all`, static SQL loader safety across
+all six pillars, search request validation, exact lookup ranking, Spanish
+diacritic folding, FTS5 operator injection safety, tier/active pagination, and
+automatic escaped `LIKE` fallback when FTS5 tables are absent. SAP
 packing coverage includes strict half-open `-03:00` window and limit
 validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
 reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
@@ -889,7 +1134,8 @@ error mapping without raw details, unconfigured `source_unavailable` without
 demo fallback, synthetic demo evidence, and stdio inventory-to-status
 round-trips plus unknown-device handling.
 
-The tests never open a database connection.
+The tests never open a live SQL Server connection; Knowledge Graph tests use
+isolated temporary SQLite files only.
 
 ## Layout
 
@@ -900,6 +1146,11 @@ innova_reader/report_engine.py pure generic report analysis, equivalence and gra
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incident_memory.py append-only local SQLite incident memory, validation and gating
+innova_reader/kg_model.py       pure Knowledge Graph domain, allowlists, redaction and metadata
+innova_reader/kg_query.py       pure graph search validation, FTS5 tokenization and ranking
+innova_reader/kg_build.py       hardened pure core graph builder and gated offline CLI
+innova_reader/kg_sql_loader.py  bounded read-only SQL Server configuration input loader
+innova_reader/kg_sqlite.py      immutable SQLite + FTS5 publishing, read-only status and search
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure

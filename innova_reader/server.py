@@ -1,6 +1,6 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Twenty tools, no arbitrary SQL: paged menu, menu search, form/report field
+Twenty-four tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
@@ -9,9 +9,11 @@ evidence search with opt-in historical log reads, bounded single-event scale
 historical context with opt-in log and device reads, bounded passive device
 inventory with opt-in historical configuration reads, passive device status
 evidence with opt-in historical reads, bounded SAP packing integration
-rejection diagnostics with opt-in historical reads, and gated local SQLite
+rejection diagnostics with opt-in historical reads, gated local SQLite
 incident memory precedent search and recording with strict structured-code
-validation and explicit write opt-in.
+validation and explicit write opt-in, read-only derived Knowledge Graph
+snapshot status, read-only derived Knowledge Graph search, bounded 1-hop graph
+neighbors, and bounded directed graph impact and shortest-path traversal.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -33,6 +35,10 @@ from . import (
     devices,
     incident_memory,
     incidents,
+    kg_model,
+    kg_query,
+    kg_sqlite,
+    kg_traversal,
     plant_lookups,
     report_engine,
     sap_packing,
@@ -47,7 +53,12 @@ from .adapter import (
     SqlCatalog,
 )
 from .catalog import Node, XmlLoader
-from .demo import DemoCatalog, search_demo_incident_memory
+from .demo import (
+    DemoCatalog,
+    demo_graph_data,
+    demo_graph_status,
+    search_demo_incident_memory,
+)
 from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
@@ -126,7 +137,50 @@ INSTRUCTIONS = (
     "it refuses writes in --demo (source_unavailable, demo=true) and requires "
     "decided_by=human for confirmed or rejected decisions. Both tools warn "
     "that prior incident memory is historical precedent only, never proof of "
-    "current root cause."
+    "current root cause. "
+    "innova_graph_status reads read-only status of the local derived Innova "
+    "Knowledge Graph snapshot from INNOVA_GRAPH_DB (local absolute SQLite file "
+    "or current.json pointer manifest); it is strictly read-only and never "
+    "creates or modifies files. Outside --demo unset, invalid, or missing "
+    "sources return status source_unavailable with demo=false without demo "
+    "fallback, directories/symlinks/corrupt or malformed sources return "
+    "redacted source_error, and schema mismatch returns schema_incompatible. "
+    "In --demo it returns a deterministic synthetic structural snapshot marked "
+    "demo=true and never touches INNOVA_GRAPH_DB. The graph is a derived "
+    "historical structural index that may be stale and never proves live "
+    "runtime state or root cause. "
+    "innova_graph_search searches the same local derived Innova Knowledge "
+    "Graph snapshot read-only by bounded literal tokens and exact node_id or "
+    "code lookup with kind, subsystem, tier, active_only and paging filters; "
+    "it validates arguments before disk or environment access, never passes "
+    "raw user text to FTS5 MATCH, never creates or modifies files, and echoes "
+    "snapshot metadata with staleness warnings. In --demo it searches the "
+    "deterministic synthetic mini-graph in memory marked demo=true and never "
+    "touches INNOVA_GRAPH_DB. Outside --demo unset, invalid or missing "
+    "sources return status source_unavailable with demo=false without demo "
+    "fallback, schema mismatch returns schema_incompatible, and corrupt or "
+    "unsafe sources return redacted source_error. "
+    "innova_graph_neighbors returns bounded 1-hop adjacency around one node "
+    "with out, in or both direction, relation type filters, inactive handling, "
+    "deterministic edge ordering, self-loop reporting and max_edges bounds; it "
+    "validates arguments before disk or environment access, never creates or "
+    "modifies files, never leaves the local derived snapshot path or exception "
+    "details in output, marks generic hubs by kind or degree, and reports a "
+    "rebuild hint when the node is absent. In --demo it uses the synthetic "
+    "mini-graph in memory marked demo=true without touching INNOVA_GRAPH_DB. "
+    "innova_graph_impact runs bounded, cycle-safe, hub-gated directed "
+    "multi-hop impact (reverse on impact_reverse edges or forward on "
+    "impact_forward edges) or directed shortest-path search (with "
+    "target_node_id on path_allowed edges); it never defaults to undirected, "
+    "never expands generic hub kinds or high-degree hubs unless allow_hubs=true, "
+    "records skipped hubs, caps depth, nodes, per-node fan-out and examined "
+    "edges, reports nodes_omitted and truncated honestly, validates arguments "
+    "before disk or environment access, never creates or modifies files, and "
+    "returns the same read-only snapshot context and safety statuses as "
+    "innova_graph_search. In --demo it runs the pure traversal over the "
+    "synthetic mini-graph without touching INNOVA_GRAPH_DB. The graph is a "
+    "derived historical structural index that may be stale and never proves "
+    "live runtime state or root cause."
 )
 
 
@@ -1268,6 +1322,390 @@ def build_server(source: Source) -> MCPServer:
             "revision": incident_memory.revision_to_dict(revision),
             "warning": warning,
         }
+
+    @server.tool(
+        description=(
+            "Read read-only status of the local derived Innova Knowledge Graph "
+            "snapshot. Strictly read-only and never creates or modifies files; "
+            "returns structural metadata, counts and pillars only. Outside "
+            "--demo requires INNOVA_GRAPH_DB to point to a local absolute "
+            "SQLite graph file or current.json pointer manifest; unset, "
+            "invalid or missing returns status source_unavailable with "
+            "demo=false without demo fallback. Directories, symlinks, corrupt "
+            "files and malformed manifests return redacted source_error; "
+            "schema mismatch returns schema_incompatible. In --demo returns a "
+            "deterministic synthetic structural snapshot marked demo=true and "
+            "never touches INNOVA_GRAPH_DB. The graph is a derived historical "
+            "structural index that may be stale and never proves live runtime "
+            "state or root cause."
+        )
+    )
+    def innova_graph_status() -> dict:
+        warning = kg_model.GRAPH_WARNING
+        if bool(getattr(source, "is_demo", False)):
+            return demo_graph_status()
+
+        def failure(status: str) -> dict:
+            return {"status": status, "demo": False, "warning": warning}
+
+        try:
+            path = kg_model.resolve_graph_path()
+        except kg_model.KnowledgeGraphValidationError:
+            return failure("source_unavailable")
+        if path is None:
+            return failure("source_unavailable")
+        try:
+            status = kg_sqlite.read_graph_status(path)
+        except kg_model.KnowledgeGraphSchemaError:
+            return failure("schema_incompatible")
+        except Exception:
+            return failure("source_error")
+        if status is None:
+            return failure("source_unavailable")
+        return {
+            "status": "ok",
+            "demo": False,
+            "snapshot_id": status["snapshot_id"],
+            "schema_version": status["schema_version"],
+            "builder_version": status["builder_version"],
+            "built_at": status["built_at"],
+            "source_hash": status["source_hash"],
+            "node_count": status["node_count"],
+            "edge_count": status["edge_count"],
+            "counts_by_kind": status["counts_by_kind"],
+            "counts_by_subsystem": status["counts_by_subsystem"],
+            "pillars": status["pillars"],
+            "fts5_available": status["fts5_available"],
+            "stale_warning": kg_model.GRAPH_STALE_WARNING,
+            "warning": warning,
+        }
+
+    @server.tool(
+        description=(
+            "Search the local derived Innova Knowledge Graph snapshot "
+            "read-only by bounded literal tokens and exact node_id or code "
+            "lookup with kind, subsystem, tier, active_only and paging "
+            "filters. Validates arguments before disk or environment access, "
+            "never passes raw user text to FTS5 MATCH and never creates or "
+            "modifies files. Outside --demo requires INNOVA_GRAPH_DB to point "
+            "to a local absolute SQLite graph file or current.json pointer "
+            "manifest; unset, invalid or missing sources return status "
+            "source_unavailable with demo=false without demo fallback. Schema "
+            "mismatch returns schema_incompatible; corrupt or unsafe sources "
+            "return redacted source_error. In --demo it searches the "
+            "deterministic synthetic mini-graph in memory marked demo=true "
+            "and never touches INNOVA_GRAPH_DB. The graph is a derived "
+            "historical structural index that may be stale and never proves "
+            "live runtime state or root cause."
+        )
+    )
+    def innova_graph_search(
+        query: str | None = None,
+        kind: str | None = None,
+        subsystem: str | None = None,
+        tier: str | None = None,
+        active_only: bool = True,
+        page: _ToolInt = 1,
+        page_size: _ToolInt = kg_query.DEFAULT_SEARCH_PAGE_SIZE,
+    ) -> dict:
+        try:
+            request = kg_query.parse_search_request(
+                query=query,
+                kind=kind,
+                subsystem=subsystem,
+                tier=tier,
+                active_only=active_only,
+                page=page,
+                page_size=page_size,
+            )
+        except kg_model.KnowledgeGraphValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = kg_model.GRAPH_WARNING
+        stale_warning = kg_model.GRAPH_STALE_WARNING
+        if bool(getattr(source, "is_demo", False)):
+            snapshot, nodes, _ = demo_graph_data()
+            result = kg_query.search_graph_nodes(nodes, request)
+            return {
+                "status": result["status"],
+                "demo": True,
+                "snapshot_id": 1,
+                "schema_version": snapshot.schema_version,
+                "builder_version": snapshot.builder_version,
+                "built_at": snapshot.built_at,
+                "source_hash": snapshot.source_hash,
+                "items": result["items"],
+                "total_count": result["total_count"],
+                "has_more": result["has_more"],
+                "page": result["page"],
+                "page_size": result["page_size"],
+                "fts5_used": False,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+
+        def failure(status: str) -> dict:
+            return {
+                "status": status,
+                "demo": False,
+                "items": [],
+                "total_count": 0,
+                "has_more": False,
+                "page": request.page,
+                "page_size": request.page_size,
+                "fts5_used": False,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+
+        try:
+            path = kg_model.resolve_graph_path()
+        except kg_model.KnowledgeGraphValidationError:
+            return failure("source_unavailable")
+        if path is None:
+            return failure("source_unavailable")
+        try:
+            result = kg_sqlite.search_graph(path, request)
+        except kg_model.KnowledgeGraphSchemaError:
+            return failure("schema_incompatible")
+        except Exception:
+            return failure("source_error")
+        if result is None:
+            return failure("source_unavailable")
+        return {
+            "status": result["status"],
+            "demo": False,
+            "snapshot_id": result["snapshot_id"],
+            "schema_version": result["schema_version"],
+            "builder_version": result["builder_version"],
+            "built_at": result["built_at"],
+            "source_hash": result["source_hash"],
+            "items": result["items"],
+            "total_count": result["total_count"],
+            "has_more": result["has_more"],
+            "page": result["page"],
+            "page_size": result["page_size"],
+            "fts5_used": result["fts5_used"],
+            "stale_warning": stale_warning,
+            "warning": warning,
+        }
+
+    @server.tool(
+        description=(
+            "Return bounded 1-hop adjacency around one node in the local "
+            "derived Innova Knowledge Graph snapshot. direction is out, in or "
+            "both (default both); rel_types optionally filters relation types "
+            "(at most 20 safe identifiers); include_inactive controls inactive "
+            "neighbors; max_edges is 1-200 (default 50). Edges are deduplicated "
+            "and ordered deterministically; self-loops are reported once with "
+            "self_loop=true. The focus node reports total degree and hub flag; "
+            "a missing node returns not_found with a rebuild hint. Validates "
+            "arguments before disk or environment access and never creates or "
+            "modifies files. Outside --demo requires INNOVA_GRAPH_DB (local "
+            "absolute SQLite file or current.json manifest); unset, invalid or "
+            "missing sources return status source_unavailable with demo=false "
+            "without demo fallback, schema mismatch returns schema_incompatible, "
+            "and corrupt or unsafe sources return redacted source_error. In "
+            "--demo it reads the synthetic mini-graph in memory marked "
+            "demo=true and never touches INNOVA_GRAPH_DB. The graph is a "
+            "derived historical structural index that may be stale and never "
+            "proves live runtime state or root cause."
+        )
+    )
+    def innova_graph_neighbors(
+        node_id: str,
+        direction: str = "both",
+        rel_types: list[str] | None = None,
+        include_inactive: bool = False,
+        max_edges: _ToolInt = kg_traversal.DEFAULT_MAX_EDGES,
+    ) -> dict:
+        try:
+            request = kg_traversal.parse_neighbors_request(
+                node_id=node_id,
+                direction=direction,
+                rel_types=rel_types,
+                include_inactive=include_inactive,
+                max_edges=max_edges,
+            )
+        except kg_model.KnowledgeGraphValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = kg_model.GRAPH_WARNING
+        stale_warning = kg_model.GRAPH_STALE_WARNING
+        if bool(getattr(source, "is_demo", False)):
+            snapshot, nodes, edges = demo_graph_data()
+            result = kg_traversal.compute_neighbors(nodes, edges, request)
+            return {
+                **result,
+                "demo": True,
+                "snapshot_id": 1,
+                "schema_version": snapshot.schema_version,
+                "builder_version": snapshot.builder_version,
+                "built_at": snapshot.built_at,
+                "source_hash": snapshot.source_hash,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+
+        def failure(status: str) -> dict:
+            return {
+                "status": status,
+                "demo": False,
+                "node": None,
+                "edges": [],
+                "neighbors": [],
+                "total_edges": 0,
+                "truncated": False,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+
+        try:
+            path = kg_model.resolve_graph_path()
+        except kg_model.KnowledgeGraphValidationError:
+            return failure("source_unavailable")
+        if path is None:
+            return failure("source_unavailable")
+        try:
+            result = kg_sqlite.read_graph_neighbors(path, request)
+        except kg_model.KnowledgeGraphSchemaError:
+            return failure("schema_incompatible")
+        except Exception:
+            return failure("source_error")
+        if result is None:
+            return failure("source_unavailable")
+        result["demo"] = False
+        result["stale_warning"] = stale_warning
+        result["warning"] = warning
+        return result
+
+    @server.tool(
+        description=(
+            "Run bounded, cycle-safe, hub-gated directed traversal on the "
+            "local derived Innova Knowledge Graph snapshot. direction is "
+            "reverse (default, follows impact_reverse edges) or forward "
+            "(follows impact_forward edges); both is never accepted. Without "
+            "target_node_id it returns the bounded blast radius or forward "
+            "lineage: nodes carry depth, hub flag and first-hop evidence, "
+            "generic hub kinds (department, application, assembly) or "
+            "degree >= 50 hubs are discovered at depth but not expanded "
+            "unless allow_hubs=true and are listed in hub_skipped, start node "
+            "is never hub-blocked, max_depth is 1-4 (default 2), max_nodes is "
+            "1-200 (default 100), nodes_omitted and truncated report caps "
+            "honestly. With target_node_id it runs directed shortest-path "
+            "search on path_allowed edges only, never undirected shortcuts, "
+            "allowing an inactive target to match with active=false. Validates "
+            "arguments before disk or environment access and never creates or "
+            "modifies files. Outside --demo requires INNOVA_GRAPH_DB (local "
+            "absolute SQLite file or current.json manifest); unset, invalid or "
+            "missing sources return status source_unavailable with demo=false "
+            "without demo fallback, schema mismatch returns schema_incompatible, "
+            "and corrupt or unsafe sources return redacted source_error. In "
+            "--demo it runs the pure traversal over the synthetic mini-graph "
+            "marked demo=true and never touches INNOVA_GRAPH_DB. The graph is "
+            "a derived historical structural index that may be stale and never "
+            "proves live runtime state or root cause."
+        )
+    )
+    def innova_graph_impact(
+        node_id: str,
+        direction: str = "reverse",
+        target_node_id: str | None = None,
+        max_depth: _ToolInt = kg_traversal.DEFAULT_IMPACT_DEPTH,
+        max_nodes: _ToolInt = kg_traversal.DEFAULT_IMPACT_NODES,
+        rel_types: list[str] | None = None,
+        allow_hubs: bool = False,
+        include_inactive: bool = False,
+    ) -> dict:
+        try:
+            request = kg_traversal.parse_impact_request(
+                node_id=node_id,
+                direction=direction,
+                target_node_id=target_node_id,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                rel_types=rel_types,
+                allow_hubs=allow_hubs,
+                include_inactive=include_inactive,
+            )
+        except kg_model.KnowledgeGraphValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = kg_model.GRAPH_WARNING
+        stale_warning = kg_model.GRAPH_STALE_WARNING
+        if bool(getattr(source, "is_demo", False)):
+            snapshot, nodes, edges = demo_graph_data()
+            result = kg_traversal.compute_impact(nodes, edges, request)
+            return {
+                **result,
+                "demo": True,
+                "snapshot_id": 1,
+                "schema_version": snapshot.schema_version,
+                "builder_version": snapshot.builder_version,
+                "built_at": snapshot.built_at,
+                "source_hash": snapshot.source_hash,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+
+        def failure(status: str) -> dict:
+            payload = {
+                "status": status,
+                "demo": False,
+                "mode": (
+                    "shortest_path"
+                    if request.target_node_id is not None
+                    else "impact"
+                ),
+                "direction": request.direction,
+                "start_node": None,
+                "hub_skipped": [],
+                "truncated": False,
+                "edges_examined": 0,
+                "stale_warning": stale_warning,
+                "warning": warning,
+            }
+            if request.target_node_id is not None:
+                payload.update(
+                    {
+                        "target_node": None,
+                        "path_found": False,
+                        "hop_count": None,
+                        "path_nodes": [],
+                        "path_edges": [],
+                    }
+                )
+            else:
+                payload.update(
+                    {
+                        "max_depth": request.max_depth,
+                        "max_nodes": request.max_nodes,
+                        "impacted_nodes": [],
+                        "counts_by_kind": {},
+                        "traversed_edges": [],
+                        "nodes_omitted": 0,
+                    }
+                )
+            return payload
+
+        try:
+            path = kg_model.resolve_graph_path()
+        except kg_model.KnowledgeGraphValidationError:
+            return failure("source_unavailable")
+        if path is None:
+            return failure("source_unavailable")
+        try:
+            result = kg_sqlite.read_graph_impact(path, request)
+        except kg_model.KnowledgeGraphSchemaError:
+            return failure("schema_incompatible")
+        except Exception:
+            return failure("source_error")
+        if result is None:
+            return failure("source_unavailable")
+        result["demo"] = False
+        result["stale_warning"] = stale_warning
+        result["warning"] = warning
+        return result
 
     return server
 

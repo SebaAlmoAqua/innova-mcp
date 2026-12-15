@@ -31,6 +31,8 @@ from .incident_memory import (
     search_revisions,
 )
 from .incidents import PLANT_TIMEZONE, ScaleEvent
+from . import kg_model, kg_sqlite
+from .kg_model import GraphEdge, GraphNode, GraphSnapshot
 from .sap_packing import PackingIntegrationRecord
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
@@ -954,6 +956,306 @@ def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
     if not xmldata or not xmldata.strip():
         return (False, False)
     return (parse_layout(xmldata).sql_detected, True)
+
+
+_DEMO_GRAPH_BUILT_AT = "2026-12-15T00:00:00+00:00"
+_DEMO_GRAPH_PILLARS = ("cosecha", "sap_packing", "scale", "integration")
+
+
+def _build_demo_graph() -> tuple[
+    GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]
+]:
+    nodes = (
+        GraphNode(
+            "gui:1",
+            "gui",
+            "menu",
+            "Menú principal",
+            "dbo.base_guis",
+        ),
+        GraphNode(
+            "menu_node:751",
+            "menu_node",
+            "menu",
+            "Órdenes de Producción",
+            "dbo.base_guinodes",
+            code="TFrmProductionOrders",
+        ),
+        GraphNode(
+            "form:285",
+            "form",
+            "cosecha",
+            "Guías de Despacho",
+            "dbo.base_guiitems",
+            code="TFrmDispatchNotes",
+            attributes={
+                "incident_hints": {
+                    "component": "scale_terminal",
+                    "operation": "record_unit",
+                    "error_code": "sql_datetime_conversion",
+                }
+            },
+        ),
+        GraphNode(
+            "table:dbo.proc_packs",
+            "table",
+            "sap_packing",
+            "dbo.proc_packs",
+            "sys.tables",
+        ),
+        GraphNode(
+            "table:dbo.proc_lots",
+            "table",
+            "cosecha",
+            "dbo.proc_lots",
+            "sys.tables",
+        ),
+        GraphNode(
+            "script:21",
+            "script",
+            "sap_packing",
+            "Script 21",
+            "dbo.base_scripts",
+            attributes={"script_kind": "ironpython_unitop"},
+        ),
+        GraphNode(
+            "unitop:104",
+            "unitop",
+            "sap_packing",
+            "Unidad de operación 104",
+            "dbo.proc_unitops",
+        ),
+        GraphNode(
+            "station:3",
+            "station",
+            "sap_packing",
+            "Estación 3",
+            "dbo.proc_stations",
+        ),
+        GraphNode(
+            "prunit:15",
+            "prunit",
+            "sap_packing",
+            "Unidad de proceso 15",
+            "dbo.proc_prunits",
+        ),
+        GraphNode(
+            "prunit:16",
+            "prunit",
+            "sap_packing",
+            "Unidad de proceso 16",
+            "dbo.proc_prunits",
+        ),
+        GraphNode(
+            "xactpath:1",
+            "xactpath",
+            "sap_packing",
+            "Ruta transaccional 1",
+            "dbo.proc_xactpaths",
+        ),
+        GraphNode(
+            "device:101",
+            "device",
+            "scale",
+            "Balanza demo recepción",
+            "dbo.base_devices",
+        ),
+        GraphNode(
+            "sysprogram:20",
+            "sysprogram",
+            "integration",
+            "Router de dispositivos 20",
+            "dbo.base_sysprograms",
+        ),
+        GraphNode(
+            "import_handler:7",
+            "import_handler",
+            "integration",
+            "Manejador de importación 7",
+            "dbo.itgr_importhandlers",
+        ),
+        GraphNode(
+            "layout:412",
+            "layout",
+            "sap_packing",
+            "Diseño 412",
+            "dbo.proc_layouts",
+            tier="layout",
+        ),
+        GraphNode(
+            "column:dbo.proc_packs.custom_itgrstatus",
+            "column",
+            "sap_packing",
+            "custom_itgrstatus",
+            "sys.columns",
+            tier="column",
+        ),
+    )
+    edges = (
+        GraphEdge(
+            "gui:1",
+            "menu_node:751",
+            "contains",
+            "config_join",
+            "hierarchy",
+            "demo_gui_menu",
+        ),
+        GraphEdge(
+            "menu_node:751",
+            "form:285",
+            "opens",
+            "config_join",
+            "hierarchy",
+            "demo_menu_form",
+        ),
+        GraphEdge(
+            "form:285",
+            "table:dbo.proc_lots",
+            "reads",
+            "static_parse",
+            "dependency",
+            "demo_form_lots",
+            impact_reverse=True,
+        ),
+        GraphEdge(
+            "form:285",
+            "table:dbo.proc_packs",
+            "reads",
+            "static_parse",
+            "dependency",
+            "demo_form_packs",
+            impact_reverse=True,
+        ),
+        GraphEdge(
+            "unitop:104",
+            "script:21",
+            "executes_script",
+            "static_parse",
+            "dependency",
+            "demo_unitop_script",
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "prunit:15",
+            "station:3",
+            "contains",
+            "config_join",
+            "hierarchy",
+            "demo_prunit_station",
+        ),
+        GraphEdge(
+            "prunit:15",
+            "xactpath:1",
+            "flows_via",
+            "config_join",
+            "data_flow",
+            "demo_prunit_path_src",
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "xactpath:1",
+            "prunit:16",
+            "flows_to",
+            "config_join",
+            "data_flow",
+            "demo_prunit_path_dst",
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "device:101",
+            "sysprogram:20",
+            "routes_via",
+            "config_join",
+            "dependency",
+            "demo_device_router",
+            impact_reverse=True,
+        ),
+        GraphEdge(
+            "import_handler:7",
+            "unitop:104",
+            "runs_unitop",
+            "static_parse",
+            "dependency",
+            "demo_handler_unitop",
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "import_handler:7",
+            "table:dbo.proc_packs",
+            "maps_table",
+            "static_parse",
+            "data_flow",
+            "demo_handler_packs",
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "layout:412",
+            "script:21",
+            "uses_script",
+            "static_parse",
+            "dependency",
+            "demo_layout_script",
+            impact_reverse=True,
+        ),
+        GraphEdge(
+            "table:dbo.proc_packs",
+            "column:dbo.proc_packs.custom_itgrstatus",
+            "has_column",
+            "config_join",
+            "hierarchy",
+            "demo_packs_column",
+        ),
+    )
+    source_hash = kg_model.compute_source_hash(
+        {
+            "demo": True,
+            "pillars": list(_DEMO_GRAPH_PILLARS),
+            "nodes": [node.node_id for node in nodes],
+            "edges": [edge.evidence_ref for edge in edges],
+        }
+    )
+    snapshot = kg_model.build_snapshot_metadata(
+        nodes,
+        edges,
+        built_at=_DEMO_GRAPH_BUILT_AT,
+        source_hash=source_hash,
+        pillars=_DEMO_GRAPH_PILLARS,
+        demo=True,
+    )
+    return snapshot, nodes, edges
+
+
+def demo_graph_data() -> tuple[
+    GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]
+]:
+    """Return the deterministic synthetic mini-graph without touching disk."""
+    return _build_demo_graph()
+
+
+demo_graph_snapshot = demo_graph_data
+
+
+def demo_graph_status() -> dict[str, Any]:
+    snapshot, _, _ = demo_graph_data()
+    return {
+        "status": "ok",
+        "demo": True,
+        "snapshot_id": 1,
+        "schema_version": snapshot.schema_version,
+        "builder_version": snapshot.builder_version,
+        "built_at": snapshot.built_at,
+        "source_hash": snapshot.source_hash,
+        "node_count": snapshot.node_count,
+        "edge_count": snapshot.edge_count,
+        "counts_by_kind": dict(snapshot.counts_by_kind or {}),
+        "counts_by_subsystem": dict(snapshot.counts_by_subsystem or {}),
+        "pillars": list(snapshot.pillars),
+        "fts5_available": kg_sqlite.fts5_supported(),
+        "stale_warning": kg_model.GRAPH_STALE_WARNING,
+        "warning": kg_model.GRAPH_WARNING,
+    }
 
 
 class DemoCatalog:

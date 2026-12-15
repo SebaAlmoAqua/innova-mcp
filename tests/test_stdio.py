@@ -291,6 +291,77 @@ INCIDENT_MEMORY_RECORD_UNAVAILABLE = {
         },
     },
 }
+INNOVA_GRAPH_STATUS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 31,
+    "method": "tools/call",
+    "params": {"name": "innova_graph_status", "arguments": {}},
+}
+INNOVA_GRAPH_STATUS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 32,
+    "method": "tools/call",
+    "params": {"name": "innova_graph_status", "arguments": {}},
+}
+INNOVA_GRAPH_SEARCH_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 33,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_search",
+        "arguments": {"query": "form:285"},
+    },
+}
+INNOVA_GRAPH_SEARCH_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 34,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_search",
+        "arguments": {"query": "form:285"},
+    },
+}
+INNOVA_GRAPH_NEIGHBORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 35,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_neighbors",
+        "arguments": {"node_id": "form:285"},
+    },
+}
+INNOVA_GRAPH_IMPACT_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 36,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_impact",
+        "arguments": {
+            "node_id": "menu_node:751",
+            "target_node_id": "table:dbo.proc_lots",
+            "direction": "forward",
+            "max_depth": 3,
+        },
+    },
+}
+INNOVA_GRAPH_NEIGHBORS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 37,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_neighbors",
+        "arguments": {"node_id": "form:285"},
+    },
+}
+INNOVA_GRAPH_IMPACT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 38,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_impact",
+        "arguments": {"node_id": "table:dbo.proc_packs", "direction": "reverse"},
+    },
+}
 
 
 def _send(process, message):
@@ -390,6 +461,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_SAP_PACKING", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
+    graph_database = tmp_path / "demo-graph.sqlite"
+    env["INNOVA_GRAPH_DB"] = str(graph_database)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -429,6 +502,10 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "sap_packing_incidents",
             "incident_memory_search",
             "incident_memory_record",
+            "innova_graph_status",
+            "innova_graph_search",
+            "innova_graph_neighbors",
+            "innova_graph_impact",
         }
 
         _send(process, SEARCH)
@@ -620,6 +697,69 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert refused["revision"] is None
         assert "historical precedent only" in refused["warning"]
         assert not memory_database.exists()
+
+        _send(process, INNOVA_GRAPH_STATUS_DEMO)
+        graph = json.loads(
+            _reply(process, 31)["result"]["content"][0]["text"]
+        )
+        assert graph["status"] == "ok"
+        assert graph["demo"] is True
+        assert graph["node_count"] > 0
+        assert graph["edge_count"] > 0
+        assert "never proves live" in graph["warning"].lower()
+        assert "stale" in graph["stale_warning"].lower()
+        assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_SEARCH_DEMO)
+        search = json.loads(
+            _reply(process, 33)["result"]["content"][0]["text"]
+        )
+        assert search["status"] == "ok"
+        assert search["demo"] is True
+        assert search["snapshot_id"] == 1
+        assert search["items"][0]["node_id"] == "form:285"
+        assert search["items"][0]["incident_evidence_ref"] == "kg:form:285"
+        assert search["total_count"] >= 1
+        assert search["fts5_used"] is False
+        assert "never proves live" in search["warning"].lower()
+        assert "stale" in search["stale_warning"].lower()
+        assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_NEIGHBORS_DEMO)
+        neighbors = json.loads(
+            _reply(process, 35)["result"]["content"][0]["text"]
+        )
+        assert neighbors["status"] == "ok"
+        assert neighbors["demo"] is True
+        assert neighbors["node"]["node_id"] == "form:285"
+        assert [item["node_id"] for item in neighbors["neighbors"]] == [
+            "menu_node:751",
+            "table:dbo.proc_lots",
+            "table:dbo.proc_packs",
+        ]
+        assert neighbors["truncated"] is False
+        assert "never proves live" in neighbors["warning"].lower()
+        assert "stale" in neighbors["stale_warning"].lower()
+        assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_IMPACT_DEMO)
+        impact = json.loads(
+            _reply(process, 36)["result"]["content"][0]["text"]
+        )
+        assert impact["status"] == "ok"
+        assert impact["demo"] is True
+        assert impact["mode"] == "shortest_path"
+        assert impact["path_found"] is True
+        assert impact["hop_count"] == 2
+        assert [node["node_id"] for node in impact["path_nodes"]] == [
+            "menu_node:751",
+            "form:285",
+            "table:dbo.proc_lots",
+        ]
+        assert impact["hub_skipped"] == []
+        assert "never proves live" in impact["warning"].lower()
+        assert "stale" in impact["stale_warning"].lower()
+        assert not graph_database.exists()
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -634,6 +774,7 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_SAP_PACKING", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
+    env.pop("INNOVA_GRAPH_DB", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -717,7 +858,55 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert memory_record["demo"] is False
         assert memory_record["revision"] is None
         assert "historical precedent only" in memory_record["warning"]
+
+        _send(process, INNOVA_GRAPH_STATUS_UNAVAILABLE)
+        graph = json.loads(
+            _reply(process, 32)["result"]["content"][0]["text"]
+        )
+        assert graph == {
+            "status": "source_unavailable",
+            "demo": False,
+            "warning": (
+                "The Innova Knowledge Graph is a derived historical "
+                "structural index that may be stale relative to live Innova; "
+                "it never proves live runtime state or root cause."
+            ),
+        }
+        _send(process, INNOVA_GRAPH_SEARCH_UNAVAILABLE)
+        search = json.loads(
+            _reply(process, 34)["result"]["content"][0]["text"]
+        )
+        assert search["status"] == "source_unavailable"
+        assert search["demo"] is False
+        assert search["items"] == []
+        assert search["total_count"] == 0
+        assert search["fts5_used"] is False
+        assert "form:285" not in json.dumps(search)
+
+        _send(process, INNOVA_GRAPH_NEIGHBORS_UNAVAILABLE)
+        neighbors = json.loads(
+            _reply(process, 37)["result"]["content"][0]["text"]
+        )
+        assert neighbors["status"] == "source_unavailable"
+        assert neighbors["demo"] is False
+        assert neighbors["node"] is None
+        assert neighbors["edges"] == []
+        assert neighbors["neighbors"] == []
+        assert "form:285" not in json.dumps(neighbors)
+
+        _send(process, INNOVA_GRAPH_IMPACT_UNAVAILABLE)
+        impact = json.loads(
+            _reply(process, 38)["result"]["content"][0]["text"]
+        )
+        assert impact["status"] == "source_unavailable"
+        assert impact["demo"] is False
+        assert impact["impacted_nodes"] == []
+        assert impact["counts_by_kind"] == {}
+        assert "table:dbo.proc_packs" not in json.dumps(impact)
+
         assert list(tmp_path.glob("*.db")) == []
+        assert list(tmp_path.glob("*.sqlite*")) == []
+        assert list(tmp_path.iterdir()) == []
         assert list(ROOT.glob("*.db")) == []
         assert list(ROOT.glob("*.sqlite*")) == []
     finally:
