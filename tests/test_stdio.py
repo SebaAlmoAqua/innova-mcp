@@ -362,6 +362,60 @@ INNOVA_GRAPH_IMPACT_UNAVAILABLE = {
         "arguments": {"node_id": "table:dbo.proc_packs", "direction": "reverse"},
     },
 }
+REPORT_PIVOT_INSPECT_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 39,
+    "method": "tools/call",
+    "params": {
+        "name": "report_pivot_inspect",
+        "arguments": {"guiitem": 474},
+    },
+}
+REPORT_PIVOT_INSPECT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 40,
+    "method": "tools/call",
+    "params": {
+        "name": "report_pivot_inspect",
+        "arguments": {"guiitem": 474},
+    },
+}
+REPORT_SCRIPT_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 41,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+REPORT_SCRIPT_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 42,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+REPORT_SCRIPT_ERRORS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 43,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -459,6 +513,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_DEVICE_ADDRESSES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
+    env.pop("INNOVA_SYSTEM_LOGS", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
     graph_database = tmp_path / "demo-graph.sqlite"
@@ -500,6 +556,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "device_inventory",
             "device_status",
             "sap_packing_incidents",
+            "report_pivot_inspect",
+            "innova_log_errors",
             "incident_memory_search",
             "incident_memory_record",
             "innova_graph_status",
@@ -760,6 +818,58 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert "never proves live" in impact["warning"].lower()
         assert "stale" in impact["stale_warning"].lower()
         assert not graph_database.exists()
+
+        _send(process, REPORT_PIVOT_INSPECT_DEMO)
+        pivot = json.loads(
+            _reply(process, 39)["result"]["content"][0]["text"]
+        )
+        assert pivot["guiitem"] == 474
+        assert pivot["demo"] is True
+        assert pivot["shared"] is False
+        assert pivot["sql"]["sql_detected"] is True
+        assert pivot["sql"]["source_revealed"] is False
+        assert "sql_text" not in pivot["sql"]
+        assert "totals_script_uses_display_text" in {
+            item["code"] for item in pivot["findings"]
+        }
+        assert "SELECT l.code" not in json.dumps(pivot)
+        assert "e.DisplayText = 0" not in json.dumps(pivot)
+
+        _send(process, REPORT_SCRIPT_ERRORS_DEMO)
+        script_errors = json.loads(
+            _reply(process, 41)["result"]["content"][0]["text"]
+        )
+        assert script_errors["status"] == "ok"
+        assert script_errors["demo"] is True
+        assert script_errors["event_count"] == 6
+        assert {
+            "pivot_script",
+            "ws_export",
+            "query",
+            "ui_criteria",
+            "ui_plugin",
+            "server_internal",
+        } <= set(script_errors["summary_by_category"])
+        assert any(
+            event["staging_record_id"] == 4821
+            for event in script_errors["events"]
+        )
+        assert any(
+            event["application_name"] == "WinUI 5.9.4.0"
+            for event in script_errors["events"]
+        )
+        assert "SENTINEL" not in json.dumps(script_errors)
+        assert "HOST01" not in json.dumps(script_errors)
+        assert "Failed executing operation set" not in json.dumps(
+            script_errors
+        )
+
+        _send(process, REPORT_SCRIPT_ERRORS_INVALID)
+        invalid_report = json.loads(
+            _reply(process, 42)["result"]["content"][0]["text"]
+        )
+        assert invalid_report["error"] == "invalid_datetime"
+        assert set(invalid_report) == {"error", "detail"}
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -772,6 +882,8 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
+    env.pop("INNOVA_SYSTEM_LOGS", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
     env.pop("INNOVA_GRAPH_DB", None)
@@ -903,6 +1015,25 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert impact["impacted_nodes"] == []
         assert impact["counts_by_kind"] == {}
         assert "table:dbo.proc_packs" not in json.dumps(impact)
+
+        _send(process, REPORT_PIVOT_INSPECT_UNAVAILABLE)
+        pivot = json.loads(
+            _reply(process, 40)["result"]["content"][0]["text"]
+        )
+        assert pivot["error"] == "catalog_unavailable"
+        assert "INNOVA_SERVER" in pivot["detail"]
+
+        _send(process, REPORT_SCRIPT_ERRORS_UNAVAILABLE)
+        script_errors = json.loads(
+            _reply(process, 43)["result"]["content"][0]["text"]
+        )
+        assert script_errors["status"] == "source_unavailable"
+        assert script_errors["demo"] is False
+        assert script_errors["event_count"] == 0
+        assert script_errors["events"] == []
+        assert script_errors["truncated"] is False
+        assert "SENTINEL" not in json.dumps(script_errors)
+        assert "HOST01" not in json.dumps(script_errors)
 
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []
