@@ -14,6 +14,15 @@ from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
 from .catalog import Node
+from .devices import (
+    DEVICES_ENV,
+    DeviceInventoryRequest,
+    DeviceRecord,
+    SourceUnavailable as DeviceSourceUnavailable,
+    devices_allowed,
+    parse_device_request,
+    validated_ipv4,
+)
 from .incidents import (
     PLANT_TIMEZONE,
     SAFE_EVIDENCE_CODES,
@@ -185,6 +194,12 @@ _SCALE_EVENTS_STATEMENT = (
     " ORDER BY b.regtime, b.id"
 )
 
+_DEVICES_SELECT = (
+    "SELECT TOP (?) d.device, d.name, d.active, d.devicetype, d.address"
+    " FROM dbo.base_devices AS d"
+)
+_DEVICES_ORDER = " ORDER BY d.device"
+
 
 class CatalogUnavailable(RuntimeError):
     """Raised when the read-only catalog cannot be reached or queried."""
@@ -192,6 +207,10 @@ class CatalogUnavailable(RuntimeError):
 
 class ScaleLogsDisabled(CatalogUnavailable, SourceUnavailable):
     """Raised when historical scale log reads were not opted in."""
+
+
+class DevicesDisabled(CatalogUnavailable, DeviceSourceUnavailable):
+    """Raised when historical device inventory reads were not opted in."""
 
 
 class OrderLineLimitError(RuntimeError):
@@ -391,6 +410,16 @@ def _lot_record(row: Sequence[Any]) -> LotRecord:
         currentcount=_json_value(row[16]),
         cus_ncert=_json_value(row[17]),
         plot=_json_value(row[18]),
+    )
+
+
+def _device_record(row: Sequence[Any]) -> DeviceRecord:
+    return DeviceRecord(
+        device_id=int(row[0]),
+        name=_json_value(row[1]),
+        active=bool(row[2]),
+        devicetype=_json_value(row[3]),
+        address=validated_ipv4(row[4]),
     )
 
 
@@ -872,6 +901,53 @@ class SqlCatalog:
                 if len(rows) > MAX_ORDER_LINE_ROWS:
                     raise OrderLineLimitError()
             return rows
+
+        return self._read(action)
+
+    def device_inventory_available(self) -> bool:
+        """True only when historical device inventory reads are opted in."""
+        return devices_allowed()
+
+    def device_inventory(
+        self, request: DeviceInventoryRequest
+    ) -> tuple[list[DeviceRecord], bool]:
+        """Read one bounded keyset page of passive device configuration."""
+        if not isinstance(request, DeviceInventoryRequest):
+            raise ValueError("request must be a DeviceInventoryRequest")
+        request = parse_device_request(
+            query=request.query,
+            device_id=request.device_id,
+            include_inactive=request.include_inactive,
+            after_id=request.after_id,
+            max_rows=request.max_rows,
+        )
+        if not devices_allowed():
+            raise DevicesDisabled(
+                "Device inventory is disabled; set INNOVA_DEVICES=1 to "
+                "enable the bounded historical base_devices read."
+            )
+        clauses = ["d.device > ?"]
+        params: list[Any] = [request.after_id]
+        if request.device_id is not None:
+            clauses.append("d.device = ?")
+            params.append(request.device_id)
+        if not request.include_inactive:
+            clauses.append("d.active = 1")
+        if request.query is not None:
+            clauses.append("CHARINDEX(?, d.name) > 0")
+            params.append(request.query)
+        limit = request.max_rows + 1
+        params = [limit, *params]
+        statement = (
+            _DEVICES_SELECT + _where_clause(clauses) + _DEVICES_ORDER
+        )
+
+        def action(cursor: Any) -> tuple[list[DeviceRecord], bool]:
+            cursor.execute(statement, params)
+            rows = cursor.fetchmany(limit)
+            has_more = len(rows) > request.max_rows
+            selected = rows[: request.max_rows]
+            return [_device_record(row) for row in selected], has_more
 
         return self._read(action)
 

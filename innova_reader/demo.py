@@ -18,6 +18,12 @@ from typing import Any, Sequence
 
 from .adapter import CatalogUnavailable, QueryResult
 from .catalog import MENU_GUI, Node, parse_layout
+from .devices import (
+    DeviceInventoryRequest,
+    DeviceRecord,
+    parse_device_request,
+    validated_ipv4,
+)
 from .incidents import PLANT_TIMEZONE, ScaleEvent
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
@@ -50,6 +56,21 @@ _DEMO_SCALE_EVENTS: tuple[ScaleEvent, ...] = (
         "demo-scale-002",
         "Pesaje completado sin novedad",
         "BAL-DEMO-01",
+    ),
+)
+
+_DEMO_DEVICES: tuple[DeviceRecord, ...] = (
+    DeviceRecord(
+        101, "Balanza Demo Recepción", True, 1, "10.20.0.11"
+    ),
+    DeviceRecord(
+        102, "Impresora Demo Etiquetas", True, 2, "impresora-demo.local"
+    ),
+    DeviceRecord(
+        103, "Balanza Demo Histórica", False, 1, "10.20.0.13"
+    ),
+    DeviceRecord(
+        104, "Terminal Demo Planta", True, 3, "10.20.0.14"
     ),
 )
 
@@ -899,6 +920,47 @@ class DemoCatalog:
             if start <= event.time < end
         ]
         return tuple(matches[:limit])
+
+    def device_inventory(
+        self, request: DeviceInventoryRequest
+    ) -> tuple[list[DeviceRecord], bool]:
+        if not isinstance(request, DeviceInventoryRequest):
+            raise ValueError("request must be a DeviceInventoryRequest")
+        request = parse_device_request(
+            query=request.query,
+            device_id=request.device_id,
+            include_inactive=request.include_inactive,
+            after_id=request.after_id,
+            max_rows=request.max_rows,
+        )
+        matches = list(_DEMO_DEVICES)
+        if not request.include_inactive:
+            matches = [device for device in matches if device.active]
+        if request.device_id is not None:
+            matches = [
+                device
+                for device in matches
+                if device.device_id == request.device_id
+            ]
+        if request.query is not None:
+            needle = request.query.lower()
+            matches = [
+                device
+                for device in matches
+                if isinstance(device.name, str)
+                and needle in device.name.lower()
+            ]
+        matches = [
+            device for device in matches if device.device_id > request.after_id
+        ]
+        matches.sort(key=lambda device: device.device_id)
+        window = matches[: request.max_rows + 1]
+        has_more = len(window) > request.max_rows
+        records = [
+            replace(device, address=validated_ipv4(device.address))
+            for device in window[: request.max_rows]
+        ]
+        return records, has_more
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

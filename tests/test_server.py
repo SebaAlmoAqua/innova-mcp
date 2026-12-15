@@ -70,7 +70,18 @@ def test_lists_only_the_catalog_tools():
         "report_analyze",
         "lot_cross_report",
         "scale_incident_search",
+        "device_inventory",
     }
+    assert set(tools["device_inventory"].input_schema["properties"]) == {
+        "query",
+        "device_id",
+        "include_inactive",
+        "after_id",
+        "max_rows",
+    }
+    assert (
+        set(tools["device_inventory"].input_schema.get("required", [])) == set()
+    )
     assert set(tools["scale_incident_search"].input_schema["properties"]) == {
         "start",
         "end",
@@ -1883,3 +1894,291 @@ def test_scale_incident_search_validates_before_reading_source(arguments, code):
     assert payload["error"] == code
     assert set(payload) == {"error", "detail"}
     assert source.calls == []
+
+
+class DeviceInventorySource:
+    """Source exposing only the optional device_inventory seam."""
+
+    def __init__(
+        self,
+        records=(),
+        has_more=False,
+        error=None,
+        *,
+        is_demo=False,
+        available=True,
+    ):
+        self.records = list(records)
+        self.has_more = has_more
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def device_inventory_available(self):
+        return self.available
+
+    def device_inventory(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        return list(self.records), self.has_more
+
+
+def test_device_inventory_tool_demo_filters_and_never_claims_connectivity(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+
+    payload = call("device_inventory", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert [item["device_id"] for item in payload["items"]] == [101, 102, 104]
+    assert all(item["address"] is None for item in payload["items"])
+    assert payload["returned"] == 3
+    assert payload["max_rows"] == 25
+    assert payload["has_more"] is False
+    assert payload["next_after_id"] == 104
+    assert payload["filters"] == {
+        "query": None,
+        "device_id": None,
+        "include_inactive": False,
+        "after_id": 0,
+    }
+    warning = payload["warning"].lower()
+    assert "not connectivity" in warning
+    assert "no device was contacted" in warning
+    assert "impresora-demo.local" not in json.dumps(payload)
+
+    inactive = call("device_inventory", {"include_inactive": True})
+    assert [item["device_id"] for item in inactive["items"]] == [101, 102, 103, 104]
+    disabled = [
+        item for item in inactive["items"] if item["device_id"] == 103
+    ][0]
+    assert disabled["active"] is False
+
+    queried = call("device_inventory", {"query": "balanza"})
+    assert [item["device_id"] for item in queried["items"]] == [101]
+
+    exact = call("device_inventory", {"device_id": 102})
+    assert [item["device_id"] for item in exact["items"]] == [102]
+
+    first_page = call("device_inventory", {"max_rows": 2})
+    assert [item["device_id"] for item in first_page["items"]] == [101, 102]
+    assert first_page["has_more"] is True
+    assert first_page["next_after_id"] == 102
+
+    second_page = call(
+        "device_inventory", {"max_rows": 2, "after_id": 102}
+    )
+    assert [item["device_id"] for item in second_page["items"]] == [104]
+    assert second_page["has_more"] is False
+    assert second_page["next_after_id"] == 104
+
+
+def test_device_inventory_tool_exposes_only_validated_ipv4_when_opted_in(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICE_ADDRESSES", "1")
+
+    payload = call("device_inventory", {})
+
+    by_id = {item["device_id"]: item for item in payload["items"]}
+    assert by_id[101]["address"] == "10.20.0.11"
+    assert by_id[102]["address"] is None
+    assert by_id[104]["address"] == "10.20.0.14"
+    assert "impresora-demo.local" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(source, "device_inventory", {})
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["items"] == []
+        assert payload["returned"] == 0
+        assert payload["has_more"] is False
+        assert payload["next_after_id"] is None
+        assert "impresora-demo.local" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_uses_optional_device_inventory_source(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+    source = DeviceInventorySource(
+        records=[
+            {
+                "device_id": 501,
+                "name": "Synthetic Scale",
+                "active": True,
+                "devicetype": 1,
+                "address": "10.9.8.7",
+            }
+        ]
+    )
+
+    payload = counting_call(
+        source,
+        "device_inventory",
+        {
+            "query": "Scale",
+            "device_id": 501,
+            "include_inactive": False,
+            "after_id": 10,
+            "max_rows": 7,
+        },
+    )
+
+    assert len(source.calls) == 1
+    request = source.calls[0]
+    assert request.query == "Scale"
+    assert request.device_id == 501
+    assert request.include_inactive is False
+    assert request.after_id == 10
+    assert request.max_rows == 7
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["items"] == [
+        {
+            "device_id": 501,
+            "name": "Synthetic Scale",
+            "active": True,
+            "devicetype": 1,
+            "address": None,
+        }
+    ]
+    assert "10.9.8.7" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_never_returns_raw_host_or_invalid_address(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICE_ADDRESSES", "1")
+    sentinel = "RAW_HOST_SENTINEL_8841"
+    records = [
+        {
+            "device_id": 601,
+            "name": "Synthetic Host",
+            "active": True,
+            "devicetype": 1,
+            "address": sentinel,
+        },
+        {
+            "device_id": 602,
+            "name": "Synthetic Valid",
+            "active": True,
+            "devicetype": 1,
+            "address": "10.0.0.5",
+        },
+        {
+            "device_id": 603,
+            "name": "Synthetic Invalid",
+            "active": True,
+            "devicetype": 1,
+            "address": "999.1.1.1",
+        },
+    ]
+    source = DeviceInventorySource(records=records)
+
+    payload = counting_call(source, "device_inventory", {})
+
+    by_id = {item["device_id"]: item for item in payload["items"]}
+    assert by_id[601]["address"] is None
+    assert by_id[602]["address"] == "10.0.0.5"
+    assert by_id[603]["address"] is None
+    assert sentinel not in json.dumps(payload)
+
+
+def test_device_inventory_tool_maps_source_timeout_without_leaking_detail():
+    source = DeviceInventorySource(
+        error=TimeoutError("secret host RAW detail")
+    )
+    payload = counting_call(source, "device_inventory", {})
+
+    assert payload["status"] == "source_timeout"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert "secret host" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"query": "bad\x00name"}, "invalid_filter"),
+        ({"query": "x" * 129}, "invalid_filter"),
+        ({"device_id": 0}, "invalid_filter"),
+        ({"device_id": True}, "invalid_filter"),
+        ({"after_id": -1}, "invalid_pagination"),
+        ({"after_id": True}, "invalid_pagination"),
+        ({"max_rows": 0}, "invalid_pagination"),
+        ({"max_rows": 101}, "invalid_pagination"),
+        ({"max_rows": True}, "invalid_pagination"),
+    ],
+)
+def test_device_inventory_validates_before_reading_source(arguments, code):
+    source = DeviceInventorySource(records=[])
+
+    payload = counting_call(source, "device_inventory", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_device_inventory_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(source, "device_inventory", {})
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_device_inventory_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+    rows = [
+        (201, "Synthetic Balanza", True, 4, "10.1.2.3"),
+        (202, "Synthetic Host", True, 2, "host.local"),
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "device_inventory",
+        {"query": "Synthetic", "max_rows": 1},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert [item["device_id"] for item in payload["items"]] == [201]
+    assert payload["items"][0]["address"] is None
+    assert payload["has_more"] is True
+    assert payload["next_after_id"] == 201
+    assert "host.local" not in json.dumps(payload)
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (?) d.device")
+    assert "FROM dbo.base_devices AS d" in statement
+    assert "d.device > ?" in statement
+    assert "d.active = 1" in statement
+    assert "CHARINDEX(?, d.name) > 0" in statement
+    assert "ORDER BY d.device" in statement
+    assert params == [2, 0, "Synthetic"]
+    assert fetchmany_limits == [2]

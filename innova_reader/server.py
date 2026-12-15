@@ -1,11 +1,12 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Fourteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Fifteen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
-plant lookups for materials, orders and lots, and bounded scale incident
-evidence search with opt-in historical log reads.
+plant lookups for materials, orders and lots, bounded scale incident
+evidence search with opt-in historical log reads, and bounded passive device
+inventory with opt-in historical configuration reads.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -22,6 +23,7 @@ from . import (
     __version__,
     catalog,
     cosecha,
+    devices,
     incidents,
     plant_lookups,
     report_engine,
@@ -72,7 +74,13 @@ INSTRUCTIONS = (
     "historical reads require INNOVA_SCALE_LOGS opt-in and otherwise return "
     "source_unavailable instead of falling back to demo data. In --demo it "
     "returns synthetic deterministic events marked demo=true. Raw log "
-    "messages are never echoed."
+    "messages are never echoed. "
+    "device_inventory pages passive historical device configuration from "
+    "dbo.base_devices with keyset pagination; historical reads require "
+    "INNOVA_DEVICES opt-in and otherwise return source_unavailable without "
+    "demo fallback. active is configuration, not connectivity; no device is "
+    "contacted. Device addresses are omitted unless INNOVA_DEVICE_ADDRESSES "
+    "opt-in is set, and only validated IPv4 values are ever exposed."
 )
 
 
@@ -796,6 +804,47 @@ def build_server(source: Source) -> MCPServer:
             return {"error": exc.code, "detail": str(exc)}
         result["demo"] = bool(getattr(source, "is_demo", False))
         return result
+
+    @server.tool(
+        description=(
+            "List passive historical device configuration from dbo.base_devices "
+            "with optional name fragment (query), exact positive device_id, "
+            "include_inactive (default false), keyset after_id (default 0) and "
+            "max_rows 1-100 (default 25). Historical reads require "
+            "INNOVA_DEVICES opt-in; otherwise returns source_unavailable and "
+            "never falls back to demo. active is configuration, not "
+            "connectivity; no device is contacted. Addresses are omitted "
+            "unless INNOVA_DEVICE_ADDRESSES opt-in is set, and only validated "
+            "IPv4 values are ever exposed."
+        )
+    )
+    def device_inventory(
+        query: str | None = None,
+        device_id: _ToolInt | None = None,
+        include_inactive: bool = False,
+        after_id: _ToolInt = 0,
+        max_rows: _ToolInt = devices.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        source_callable = getattr(source, "device_inventory", None)
+        if callable(source_callable):
+            availability = getattr(source, "device_inventory_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
+        else:
+            source_callable = None
+        try:
+            return devices.device_inventory(
+                source_callable,
+                query=query,
+                device_id=device_id,
+                include_inactive=include_inactive,
+                after_id=after_id,
+                max_rows=max_rows,
+                expose_addresses=devices.device_addresses_allowed(),
+                demo=bool(getattr(source, "is_demo", False)),
+            )
+        except devices.DeviceInventoryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
 
     return server
 

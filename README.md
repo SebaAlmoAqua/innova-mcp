@@ -23,6 +23,7 @@ flowchart TD
     B --> W["order_lookup: bounded orders and lines"]
     B --> X["lot_lookup: bounded lots"]
     B --> AC["scale_incident_search: bounded scale script-error evidence"]
+    B --> AE["device_inventory: bounded passive device configuration"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -49,6 +50,10 @@ flowchart TD
     AD -->|"--demo"| H
     AD -->|"INNOVA_SCALE_LOGS=1 historical adapter"| I
     AD -->|"not opted in or no source"| AF["source_unavailable"]
+    AE --> AFE["Device inventory domain: validation, keyset paging, IPv4-only exposure"]
+    AFE -->|"--demo"| H
+    AFE -->|"INNOVA_DEVICES=1 historical adapter"| I
+    AFE -->|"not opted in or no source"| AF
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -118,6 +123,14 @@ root, select the virtual environment's Python executable and pass
     `--demo` it returns `source_unavailable` with no database read and never
     falls back to demo data. In `--demo` it returns deterministic synthetic
     Spanish script-error evidence marked `demo: true`.
+15. Call `device_inventory` with `{"query":"Balanza"}` or no arguments to page
+    deterministic synthetic device configuration. Historical reads require
+    local `INNOVA_DEVICES=1`; without it outside `--demo` the tool returns
+    `status: "source_unavailable"` and `demo: false`, never synthetic rows.
+    `active` is a configuration flag, not connectivity, and no device is
+    contacted. Device addresses stay `null` unless local
+    `INNOVA_DEVICE_ADDRESSES=1` is set; even then only validated IPv4 values
+    are exposed, never raw addresses or hostnames.
 
 ## Safety boundaries
 
@@ -274,6 +287,44 @@ Example MCP arguments for the demo window:
   }
 }
 ```
+
+## Passive device inventory
+
+`device_inventory(query?, device_id?, include_inactive=false, after_id=0,
+max_rows=25)` reads bounded passive configuration rows from
+`dbo.base_devices` (`device`, `name`, `active`, `devicetype`, `address`)
+ordered by `d.device` with keyset pagination. It is read-only and makes no
+connectivity claims: `active` is a configuration flag, not live device
+status, and no probe or device is contacted.
+
+- `query` is an optional trimmed name fragment (no ASCII control characters,
+  at most 128 characters after trimming, blank maps to `None`). Matching uses
+  the literal `CHARINDEX(?, d.name) > 0` predicate, not wildcard `LIKE`.
+- `device_id` is an optional exact positive integer; booleans and values below
+  1 fail with `error: "invalid_filter"`.
+- `include_inactive` is a boolean (default `false`); non-boolean values fail
+  with `error: "invalid_filter"`.
+- `after_id` is a non-negative keyset cursor (default `0`) and `max_rows` is
+  an integer from 1 to 100 (default `25`); invalid values fail with
+  `error: "invalid_pagination"` before any source read.
+- The adapter runs one fixed parameterized statement with `SELECT TOP (?)`,
+  `d.device > ?`, optional `d.device = ?`, optional `d.active = 1`, optional
+  `CHARINDEX(?, d.name) > 0`, and `ORDER BY d.device`, fetching
+  `max_rows + 1` rows with `fetchmany` to compute `has_more`. Responses include
+  `status`, `demo`, echoed `filters`, `items`, `returned`, `max_rows`,
+  `has_more`, `next_after_id` and the configuration-only warning.
+- Historical reads require local `INNOVA_DEVICES=1` (or another truthy
+  opt-in). Outside `--demo`, opt-out, missing `INNOVA_SERVER` or an
+  unavailable source returns `status: "source_unavailable"` with `demo:
+  false`, empty `items` and no demo fallback. Adapter failures map to
+  `source_timeout` or `source_error` without echoing raw exception details.
+- Device addresses stay `null` unless local `INNOVA_DEVICE_ADDRESSES` is
+  truthy. Even when enabled, only plain validated IPv4 values are exposed;
+  hostnames, IPv6, ports, paths, malformed values and raw addresses are never
+  returned.
+- In `--demo` mode deterministic synthetic devices include an inactive entry
+  and a hostname entry that is never exposed; demo responses are marked
+  `demo: true`.
 
 ## SQL Server catalog metadata
 
@@ -493,7 +544,7 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-14-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
+15-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
 without demo fallback, typed invalid-window/limit validation before source
@@ -501,7 +552,13 @@ reads, optional `scale_events` invocation, timeout redaction, opt-in
 `INNOVA_SCALE_LOGS=1` gating without reads, the fixed parameterized
 `base_log` adapter query, plant-time window conversion, allowlisted evidence
 codes, redacted adapter failures, and end-to-end stdio calls in demo and
-unconfigured modes.
+unconfigured modes. Device inventory coverage includes typed filter and
+keyset validation before source reads, env opt-in gates without reads,
+fixed `TOP (?)`/`CHARINDEX` parameterized `base_devices` SQL, `fetchmany`
+`max_rows + 1` pagination, IPv4-only address validation with
+`INNOVA_DEVICE_ADDRESSES` gating, redacted source failures, deterministic
+demo fixtures, `source_unavailable` without demo fallback, and end-to-end
+stdio discovery and calls.
 
 The tests never open a database connection.
 
@@ -514,6 +571,7 @@ innova_reader/report_engine.py pure generic report analysis, equivalence and gra
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
+innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -528,7 +586,10 @@ lookups are read-only, bounded previews of the historical replica and must be
 verified against live Innova before operational use. Historical scale log
 reads are opt-in only (`INNOVA_SCALE_LOGS=1`) and this offline pilot makes no
 live-query claim; `scale_incident_search` returns synthetic evidence in demo
-mode and `source_unavailable` when not opted in. This tool is a catalog reader
+mode and `source_unavailable` when not opted in. Passive device inventory is
+opt-in configuration evidence only (`INNOVA_DEVICES=1`, optional validated
+IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`); it never contacts devices,
+probes connectivity or reports live status. This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
 bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
 Innova client or a general SQL console.

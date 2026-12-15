@@ -150,6 +150,21 @@ SCALE_INCIDENT_INVALID = {
         },
     },
 }
+DEVICE_INVENTORY = {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+        "name": "device_inventory",
+        "arguments": {"query": "Balanza", "max_rows": 2},
+    },
+}
+DEVICE_INVENTORY_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "method": "tools/call",
+    "params": {"name": "device_inventory", "arguments": {}},
+}
 
 
 def _send(process, message):
@@ -243,6 +258,8 @@ def test_stdio_server_serves_the_demo_catalog():
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_COSECHA_RUN", None)
     env.pop("INNOVA_COSECHA_REVEAL_SQL", None)
+    env.pop("INNOVA_DEVICES", None)
+    env.pop("INNOVA_DEVICE_ADDRESSES", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -276,6 +293,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "report_analyze",
             "lot_cross_report",
             "scale_incident_search",
+            "device_inventory",
         }
 
         _send(process, SEARCH)
@@ -378,6 +396,18 @@ def test_stdio_server_serves_the_demo_catalog():
         payload = json.loads(_reply(process, 16)["result"]["content"][0]["text"])
         assert payload["error"] == "invalid_datetime"
         assert set(payload) == {"error", "detail"}
+
+        _send(process, DEVICE_INVENTORY)
+        payload = json.loads(_reply(process, 17)["result"]["content"][0]["text"])
+        assert payload["status"] == "ok"
+        assert payload["demo"] is True
+        assert [item["device_id"] for item in payload["items"]] == [101]
+        assert payload["items"][0]["address"] is None
+        assert payload["filters"]["query"] == "Balanza"
+        assert payload["returned"] == 1
+        assert payload["has_more"] is False
+        assert "not connectivity" in payload["warning"].lower()
+        assert "impresora-demo.local" not in json.dumps(payload)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -386,6 +416,7 @@ def test_stdio_server_serves_the_demo_catalog():
 def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
+    env.pop("INNOVA_DEVICES", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -408,6 +439,13 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
         assert payload["demo"] is False
         assert payload["events"] == []
         assert payload["evidence_count"] == 0
+        assert "demo-scale-001" not in json.dumps(payload)
+
+        _send(process, DEVICE_INVENTORY_UNAVAILABLE)
+        payload = json.loads(_reply(process, 18)["result"]["content"][0]["text"])
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["items"] == []
         assert "demo-scale-001" not in json.dumps(payload)
     finally:
         stderr = _cleanup(process)

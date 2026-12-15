@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter, plant_lookups, sql_catalog
+from innova_reader import adapter, devices, plant_lookups, sql_catalog
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
@@ -1706,3 +1706,131 @@ def test_demo_catalog_serves_lots_by_ids_and_orders_by_source_lot():
     assert all(row["sourcelot"] == 8801 for row in orders)
     assert all(row["order_code"].startswith("SYN-ORD-") for row in orders)
     assert demo.orders_by_source_lots([]) == []
+
+
+def test_device_inventory_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = devices.parse_device_request()
+
+    assert catalog.device_inventory_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.device_inventory(request)
+
+    assert "INNOVA_DEVICES" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_inventory_rejects_invalid_request_before_read(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    request = devices.DeviceInventoryRequest(
+        query=None,
+        device_id=None,
+        include_inactive=False,
+        after_id=0,
+        max_rows=101,
+    )
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").device_inventory(request)
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_inventory_reads_fixed_parameterized_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    rows = [
+        (101, "Synthetic Balanza Uno", True, 4, "10.1.2.3"),
+        (102, "Synthetic Balanza Dos", True, 4, "device-host.local"),
+        (103, "Synthetic Balanza Tres", True, 4, "10.1.2.5"),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = devices.parse_device_request(
+        query="Balanza",
+        after_id=100,
+        max_rows=2,
+    )
+
+    assert catalog.device_inventory_available() is True
+    records, has_more = catalog.device_inventory(request)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?) d.device, d.name, d.active,")
+    assert "FROM dbo.base_devices AS d" in statement
+    assert "d.device > ?" in statement
+    assert "d.active = 1" in statement
+    assert "CHARINDEX(?, d.name) > 0" in statement
+    assert "ORDER BY d.device" in statement
+    assert params == [3, 100, "Balanza"]
+    assert connection.cursor_instance.fetchmany_limits == [3]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert has_more is True
+    assert [record.device_id for record in records] == [101, 102]
+    assert records[0].name == "Synthetic Balanza Uno"
+    assert records[0].active is True
+    assert records[0].devicetype == 4
+    assert records[0].address == "10.1.2.3"
+    assert records[1].address is None
+    assert "device-host.local" not in repr(records)
+
+
+def test_device_inventory_include_inactive_and_exact_device_filters(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    rows = [(7, "Synthetic Device", False, 2, "10.0.0.7")]
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    request = devices.parse_device_request(
+        device_id=7,
+        include_inactive=True,
+        max_rows=1,
+    )
+
+    records, has_more = adapter.SqlCatalog(
+        "DRIVER={x};SERVER=s"
+    ).device_inventory(request)
+
+    statement, params = connection.cursor_instance.executed[0]
+    assert "d.active = 1" not in statement
+    assert "d.device = ?" in statement
+    assert "CHARINDEX(?, d.name)" not in statement
+    assert params == [2, 0, 7]
+    assert connection.cursor_instance.fetchmany_limits == [2]
+    assert has_more is False
+    assert records == [
+        devices.DeviceRecord(
+            device_id=7,
+            name="Synthetic Device",
+            active=False,
+            devicetype=2,
+            address="10.0.0.7",
+        )
+    ]
+
+
+def test_device_inventory_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error=(
+            "SELECT TOP (?) d.device FROM dbo.base_devices server innova-sql"
+            " login failed"
+        ),
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").device_inventory(
+            devices.parse_device_request()
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "base_devices" not in message
+    assert "innova-sql" not in message
