@@ -15,7 +15,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -606,6 +606,55 @@ def build_snapshot_metadata(
         counts_by_kind=dict(sorted(counts_by_kind.items())),
         counts_by_subsystem=dict(sorted(counts_by_subsystem.items())),
     )
+
+
+@dataclass(frozen=True)
+class CoreGraphInputs:
+    """Typed container for bounded core Innova configuration rows."""
+
+    guis: Sequence[Mapping[str, Any]] = ()
+    guinodes: Sequence[Mapping[str, Any]] = ()
+    guiitems: Sequence[Mapping[str, Any]] = ()
+    assemblies: Sequence[Mapping[str, Any]] = ()
+    applications: Sequence[Mapping[str, Any]] = ()
+    dashboards: Sequence[Mapping[str, Any]] = ()
+    dashcomponents: Sequence[Mapping[str, Any]] = ()
+    criterias: Sequence[Mapping[str, Any]] = ()
+    criteriadeps: Sequence[Mapping[str, Any]] = ()
+    tables: Sequence[Mapping[str, Any]] = ()
+    base_objects: Sequence[Mapping[str, Any]] = ()
+    excolumns: Sequence[Mapping[str, Any]] = ()
+    custom_columns: Sequence[Mapping[str, Any]] = ()
+    departments: Sequence[Mapping[str, Any]] = ()
+    sections: Sequence[Mapping[str, Any]] = ()
+    prunits: Sequence[Mapping[str, Any]] = ()
+    stations: Sequence[Mapping[str, Any]] = ()
+    xactpaths: Sequence[Mapping[str, Any]] = ()
+    configtables: Sequence[Mapping[str, Any]] = ()
+    appprunits: Sequence[Mapping[str, Any]] = ()
+    appdevices: Sequence[Mapping[str, Any]] = ()
+    devices: Sequence[Mapping[str, Any]] = ()
+    devicetypes: Sequence[Mapping[str, Any]] = ()
+    devicefamilies: Sequence[Mapping[str, Any]] = ()
+    sysprograms: Sequence[Mapping[str, Any]] = ()
+    schprograms: Sequence[Mapping[str, Any]] = ()
+    spinterfaces: Sequence[Mapping[str, Any]] = ()
+    alarms: Sequence[Mapping[str, Any]] = ()
+    unitops: Sequence[Mapping[str, Any]] = ()
+    unitopsets: Sequence[Mapping[str, Any]] = ()
+    unitopsetl: Sequence[Mapping[str, Any]] = ()
+    scripts: Sequence[Mapping[str, Any]] = ()
+
+    def __post_init__(self) -> None:
+        for field_info in fields(self):
+            value = getattr(self, field_info.name)
+            if value is None:
+                value = ()
+            elif isinstance(value, (str, bytes, Mapping)):
+                value = (value,)
+            else:
+                value = tuple(value)
+            object.__setattr__(self, field_info.name, value)
 
 
 def resolve_graph_path(

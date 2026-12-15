@@ -29,6 +29,7 @@ flowchart TD
     B --> AK["incident_memory_search: gated local SQLite precedent lookup"]
     B --> AL["incident_memory_record: gated append-only incident revision write"]
     B --> BA["innova_graph_status: read-only derived structural graph status"]
+    B --> BG["innova_graph_search: read-only derived structural graph search"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -73,6 +74,8 @@ flowchart TD
     AM -->|"INNOVA_INCIDENT_MEMORY_DB configured"| AN[("Local SQLite incident memory")]
     AM -->|"unset, invalid, or write not opted in"| AF
     BA --> BB["Knowledge Graph domain: strict allowlists, redaction, canonical metadata"]
+    BG --> BI["Graph search domain: literal FTS5 tokens, exact lookup, tier/active ranking, LIKE fallback"]
+    BI --> BB
     BB -->|"--demo"| H
     BB -->|"INNOVA_GRAPH_DB configured"| BC[("Derived local SQLite graph snapshot")]
     BB -->|"unset, invalid, or missing"| AF
@@ -207,6 +210,16 @@ root, select the virtual environment's Python executable and pass
     `source_unavailable` with `demo: false` without creating files, corrupt or
     unsafe sources return redacted `source_error`, and schema mismatch returns
     `schema_incompatible`.
+22. Call `innova_graph_search` with `{"query":"form:285"}` or filters such as
+    `{"kind":"form","subsystem":"ui","tier":"core","active_only":true,"page":1,"page_size":25}`
+    to search the derived Innova Knowledge Graph snapshot read-only. In
+    `--demo` it searches the deterministic synthetic mini-graph in memory
+    marked `demo: true` without reading `INNOVA_GRAPH_DB`. Outside `--demo`
+    it reads the local absolute SQLite graph file or `current.json` pointer
+    manifest configured in `INNOVA_GRAPH_DB`; unset, invalid or missing paths
+    return `source_unavailable` with `demo: false` without creating files,
+    corrupt or unsafe sources return redacted `source_error`, and schema
+    mismatch returns `schema_incompatible`.
 
 ## Safety boundaries
 
@@ -308,6 +321,23 @@ canonically serialized within 2,048 UTF-8 bytes and FTS5 shadow tables index
 only normalized search text. In `--demo` the tool serves a deterministic
 synthetic mini-graph marked `demo: true` and never reads `INNOVA_GRAPH_DB`.
 
+`innova_graph_search` is strictly read-only: it validates arguments before
+any disk or environment access and never creates, modifies or migrates files.
+Raw user text is never passed to FTS5 `MATCH`: the query is diacritic-folded
+into bounded literal alphanumeric tokens (at most 12) quoted into an `AND`
+expression, and exact `node_id`/`code` matches rank first. Spanish diacritics
+(`Producción`/`produccion`, `Órdenes`/`ordenes`, `Guías`/`guias`, `ñ`) match
+through the folded search text. Ranking is deterministic by exact-match flag,
+tier priority (`core > layout > column`), active flag, relevance (`bm25` when
+FTS5 is used) and node identity; `kind`, `subsystem`, `tier`, `active_only`
+and bounded pagination (`page`, `page_size` 1-100, default 25) filter results.
+When `kg_nodes_fts` is absent the search automatically falls back to escaped
+`LIKE` matching over `search_text` with `ESCAPE '\'`. Responses echo snapshot
+metadata (`snapshot_id`, `schema_version`, `builder_version`, `built_at`,
+`source_hash`), `fts5_used`, `stale_warning` and `warning`, and never leak
+paths or exception details. `--demo` searches the synthetic mini-graph in
+memory without touching `INNOVA_GRAPH_DB`.
+
 ## Incident memory
 
 `incident_memory_search(case_id?, component?, operation?, error_code?,
@@ -358,14 +388,65 @@ precedent warning. SQLite and OS failures map to redacted
 
 The derived Innova Knowledge Graph core lives in `innova_reader/kg_model.py`
 (pure frozen dataclasses, allowlists, diacritic-folded search text, S9-compatible
-`kg:<node_id>` evidence references and fail-closed text validation) and
-`innova_reader/kg_sqlite.py` (immutable SQLite snapshot writes with
+`kg:<node_id>` evidence references and fail-closed text validation),
+`innova_reader/kg_query.py` (pure search request validation, safe FTS5 literal
+tokenization, `LIKE` escaping, ranking and in-memory search),
+`innova_reader/kg_build.py` (hardened pure core graph builder and gated offline
+CLI), `innova_reader/kg_sql_loader.py` (bounded read-only SQL Server input
+loader) and `innova_reader/kg_sqlite.py` (immutable SQLite snapshot writes with
 `journal_mode=DELETE`, `synchronous=FULL`, integrity checks and zero-sidecar
-atomic publication plus a plain `current.json` manifest). `innova_graph_status`
-opens existing snapshots read-only per call (`?mode=ro` for direct files and
-`?mode=ro&immutable=1` for manifest generations), verifies the required tables,
-the single snapshot row invariant and stored counts, and returns only structural
-metadata, counts, pillars, `fts5_available` and staleness warnings.
+atomic publication plus a plain `current.json` manifest).
+`innova_graph_status` and `innova_graph_search` open existing snapshots
+read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
+manifest generations), verify the required tables, the single snapshot row
+invariant and stored counts, and never create or modify files.
+
+The builder covers the core pillars with PK-based immutable ASCII node IDs:
+Pillar 1 UI, menus, forms, reports, dashboards and criteria; Pillar 2 SQL schema
+tables, approximate row counts, `base_objects` metadata, `base_excolumns` plus
+live `sys.columns` registry drift (`aligned`, `unregistered`,
+`stale_registry`); and Pillar 3 plant topology, material flow
+(`proc_xactpaths` including self-loops), devices, device types/families,
+services, alarms, interfaces, unit operations, unit operation sets and scripts.
+Real Innova joins only are emitted, including `base_devices.router ->
+base_sysprograms` and `device -> assembly`; it never fabricates `station ->
+unitop` or `prunit -> device` edges. SQL text from `guiitems.xmldata`,
+criteria, criteria dependencies and `excolumns.lookupquery` is analyzed only
+statically: the graph stores a SHA-256 digest and table count, never raw SQL.
+Raw XML, script bodies, `ScriptFile` paths, credentials (`dbpassword`,
+`dbuser`, `DatabaseConnectionString`, `EncryptionPassword`), hosts/URLs/ports,
+IPv4 addresses, `base_devices.address/serial/xmldata`,
+`base_xmldatastore`, `base_persistentdata` and unsafe text are never stored.
+The XML parser rejects `DOCTYPE` and `ENTITY` declarations and enforces byte,
+depth and element caps; the SQL table-reference extractor is comment- and
+string-aware, excludes CTEs and temporary tables, and classifies three-part
+external database references as `external_table` and unknown one/two-part
+references as `unresolved_object`.
+
+The offline builder CLI is strictly opt-in. Set `INNOVA_GRAPH_BUILD=1` and
+point to an existing absolute output directory (or set
+`INNOVA_GRAPH_OUT_DIR`):
+
+```powershell
+$env:INNOVA_GRAPH_BUILD = "1"
+python -B -m innova_reader.kg_build --out-dir "C:\graph-output" --pillars core
+```
+
+The CLI refuses `--demo` writes with a non-zero exit, loads bounded
+`SELECT ... WITH (NOLOCK)` configuration rows through
+`kg_sql_loader.load_core_graph_inputs_from_env()` using the same
+`INNOVA_SERVER`/`INNOVA_DATABASE`/`INNOVA_ODBC_DRIVER` environment contract as
+the read-only adapter (`Trusted_Connection=yes`,
+`ApplicationIntent=ReadOnly`, 15-second timeout), publishes an immutable
+generation and `current.json` pointer with `publish_generation`, and prints a
+redacted JSON summary with counts and `source_hash` only. The loader never
+selects sensitive device, program, interface, XML store or persistent data
+columns and never runs `COUNT(*)` on user tables; approximate counts come from
+`sys.partitions`. `innova_graph_search` reads the resulting snapshot through
+safe literal FTS5 tokens with automatic escaped `LIKE` fallback, exact
+`node_id`/`code` ranking, tier/active ordering, filters and bounded pagination.
+The graph remains a derived historical structural index that may be stale and
+never proves live runtime state or root cause.
 
 ## Operational plant lookups
 
@@ -894,7 +975,7 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-21-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
+22-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
 memory coverage includes environment gating, zero-create read-only lookups,
 strict request validation before disk access, deterministic demo precedent and
 write refusal, configured live pending-confirmed-rejected round-trips, history
@@ -905,7 +986,15 @@ patterns, canonical 2,048-byte attributes, path validation, clean DELETE-journal
 writes, direct and manifest read-only status reads on Windows paths with spaces
 and `#`, zero-create missing-file semantics, schema/count/drift corruption
 errors, symlink/manifest traversal rejection, full-file sentinel scans, demo
-determinism and redacted server/stdio states. SAP
+determinism and redacted server/stdio states. Knowledge Graph builder and
+search coverage includes hardened XML DTD/ENTITY rejection and caps,
+comment/string-aware SQL extraction with CTEs and external databases,
+Pillars 1-3 nodes and edges, registry drift, self-loop material flow, unit
+operation opdef parsing, orphan unit sets, script classification, poisoned
+input full-SQLite-byte sentinel scans, gated CLI publication, read-only loader
+statement safety, search request validation, exact lookup ranking, Spanish
+diacritic folding, FTS5 operator injection safety, tier/active pagination, and
+automatic escaped `LIKE` fallback when FTS5 tables are absent. SAP
 packing coverage includes strict half-open `-03:00` window and limit
 validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
 reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
@@ -954,7 +1043,10 @@ innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and respon
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incident_memory.py append-only local SQLite incident memory, validation and gating
 innova_reader/kg_model.py       pure Knowledge Graph domain, allowlists, redaction and metadata
-innova_reader/kg_sqlite.py      immutable SQLite + FTS5 publishing and read-only graph status
+innova_reader/kg_query.py       pure graph search validation, FTS5 tokenization and ranking
+innova_reader/kg_build.py       hardened pure core graph builder and gated offline CLI
+innova_reader/kg_sql_loader.py  bounded read-only SQL Server configuration input loader
+innova_reader/kg_sqlite.py      immutable SQLite + FTS5 publishing, read-only status and search
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure

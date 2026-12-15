@@ -88,8 +88,22 @@ def test_lists_only_the_catalog_tools():
         "incident_memory_search",
         "incident_memory_record",
         "innova_graph_status",
+        "innova_graph_search",
     }
     assert set(tools["innova_graph_status"].input_schema["properties"]) == set()
+    assert set(tools["innova_graph_search"].input_schema["properties"]) == {
+        "query",
+        "kind",
+        "subsystem",
+        "tier",
+        "active_only",
+        "page",
+        "page_size",
+    }
+    assert (
+        set(tools["innova_graph_search"].input_schema.get("required", []))
+        == set()
+    )
     assert (
         set(tools["innova_graph_status"].input_schema.get("required", []))
         == set()
@@ -3905,3 +3919,238 @@ def test_innova_graph_status_reads_direct_sqlite_and_manifest(
     assert manifest_payload == expected_common
     assert str(directory) not in json.dumps(manifest_payload)
     assert generation.name not in json.dumps(manifest_payload)
+
+
+def test_innova_graph_search_validates_before_any_disk_or_env_access(
+    monkeypatch,
+):
+    def forbidden_resolve():
+        raise AssertionError("graph path must not be resolved before validation")
+
+    monkeypatch.setattr(kg_model, "resolve_graph_path", forbidden_resolve)
+    invalid_requests = (
+        {"query": "x" * 129},
+        {"query": "bad\x00query"},
+        {"kind": "unknown"},
+        {"subsystem": "bad subsystem"},
+        {"tier": "gold"},
+        {"page": True},
+        {"page": 0},
+        {"page_size": True},
+        {"page_size": 101},
+    )
+    for arguments in invalid_requests:
+        payload = call("innova_graph_search", arguments)
+        assert payload["error"] == "invalid_request"
+        assert set(payload) == {"error", "detail"}
+
+
+def test_innova_graph_search_demo_is_deterministic_and_ignores_env(
+    tmp_path, monkeypatch
+):
+    from innova_reader.demo import demo_graph_data
+
+    snapshot, _, _ = demo_graph_data()
+    missing = tmp_path / "missing.sqlite"
+    for env_value in (str(missing), ":memory:"):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", env_value)
+        first = call("innova_graph_search", {"query": "form:285"})
+        second = call("innova_graph_search", {"query": "form:285"})
+        assert first == second
+        assert first["status"] == "ok"
+        assert first["demo"] is True
+        assert first["snapshot_id"] == 1
+        assert first["schema_version"] == snapshot.schema_version
+        assert first["builder_version"] == snapshot.builder_version
+        assert first["built_at"] == snapshot.built_at
+        assert first["source_hash"] == snapshot.source_hash
+        assert first["items"][0]["node_id"] == "form:285"
+        assert first["items"][0]["incident_evidence_ref"] == "kg:form:285"
+        assert first["total_count"] >= 1
+        assert first["has_more"] is False
+        assert first["page"] == 1
+        assert first["page_size"] == 25
+        assert first["fts5_used"] is False
+        assert first["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert first["warning"] == kg_model.GRAPH_WARNING
+        assert list(tmp_path.iterdir()) == []
+
+    missing_result = call(
+        "innova_graph_search", {"query": "zzzznotfound"}
+    )
+    assert missing_result["status"] == "no_matching_evidence"
+    assert missing_result["items"] == []
+    assert missing_result["total_count"] == 0
+
+    spanish = call("innova_graph_search", {"query": "Producción"})
+    assert spanish["status"] == "ok"
+    assert any(
+        item["node_id"] == "menu_node:751" for item in spanish["items"]
+    )
+
+
+def test_innova_graph_search_live_unavailable_and_no_demo_fallback(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    monkeypatch.delenv("INNOVA_GRAPH_DB", raising=False)
+    payload = counting_call(source, "innova_graph_search", {"query": "form:285"})
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert payload["total_count"] == 0
+    assert payload["has_more"] is False
+    assert payload["page"] == 1
+    assert payload["page_size"] == 25
+    assert payload["fts5_used"] is False
+    assert payload["warning"] == kg_model.GRAPH_WARNING
+    assert payload["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+    assert "form:285" not in json.dumps(payload)
+
+    for invalid in (
+        "",
+        "   ",
+        ":memory:",
+        "file:graph.sqlite",
+        "relative/graph.sqlite",
+        "\\\\server\\share\\graph.sqlite",
+        "//server/share/graph.sqlite",
+    ):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", invalid)
+        assert counting_call(
+            source, "innova_graph_search", {"query": "form:285"}
+        ) == payload
+
+    missing = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(missing))
+    assert counting_call(
+        source, "innova_graph_search", {"query": "form:285"}
+    ) == payload
+    assert not missing.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_search_live_reports_schema_and_redacted_errors(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    snapshot, nodes, edges = _server_graph()
+
+    incompatible = tmp_path / "schema.sqlite"
+    kg_sqlite.write_snapshot(incompatible, snapshot, nodes, edges)
+    connection = sqlite3.connect(str(incompatible))
+    try:
+        connection.execute(
+            "UPDATE kg_snapshots SET schema_version = '9.9.9' WHERE snapshot_id = 1"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(incompatible))
+    payload = counting_call(
+        source, "innova_graph_search", {"query": "form:285"}
+    )
+    assert payload["status"] == "schema_incompatible"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert str(incompatible) not in json.dumps(payload)
+
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(directory))
+    payload = counting_call(
+        source, "innova_graph_search", {"query": "form:285"}
+    )
+    assert payload["status"] == "source_error"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert str(directory) not in json.dumps(payload)
+
+    corrupt = tmp_path / "corrupt.sqlite"
+    corrupt.write_bytes(b"not a sqlite database secret detail")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(corrupt))
+    payload = counting_call(
+        source, "innova_graph_search", {"query": "form:285"}
+    )
+    assert payload["status"] == "source_error"
+    assert payload["demo"] is False
+    assert str(corrupt) not in json.dumps(payload)
+    assert "not a sqlite database" not in json.dumps(payload)
+
+    malformed = tmp_path / "current.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(malformed))
+    payload = counting_call(
+        source, "innova_graph_search", {"query": "form:285"}
+    )
+    assert payload["status"] == "source_error"
+    assert payload["demo"] is False
+    assert str(malformed) not in json.dumps(payload)
+
+
+def test_innova_graph_search_reads_direct_sqlite_and_manifest_end_to_end(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    snapshot, nodes, edges = _server_graph()
+    source = _Unconfigured()
+
+    for use_manifest in (False, True):
+        case_dir = tmp_path / ("manifest" if use_manifest else "direct")
+        case_dir.mkdir()
+        if use_manifest:
+            generation, pointer = kg_sqlite.publish_generation(
+                case_dir, snapshot, nodes, edges
+            )
+            target = pointer
+        else:
+            generation = case_dir / "direct.sqlite"
+            kg_sqlite.write_snapshot(generation, snapshot, nodes, edges)
+            target = generation
+        before = generation.read_bytes()
+        monkeypatch.setenv("INNOVA_GRAPH_DB", str(target))
+
+        payload = counting_call(
+            source, "innova_graph_search", {"query": "form:285"}
+        )
+        assert payload["status"] == "ok"
+        assert payload["demo"] is False
+        assert payload["snapshot_id"] == 1
+        assert payload["schema_version"] == snapshot.schema_version
+        assert payload["builder_version"] == snapshot.builder_version
+        assert payload["built_at"] == snapshot.built_at
+        assert payload["source_hash"] == snapshot.source_hash
+        assert payload["items"][0]["node_id"] == "form:285"
+        assert payload["total_count"] == 1
+        assert payload["has_more"] is False
+        assert payload["page"] == 1
+        assert payload["page_size"] == 25
+        assert payload["fts5_used"] is kg_sqlite.fts5_supported()
+        assert payload["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert payload["warning"] == kg_model.GRAPH_WARNING
+        assert generation.read_bytes() == before
+        blob = json.dumps(payload)
+        assert str(case_dir) not in blob
+        if use_manifest:
+            assert generation.name not in blob
+
+        filtered = counting_call(
+            source,
+            "innova_graph_search",
+            {"query": "form", "kind": "table"},
+        )
+        assert filtered["status"] == "no_matching_evidence"
+        assert filtered["items"] == []
+
+        diacritic = counting_call(
+            source, "innova_graph_search", {"query": "Guias"}
+        )
+        assert diacritic["status"] == "ok"
+        assert diacritic["items"][0]["node_id"] == "form:285"

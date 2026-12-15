@@ -17,6 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import kg_query
 from .kg_model import (
     GraphEdge,
     GraphNode,
@@ -497,7 +498,9 @@ def _read_status_from_connection(
     }
 
 
-def read_graph_status(configured_path: Path) -> dict[str, Any] | None:
+def _open_readonly_connection(
+    configured_path: Path,
+) -> sqlite3.Connection | None:
     path = _validate_local_path(configured_path)
     if _is_link_or_junction(path):
         raise KnowledgeGraphError("graph path must not be a symlink")
@@ -513,9 +516,191 @@ def read_graph_status(configured_path: Path) -> dict[str, Any] | None:
         connection = sqlite3.connect(uri, uri=True, timeout=5.0)
     except sqlite3.Error as exc:
         raise KnowledgeGraphError("graph source is unavailable") from exc
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def read_graph_status(configured_path: Path) -> dict[str, Any] | None:
+    connection = _open_readonly_connection(configured_path)
+    if connection is None:
+        return None
     try:
-        connection.row_factory = sqlite3.Row
         return _read_status_from_connection(connection)
+    except KnowledgeGraphError:
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise KnowledgeGraphError("graph source is unreadable") from exc
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+
+_NODE_COLUMNS = (
+    "n.node_pk, n.node_id, n.kind, n.subsystem, n.tier, n.active, "
+    "n.code, n.name, n.search_text, n.attributes_json, n.source_table"
+)
+
+
+def _filter_clauses(
+    request: kg_query.GraphSearchRequest,
+) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if request.kind is not None:
+        clauses.append("n.kind = ?")
+        params.append(request.kind)
+    if request.subsystem is not None:
+        clauses.append("LOWER(n.subsystem) = ?")
+        params.append(request.subsystem.lower())
+    if request.tier is not None:
+        clauses.append("n.tier = ?")
+        params.append(request.tier)
+    if request.active_only:
+        clauses.append("n.active = 1")
+    return clauses, params
+
+
+def _search_from_connection(
+    connection: sqlite3.Connection,
+    status: dict[str, Any],
+    request: kg_query.GraphSearchRequest,
+) -> dict[str, Any]:
+    filter_clauses, filter_params = _filter_clauses(request)
+    fts5_used = False
+
+    if request.query is None:
+        where = f" WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
+        rows = connection.execute(
+            f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n{where}",
+            filter_params,
+        ).fetchall()
+        ranked_rows = sorted(
+            (dict(row) for row in rows),
+            key=lambda row: (
+                kg_query.TIER_RANK[row["tier"]],
+                0 if row["active"] else 1,
+                row["kind"],
+                row["node_id"],
+            ),
+        )
+    else:
+        q_lower = request.query.lower()
+        tokens = kg_query.tokenize_search_query(request.query)
+        records: dict[int, dict[str, Any]] = {}
+
+        exact_clauses = [
+            "(LOWER(n.node_id) = ? OR LOWER(n.code) = ?)"
+        ] + filter_clauses
+        exact_params: list[Any] = [q_lower, q_lower, *filter_params]
+        for row in connection.execute(
+            f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n"
+            f" WHERE {' AND '.join(exact_clauses)}",
+            exact_params,
+        ).fetchall():
+            record = dict(row)
+            record["_exact"] = True
+            record["_bm25_rank"] = float("inf")
+            records[record["node_pk"]] = record
+
+        if tokens:
+            expression = kg_query.build_fts5_match_expression(tokens)
+            if status["fts5_available"]:
+                fts5_used = True
+                fts_clauses = ["kg_nodes_fts MATCH ?"] + filter_clauses
+                fts_params: list[Any] = [expression, *filter_params]
+                fts_rows = connection.execute(
+                    f"SELECT {_NODE_COLUMNS}, "
+                    "bm25(kg_nodes_fts, 10.0, 8.0, 5.0, 2.0, 2.0, 1.0) AS bm25_rank "
+                    "FROM kg_nodes_fts "
+                    "JOIN kg_nodes AS n ON n.node_pk = kg_nodes_fts.rowid "
+                    f"WHERE {' AND '.join(fts_clauses)}",
+                    fts_params,
+                ).fetchall()
+                for row in fts_rows:
+                    record = dict(row)
+                    existing = records.get(record["node_pk"])
+                    bm25_rank = record.pop("bm25_rank", 0.0)
+                    if bm25_rank is None:
+                        bm25_rank = 0.0
+                    if existing is not None:
+                        existing["_bm25_rank"] = bm25_rank
+                    else:
+                        record["_exact"] = False
+                        record["_bm25_rank"] = bm25_rank
+                        records[record["node_pk"]] = record
+            else:
+                like_clauses = [
+                    "n.search_text LIKE ? ESCAPE '\\'"
+                    for _ in tokens
+                ]
+                like_params = [
+                    f"%{kg_query.escape_like_token(token)}%"
+                    for token in tokens
+                ]
+                all_clauses = like_clauses + filter_clauses
+                all_params = like_params + filter_params
+                like_rows = connection.execute(
+                    f"SELECT {_NODE_COLUMNS} FROM kg_nodes AS n"
+                    f" WHERE {' AND '.join(all_clauses)}",
+                    all_params,
+                ).fetchall()
+                for row in like_rows:
+                    record = dict(row)
+                    if record["node_pk"] not in records:
+                        record["_exact"] = False
+                        record["_bm25_rank"] = 0.0
+                        records[record["node_pk"]] = record
+
+        ranked_records = sorted(
+            records.values(),
+            key=lambda row: (
+                0 if row["_exact"] else 1,
+                kg_query.TIER_RANK[row["tier"]],
+                0 if row["active"] else 1,
+                row["_bm25_rank"],
+                row["kind"],
+                row["node_id"],
+            ),
+        )
+        ranked_rows = ranked_records
+
+    start = (request.page - 1) * request.page_size
+    visible = ranked_rows[start : start + request.page_size]
+    items = [kg_query.row_to_summary(row) for row in visible]
+    return {
+        "status": "ok" if items else "no_matching_evidence",
+        "snapshot_id": status["snapshot_id"],
+        "schema_version": status["schema_version"],
+        "builder_version": status["builder_version"],
+        "built_at": status["built_at"],
+        "source_hash": status["source_hash"],
+        "demo": status["demo"],
+        "items": items,
+        "total_count": len(ranked_rows),
+        "has_more": start + len(visible) < len(ranked_rows),
+        "page": request.page,
+        "page_size": request.page_size,
+        "fts5_used": fts5_used,
+    }
+
+
+def search_graph(
+    configured_path: Path,
+    request: kg_query.GraphSearchRequest,
+) -> dict[str, Any] | None:
+    """Search one existing graph snapshot read-only, per call."""
+    if not isinstance(request, kg_query.GraphSearchRequest):
+        raise KnowledgeGraphValidationError(
+            "request must be a GraphSearchRequest"
+        )
+    connection = _open_readonly_connection(configured_path)
+    if connection is None:
+        return None
+    try:
+        status = _read_status_from_connection(connection)
+        return _search_from_connection(connection, status, request)
     except KnowledgeGraphError:
         raise
     except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:

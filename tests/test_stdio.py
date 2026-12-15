@@ -303,6 +303,24 @@ INNOVA_GRAPH_STATUS_UNAVAILABLE = {
     "method": "tools/call",
     "params": {"name": "innova_graph_status", "arguments": {}},
 }
+INNOVA_GRAPH_SEARCH_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 33,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_search",
+        "arguments": {"query": "form:285"},
+    },
+}
+INNOVA_GRAPH_SEARCH_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 34,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_graph_search",
+        "arguments": {"query": "form:285"},
+    },
+}
 
 
 def _send(process, message):
@@ -444,6 +462,7 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "incident_memory_search",
             "incident_memory_record",
             "innova_graph_status",
+            "innova_graph_search",
         }
 
         _send(process, SEARCH)
@@ -647,6 +666,21 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert "never proves live" in graph["warning"].lower()
         assert "stale" in graph["stale_warning"].lower()
         assert not graph_database.exists()
+
+        _send(process, INNOVA_GRAPH_SEARCH_DEMO)
+        search = json.loads(
+            _reply(process, 33)["result"]["content"][0]["text"]
+        )
+        assert search["status"] == "ok"
+        assert search["demo"] is True
+        assert search["snapshot_id"] == 1
+        assert search["items"][0]["node_id"] == "form:285"
+        assert search["items"][0]["incident_evidence_ref"] == "kg:form:285"
+        assert search["total_count"] >= 1
+        assert search["fts5_used"] is False
+        assert "never proves live" in search["warning"].lower()
+        assert "stale" in search["stale_warning"].lower()
+        assert not graph_database.exists()
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -759,6 +793,17 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
                 "it never proves live runtime state or root cause."
             ),
         }
+        _send(process, INNOVA_GRAPH_SEARCH_UNAVAILABLE)
+        search = json.loads(
+            _reply(process, 34)["result"]["content"][0]["text"]
+        )
+        assert search["status"] == "source_unavailable"
+        assert search["demo"] is False
+        assert search["items"] == []
+        assert search["total_count"] == 0
+        assert search["fts5_used"] is False
+        assert "form:285" not in json.dumps(search)
+
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []
         assert list(tmp_path.iterdir()) == []
