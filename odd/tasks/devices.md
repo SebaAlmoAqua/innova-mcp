@@ -1,0 +1,10 @@
+﻿# Passive device evidence | odd/tasks/devices.md
+Goal: let agents find registered equipment and last reported evidence without treating a historical replica as live connectivity.
+Authorization: SQL MCP read-only Windows session on historico_magallanes, only base_devices, base_devicelog, proc_printerstatus, mon_devicestatus and relevant schema metadata. No active probes, production changes, raw logs, real data in fixtures or publication.
+Base 70385b2, feat/passive-devices, auto-chain feature-branch-chain. Forecast 900 authored lines; 0 committed. RDD clone disabled/unmanaged. Roll back via reverting work units. DeepSeek V4.1 Flash on OpenCode Go investigates and writes; parent verifies, validates and commits.
+TDD user-required: meaningful behavioral RED before production edits, GREEN then refactor. python -B -m pytest -q -p no:cacheprovider. Synthetic data only for offline tests.
+- [x] D1 Delegated SQL research, two sources: confirm keys, fields, time semantics, evidence limitations and coverage. Verify independently before binding SQL.
+- [ ] S6 Delegated multi-file TDD: bounded inventory, synthetic demo, opt-in read adapter, device_inventory MCP, docs and validation. Exact identifiers, no accidental infrastructure disclosure.
+- [ ] S7 Delegated multi-file TDD: device_status, timestamp and freshness when supported, separate historical printer and event evidence, unknown not offline, no diagnosis from codes 3/5. Test missing, future, stale, duplicate, timeout and unavailable. Verify both tools via stdio.
+Next: validate S6 and S7 separately. Track improvement ideas and risks at task close. Do not extend authorization to ping/TCP, live sessions or shared config.
+D1: parent independently verified inventory counts and latest-event query for four packing endpoints. Printer state has no timestamp; no mapping for codes 3/5. mon_devicestatus empty and join unverified. regtime lacks offset; server currently UTC-03, not proof for historical dates. Do not infer uptime. No secondary log index: prefer on-demand exact ID and bounded reads, not fleet polling. No schema changes. Documentation-only RED/GREEN N/A.
