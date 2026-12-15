@@ -11,9 +11,16 @@ import os
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .catalog import Node
+from .incidents import (
+    PLANT_TIMEZONE,
+    SAFE_EVIDENCE_CODES,
+    SCRIPTING_ERROR_MESSAGE,
+    ScaleEvent,
+    SourceUnavailable,
+)
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -38,6 +45,9 @@ DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 CONNECTION_TIMEOUT = 15
 QUERY_TIMEOUT = 30
+SCALE_LOGS_ENV = "INNOVA_SCALE_LOGS"
+MAX_SCALE_EVENT_LIMIT = 101
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -163,9 +173,25 @@ def _source_lot_orders_select(limit: int) -> str:
 
 _SOURCE_LOT_ORDERS_ORDER = " ORDER BY ol.sourcelot, o.[order], ol.sequence"
 
+_SCALE_EVENTS_STATEMENT = (
+    "SELECT TOP (?) b.id, b.regtime,"
+    " CASE WHEN b.info LIKE"
+    " '%Conversion failed when converting date and/or time from character string%'"
+    " THEN 'sql_datetime_conversion' ELSE NULL END"
+    " FROM dbo.base_log AS b"
+    " WHERE b.regtime >= ? AND b.regtime < ?"
+    " AND b.obj LIKE '%M2200TerminalController.%'"
+    " AND b.message LIKE '%ScriptingError%'"
+    " ORDER BY b.regtime, b.id"
+)
+
 
 class CatalogUnavailable(RuntimeError):
     """Raised when the read-only catalog cannot be reached or queried."""
+
+
+class ScaleLogsDisabled(CatalogUnavailable, SourceUnavailable):
+    """Raised when historical scale log reads were not opted in."""
 
 
 class OrderLineLimitError(RuntimeError):
@@ -193,6 +219,26 @@ def connection_string() -> str | None:
         f"DRIVER={{{driver}}};SERVER={server};DATABASE={DATABASE};"
         "Trusted_Connection=yes;ApplicationIntent=ReadOnly"
     )
+
+
+def scale_logs_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    """True only when the local operator opted in to historical scale logs."""
+    source = os.environ if environ is None else environ
+    return (source.get(SCALE_LOGS_ENV) or "").strip().lower() in _TRUTHY
+
+
+def _plant_naive(value: datetime) -> datetime:
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        return value.astimezone(PLANT_TIMEZONE).replace(tzinfo=None)
+    return value
+
+
+def _plant_aware(value: Any) -> Any:
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=PLANT_TIMEZONE)
+    return value.astimezone(PLANT_TIMEZONE)
 
 
 def _node(row: Sequence[Any]) -> Node:
@@ -826,6 +872,67 @@ class SqlCatalog:
                 if len(rows) > MAX_ORDER_LINE_ROWS:
                     raise OrderLineLimitError()
             return rows
+
+        return self._read(action)
+
+    def scale_events_available(self) -> bool:
+        """True only when historical scale log reads are locally opted in."""
+        return scale_logs_allowed()
+
+    def scale_events(
+        self,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> tuple[ScaleEvent, ...]:
+        """Read bounded historical scale script-error evidence.
+
+        Requires the explicit ``INNOVA_SCALE_LOGS`` opt-in. Returns only safe
+        typed evidence: ``event_ref`` from ``base_log.id``, plant-local time,
+        unknown asset, and an allowlisted evidence code. Raw message and info
+        text are never selected or returned.
+        """
+        if not scale_logs_allowed():
+            raise ScaleLogsDisabled(
+                "Scale logs are disabled; set INNOVA_SCALE_LOGS=1 to enable "
+                "the bounded historical base_log read."
+            )
+        if not isinstance(start, datetime) or not isinstance(end, datetime):
+            raise ValueError("start and end must be datetimes")
+        if start >= end:
+            raise ValueError("start must be earlier than end")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_SCALE_EVENT_LIMIT
+        ):
+            raise ValueError(
+                f"limit must be an integer between 1 and {MAX_SCALE_EVENT_LIMIT}"
+            )
+        params = (limit, _plant_naive(start), _plant_naive(end))
+
+        def action(cursor: Any) -> tuple[ScaleEvent, ...]:
+            cursor.execute(_SCALE_EVENTS_STATEMENT, list(params))
+            rows = cursor.fetchmany(limit)
+            events: list[ScaleEvent] = []
+            for row in rows:
+                raw_evidence = row[2] if len(row) > 2 else None
+                evidence_code = (
+                    raw_evidence
+                    if isinstance(raw_evidence, str)
+                    and raw_evidence in SAFE_EVIDENCE_CODES
+                    else None
+                )
+                events.append(
+                    ScaleEvent(
+                        time=_plant_aware(row[1]),
+                        event_ref="" if row[0] is None else str(row[0]),
+                        message=SCRIPTING_ERROR_MESSAGE,
+                        asset_code=None,
+                        evidence_code=evidence_code,
+                    )
+                )
+            return tuple(events)
 
         return self._read(action)
 

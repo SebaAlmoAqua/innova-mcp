@@ -5,7 +5,7 @@ lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
 plant lookups for materials, orders and lots, and bounded scale incident
-evidence search without a live log source yet.
+evidence search with opt-in historical log reads.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -69,9 +69,10 @@ INSTRUCTIONS = (
     "parameterized read-only plant lookups against the historical replica; "
     "verify live Innova before operational changes. "
     "scale_incident_search finds bounded plant-local script-error evidence; "
-    "no live log source is configured yet, so it returns source_unavailable "
-    "instead of falling back to demo data. In --demo it returns synthetic "
-    "deterministic events marked demo=true. Raw log messages are never echoed."
+    "historical reads require INNOVA_SCALE_LOGS opt-in and otherwise return "
+    "source_unavailable instead of falling back to demo data. In --demo it "
+    "returns synthetic deterministic events marked demo=true. Raw log "
+    "messages are never echoed."
 )
 
 
@@ -768,11 +769,12 @@ def build_server(source: Source) -> MCPServer:
         description=(
             "Search bounded plant-local scale script-error evidence in a "
             "half-open ISO-8601 window with explicit -03:00 offset (start < "
-            "end, at most 6 hours). max_rows is 1-100, default 50. No live log "
-            "source is configured yet: returns source_unavailable and never "
-            "falls back to demo. In --demo returns deterministic synthetic "
-            "Spanish script-error evidence marked demo=true. Raw messages and "
-            "SQL are never returned."
+            "end, at most 6 hours). max_rows is 1-100, default 50. Historical "
+            "base_log reads require INNOVA_SCALE_LOGS opt-in; otherwise "
+            "returns source_unavailable and never falls back to demo. In "
+            "--demo returns deterministic synthetic Spanish script-error "
+            "evidence marked demo=true. Raw messages and SQL are never "
+            "returned."
         )
     )
     def scale_incident_search(
@@ -782,6 +784,10 @@ def build_server(source: Source) -> MCPServer:
     ) -> dict:
         scale_events = getattr(source, "scale_events", None)
         source_callable = scale_events if callable(scale_events) else None
+        if source_callable is not None:
+            availability = getattr(source, "scale_events_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
         try:
             result = incidents.search_incidents(
                 source_callable, start, end, max_rows

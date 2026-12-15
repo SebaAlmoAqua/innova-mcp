@@ -155,6 +155,8 @@ def test_english_script_error_match_returns_safe_structured_evidence():
             "event_ref": "evt-1",
             "asset_code": "BAL-01",
             "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
         }
     ]
     assert RAW_SENTINEL not in json.dumps(result)
@@ -289,6 +291,69 @@ def test_events_are_sorted_and_scale_event_objects_accepted():
     assert result["status"] == "ok"
     assert [item["event_ref"] for item in result["events"]] == ["evt-a", "evt-b"]
     assert result["unknown_asset_events"] == 1
+
+
+def test_scripting_error_operation_set_phrase_matches_safely():
+    raw = f"{RAW_SENTINEL} Failed executing operation set, result is ScriptingError"
+    result = run(lambda s, e, limit: [event(12, 31, "1042", raw, asset_code=None)])
+    assert result["status"] == "ok"
+    assert result["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "1042",
+            "asset_code": None,
+            "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
+        }
+    ]
+    assert RAW_SENTINEL not in json.dumps(result)
+
+
+def test_typed_evidence_code_is_returned_without_raw_details():
+    sentinel = "RAW_INFO_CONVERSION_SENTINEL_5512"
+    raw_message = (
+        "Failed executing operation set, result is ScriptingError " + sentinel
+    )
+    event_obj = ScaleEvent(
+        at(12, 31),
+        "evt-evidence",
+        raw_message,
+        None,
+        incidents.EVIDENCE_SQL_DATETIME_CONVERSION,
+    )
+    result = run(lambda s, e, limit: [event_obj])
+    assert result["status"] == "ok"
+    payload = result["events"][0]
+    assert payload["evidence_code"] == "sql_datetime_conversion"
+    assert payload["cause"] == "unknown"
+    assert payload["asset_code"] is None
+    assert sentinel not in json.dumps(result)
+
+
+def test_unrecognized_evidence_code_is_rejected_without_echoing_it():
+    sentinel = "RAW_EVIDENCE_VALUE_SENTINEL_7719"
+    raw = {
+        "time": at(12, 31),
+        "event_ref": "evt-1",
+        "message": "Failed executing operation set, result is ScriptingError",
+        "asset_code": None,
+        "evidence_code": sentinel,
+    }
+    result = run(lambda s, e, limit: [raw])
+    assert result["status"] == "source_error"
+    assert result["events"] == []
+    assert sentinel not in json.dumps(result)
+
+
+def test_source_unavailable_signal_maps_to_source_unavailable():
+    def source(s, e, limit):
+        raise incidents.SourceUnavailable("disabled host detail")
+
+    result = run(source)
+    assert result["status"] == "source_unavailable"
+    assert result["events"] == []
+    assert "host detail" not in json.dumps(result)
 
 
 def test_source_called_once_for_full_read():

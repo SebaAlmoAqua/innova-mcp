@@ -368,6 +368,8 @@ def test_stdio_server_serves_the_demo_catalog():
                 "event_ref": "demo-scale-001",
                 "asset_code": "BAL-DEMO-01",
                 "classification": "script_error",
+                "evidence_code": None,
+                "cause": "unknown",
             }
         ]
         assert "Error al ejecutar el script" not in json.dumps(payload)

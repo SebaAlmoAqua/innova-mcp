@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import html
 import json
+import sys
+import types
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -1660,6 +1662,8 @@ def test_scale_incident_search_tool_returns_deterministic_demo_spanish_error():
             "event_ref": "demo-scale-001",
             "asset_code": "BAL-DEMO-01",
             "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
         }
     ]
     assert first["truncated"] is False
@@ -1722,9 +1726,120 @@ def test_scale_incident_search_tool_uses_optional_scale_events_source():
             "event_ref": "evt-1",
             "asset_code": "BAL-09",
             "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
         }
     ]
     assert sentinel not in json.dumps(payload)
+
+
+def install_fake_scale_pyodbc(monkeypatch, rows):
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    executed = []
+    fetchmany_limits = []
+
+    class Cursor:
+        description = None
+
+        def execute(self, statement, params=None):
+            executed.append((statement, params))
+
+        def fetchmany(self, size):
+            fetchmany_limits.append(size)
+            return rows[:size]
+
+    class Connection:
+        timeout = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    calls = []
+
+    def connect(connection_string, **kwargs):
+        calls.append((connection_string, kwargs))
+        return Connection()
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+    return executed, fetchmany_limits, calls
+
+
+def test_scale_incident_search_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["events"] == []
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_scale_incident_search_historical_adapter_returns_safe_typed_evidence(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    rows = [
+        (
+            1042,
+            datetime(2026, 12, 14, 12, 31),
+            "sql_datetime_conversion",
+        )
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END, "max_rows": 7},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "1042",
+            "asset_code": None,
+            "classification": "script_error",
+            "evidence_code": "sql_datetime_conversion",
+            "cause": "unknown",
+        }
+    ]
+    assert payload["evidence_count"] == 1
+    assert payload["unknown_asset_events"] == 1
+    assert payload["asset_codes"] == []
+    statement, params = executed[0]
+    assert "TOP (?)" in statement
+    assert params == [
+        8,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+    assert fetchmany_limits == [8]
+    assert "M2200TerminalController" not in json.dumps(payload)
 
 
 def test_scale_incident_search_tool_maps_source_timeout_without_leaking_detail():

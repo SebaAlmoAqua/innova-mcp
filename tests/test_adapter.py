@@ -1,12 +1,13 @@
 import sys
 import types
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 
 from innova_reader import adapter, plant_lookups, sql_catalog
 from innova_reader.demo import DemoCatalog
+from innova_reader.incidents import search_incidents
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
@@ -1289,6 +1290,157 @@ def test_lots_by_ids_parameterizes_deduplicated_positive_ids(monkeypatch):
     assert records[0].code == "SYN-LOT-001"
     assert records[1].cus_ncert == "CERT-001"
     assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+
+
+PLANT_TZ = timezone(timedelta(hours=-3))
+SCALE_START = datetime(2026, 12, 14, 12, 30, tzinfo=PLANT_TZ)
+SCALE_END = datetime(2026, 12, 14, 16, 35, tzinfo=PLANT_TZ)
+
+
+def test_scale_events_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.scale_events_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.scale_events(SCALE_START, SCALE_END, 11)
+
+    assert "INNOVA_SCALE_LOGS" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_scale_events_opt_out_through_search_reports_unavailable_without_read(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    result = search_incidents(
+        catalog.scale_events,
+        "2026-12-14T12:30:00-03:00",
+        "2026-12-14T16:35:00-03:00",
+    )
+
+    assert result["status"] == "source_unavailable"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    rows = [
+        (1042, datetime(2026, 12, 14, 12, 31, 5), "sql_datetime_conversion"),
+        (1043, datetime(2026, 12, 14, 12, 32), None),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.scale_events_available() is True
+    events = catalog.scale_events(SCALE_START, SCALE_END, 11)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?) b.id, b.regtime")
+    assert (
+        "CASE WHEN b.info LIKE"
+        " '%Conversion failed when converting date and/or time"
+        " from character string%'"
+        " THEN 'sql_datetime_conversion' ELSE NULL END"
+    ) in statement
+    assert "FROM dbo.base_log AS b" in statement
+    assert "b.regtime >= ? AND b.regtime < ?" in statement
+    assert "b.obj LIKE '%M2200TerminalController.%'" in statement
+    assert "b.message LIKE '%ScriptingError%'" in statement
+    assert "ORDER BY b.regtime, b.id" in statement
+    assert params == [
+        11,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+    assert all(param.tzinfo is None for param in params[1:])
+    assert connection.cursor_instance.fetchmany_limits == [11]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert len(events) == 2
+    assert events[0].time == datetime(2026, 12, 14, 12, 31, 5, tzinfo=PLANT_TZ)
+    assert events[0].time.utcoffset() == timedelta(hours=-3)
+    assert events[0].event_ref == "1042"
+    assert events[0].asset_code is None
+    assert events[0].message == (
+        "Failed executing operation set, result is ScriptingError"
+    )
+    assert events[0].evidence_code == "sql_datetime_conversion"
+    assert events[1].evidence_code is None
+
+
+def test_scale_events_converts_window_to_naive_plant_time(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    utc = timezone.utc
+
+    adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+        datetime(2026, 12, 14, 15, 30, tzinfo=utc),
+        datetime(2026, 12, 14, 19, 35, tzinfo=utc),
+        6,
+    )
+
+    _statement, params = connection.cursor_instance.executed[0]
+    assert params == [
+        6,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+
+
+def test_scale_events_ignores_unrecognized_evidence_text(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    sentinel = "RAW_INFO_SENTINEL_42"
+    rows = [(1042, datetime(2026, 12, 14, 12, 31), sentinel)]
+    install_fake_pyodbc(monkeypatch, rows=rows)
+
+    events = adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+        SCALE_START, SCALE_END, 5
+    )
+
+    assert events[0].evidence_code is None
+    assert sentinel not in repr(events)
+
+
+def test_scale_events_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT TOP (?) b.id FROM dbo.base_log server innova-sql login failed",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").scale_events(
+            SCALE_START, SCALE_END, 5
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "base_log" not in message
+    assert "innova-sql" not in message
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "3", 1.5, 102])
+def test_scale_events_rejects_invalid_limit_before_read(monkeypatch, value):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+            SCALE_START, SCALE_END, value
+        )
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
 
 
 def test_lots_by_ids_rejects_non_integer_identifiers(monkeypatch):

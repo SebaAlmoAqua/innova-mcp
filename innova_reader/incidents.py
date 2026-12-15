@@ -20,6 +20,12 @@ MAX_WINDOW = timedelta(hours=6)
 DEFAULT_MAX_ROWS = 50
 MAX_ROWS_LIMIT = 100
 SCRIPT_ERROR = "script_error"
+SCRIPTING_ERROR_MESSAGE = (
+    "Failed executing operation set, result is ScriptingError"
+)
+EVIDENCE_SQL_DATETIME_CONVERSION = "sql_datetime_conversion"
+SAFE_EVIDENCE_CODES = frozenset({EVIDENCE_SQL_DATETIME_CONVERSION})
+UNKNOWN_CAUSE = "unknown"
 _MAX_MESSAGE_SCAN = 4096
 _MAX_REF_LENGTH = 256
 _MAX_ASSET_LENGTH = 100
@@ -40,7 +46,8 @@ _SCRIPT_ERROR_PATTERN = re.compile(
     r"no\s+se\s+pudo\s+(?:ejecutar|iniciar|abrir|cargar)\s+"
     r"(?:el\s+)?script|"
     r"script\s+no\s+encontrado|"
-    r"excepci[oó]n\s+(?:de|en|del)\s+script"
+    r"excepci[oó]n\s+(?:de|en|del)\s+script|"
+    r"result\s+is\s+scriptingerror"
     r")",
     re.IGNORECASE,
 )
@@ -62,6 +69,11 @@ class ScaleEvent:
     event_ref: str
     message: str
     asset_code: str | None = None
+    evidence_code: str | None = None
+
+
+class SourceUnavailable(RuntimeError):
+    """Raised by a source that is not enabled or available for this read."""
 
 
 class _MalformedEvent(Exception):
@@ -134,7 +146,9 @@ def _coerce_time(value: Any) -> datetime:
     raise _MalformedEvent()
 
 
-def _coerce_event(raw: Any) -> tuple[datetime, str, str, str | None]:
+def _coerce_event(
+    raw: Any,
+) -> tuple[datetime, str, str, str | None, str | None]:
     event_time = _coerce_time(_event_field(raw, "time"))
     event_ref = _event_field(raw, "event_ref")
     if (
@@ -155,7 +169,14 @@ def _coerce_event(raw: Any) -> tuple[datetime, str, str, str | None]:
         asset = asset.strip() or None
         if asset is not None and len(asset) > _MAX_ASSET_LENGTH:
             raise _MalformedEvent()
-    return event_time, event_ref.strip(), message, asset
+    evidence = _event_field(raw, "evidence_code")
+    if evidence is not None:
+        if not isinstance(evidence, str):
+            raise _MalformedEvent()
+        evidence = evidence.strip() or None
+        if evidence is not None and evidence not in SAFE_EVIDENCE_CODES:
+            raise _MalformedEvent()
+    return event_time, event_ref.strip(), message, asset, evidence
 
 
 def _classify(message: str) -> str | None:
@@ -190,7 +211,7 @@ def _collect_events(
     parsed_start: datetime,
     parsed_end: datetime,
     max_rows: int,
-) -> list[tuple[datetime, str, str, str | None]]:
+) -> list[tuple[datetime, str, str, str | None, str | None]]:
     limit = max_rows + 1
     raw = source(parsed_start, parsed_end, limit)
     if raw is None:
@@ -227,6 +248,10 @@ def search_incidents(
         raw_events = _collect_events(source, parsed_start, parsed_end, max_rows)
     except TimeoutError:
         return _empty_result("source_timeout", parsed_start, parsed_end, max_rows)
+    except SourceUnavailable:
+        return _empty_result(
+            "source_unavailable", parsed_start, parsed_end, max_rows
+        )
     except _MalformedEvent:
         return _empty_result("source_error", parsed_start, parsed_end, max_rows)
     except Exception:
@@ -234,13 +259,15 @@ def search_incidents(
 
     truncated = len(raw_events) > max_rows
     matched = []
-    for event_time, event_ref, message, asset in raw_events:
+    for event_time, event_ref, message, asset, evidence_code in raw_events:
         if not parsed_start <= event_time < parsed_end:
             continue
         classification = _classify(message)
         if classification is None:
             continue
-        matched.append((event_time, event_ref, asset, classification))
+        matched.append(
+            (event_time, event_ref, asset, classification, evidence_code)
+        )
     matched.sort(key=lambda item: (item[0], item[1]))
     if len(matched) > max_rows:
         truncated = True
@@ -259,11 +286,17 @@ def search_incidents(
             "event_ref": event_ref,
             "asset_code": asset,
             "classification": classification,
+            "evidence_code": evidence_code,
+            "cause": UNKNOWN_CAUSE,
         }
-        for event_time, event_ref, asset, classification in matched
+        for event_time, event_ref, asset, classification, evidence_code in matched
     ]
-    asset_codes = sorted({asset for _, _, asset, _ in matched if asset is not None})
-    unknown_asset_events = sum(1 for _, _, asset, _ in matched if asset is None)
+    asset_codes = sorted(
+        {asset for _, _, asset, _, _ in matched if asset is not None}
+    )
+    unknown_asset_events = sum(
+        1 for _, _, asset, _, _ in matched if asset is None
+    )
     return {
         "status": status,
         "start": parsed_start.isoformat(),

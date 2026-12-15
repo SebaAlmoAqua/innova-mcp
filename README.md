@@ -46,8 +46,9 @@ flowchart TD
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
-    AD -->|"demo synthetic scale_events"| H
-    AD -->|"no live scale_events source"| AF["source_unavailable"]
+    AD -->|"--demo"| H
+    AD -->|"INNOVA_SCALE_LOGS=1 historical adapter"| I
+    AD -->|"not opted in or no source"| AF["source_unavailable"]
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -112,10 +113,11 @@ root, select the virtual environment's Python executable and pass
     pre-aggregated order lines.
 14. Call `scale_incident_search` with
     `{"start":"2026-12-14T12:30:00-03:00","end":"2026-12-14T16:35:00-03:00"}`
-    to search bounded scale script-error evidence. No live log source is
-    configured yet, so outside `--demo` it returns `source_unavailable` and
-    never falls back to demo data. In `--demo` it returns deterministic
-    synthetic Spanish script-error evidence marked `demo: true`.
+    to search bounded scale script-error evidence. Historical reads require
+    the explicit local `INNOVA_SCALE_LOGS=1` opt-in; by default outside
+    `--demo` it returns `source_unavailable` with no database read and never
+    falls back to demo data. In `--demo` it returns deterministic synthetic
+    Spanish script-error evidence marked `demo: true`.
 
 ## Safety boundaries
 
@@ -209,12 +211,30 @@ lots; no production rows are embedded.
 
 `scale_incident_search(start, end, max_rows=50)` finds bounded scale
 script-error evidence through the pure `innova_reader/incidents.py` domain.
-There is **no live log source yet**: the server calls `source.scale_events`
-only when the configured source exposes a callable with that name. The
-historical SQL adapter and the unconfigured source do not, so the tool returns
-`status: "source_unavailable"` with empty events and `demo: false`, and never
-falls back to demo data. No device probes, raw log storage, memory writes or
-SQL text are involved.
+The server calls `source.scale_events` only when the configured source
+exposes a callable with that name and, when present, its availability gate
+allows it. The historical `SqlCatalog.scale_events` read is disabled by
+default: it requires the explicit local `INNOVA_SCALE_LOGS=1` opt-in and
+without it raises `CatalogUnavailable` without any database read, so the tool
+returns `status: "source_unavailable"` with empty events and `demo: false`.
+The unconfigured source and opt-out path never fall back to demo data. No
+device probes, raw log storage, memory writes or SQL text are involved, and
+this offline change makes no live-execution claim.
+
+When opted in, the adapter runs one fixed parameterized read against the
+verified `dbo.base_log(id, regtime, obj, message, info)` signature:
+`TOP (?)` rows in the half-open `regtime >= ?` / `regtime < ?` window, scoped
+to `obj LIKE '%M2200TerminalController.%'` and
+`message LIKE '%ScriptingError%'`, ordered by `regtime, id`. The window is
+converted to naive plant-local `-03:00` datetimes for `regtime`. A SQL `CASE`
+maps `info` containing
+`Conversion failed when converting date and/or time from character string` to
+the safe typed evidence code `sql_datetime_conversion`; raw `message` and
+`info` text are never selected or returned. `event_ref` is the stringified
+`base_log.id`, `asset_code` stays `null` (unknown; the controller name is not
+a guessed device), and `cause` is always `unknown`. Reads use the shared
+bounded `fetchmany(limit)` cap (limit 1-101), connection/query timeouts and
+redacted `CatalogUnavailable` failures.
 
 - `start` and `end` are required ISO-8601 datetimes with an explicit plant
   offset of `-03:00` (for example `2026-12-14T12:30:00-03:00`). Naive
@@ -232,9 +252,12 @@ SQL text are involved.
   `half_open`, `events`, `evidence_count`, `truncated`, `multiple_devices`,
   `asset_codes`, `unknown_asset_events` and `demo`. Status is `ok`,
   `no_matching_evidence`, `truncated`, `source_unavailable`, `source_timeout`
-  or `source_error`. Events carry only `time`, `event_ref`, `asset_code` and
-  `classification` (`script_error`); raw English or Spanish messages are
-  matched in memory and never echoed.
+  or `source_error`. Events carry only `time`, `event_ref`, `asset_code`,
+  `classification` (`script_error`), `evidence_code` (`sql_datetime_conversion`
+  or `null`) and `cause` (`unknown`); raw English or Spanish messages are
+  matched in memory and never echoed. The matcher recognizes the historical
+  `Failed executing operation set, result is ScriptingError` phrase in
+  addition to English and Spanish script-error wording.
 - In `--demo` mode the synthetic deterministic source provides one Spanish
   script-error event at `2026-12-14T12:31:00-03:00` on `BAL-DEMO-01` plus a
   routine weighing event; demo responses are always marked `demo: true`.
@@ -474,8 +497,11 @@ fan-out refusal, order-line pre-aggregation with code capping, bounded
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
 without demo fallback, typed invalid-window/limit validation before source
-reads, optional `scale_events` invocation, timeout redaction, and end-to-end
-stdio calls in demo and unconfigured modes.
+reads, optional `scale_events` invocation, timeout redaction, opt-in
+`INNOVA_SCALE_LOGS=1` gating without reads, the fixed parameterized
+`base_log` adapter query, plant-time window conversion, allowlisted evidence
+codes, redacted adapter failures, and end-to-end stdio calls in demo and
+unconfigured modes.
 
 The tests never open a database connection.
 
@@ -499,9 +525,10 @@ tests/                         unit, adapter and stdio integration checks
 Arbitrary SQL, catch and weight reports, live device actions, writes, exports
 and schema changes are deferred until each is validated separately. Plant
 lookups are read-only, bounded previews of the historical replica and must be
-verified against live Innova before operational use. A live scale log source
-is not connected yet; `scale_incident_search` only returns synthetic evidence
-in demo mode and `source_unavailable` otherwise. This tool is a catalog reader
+verified against live Innova before operational use. Historical scale log
+reads are opt-in only (`INNOVA_SCALE_LOGS=1`) and this offline pilot makes no
+live-query claim; `scale_incident_search` returns synthetic evidence in demo
+mode and `source_unavailable` when not opted in. This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
 bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
 Innova client or a general SQL console.
