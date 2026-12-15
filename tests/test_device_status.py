@@ -183,6 +183,34 @@ def test_malformed_source_payload_is_a_safe_unavailable_error(payload):
 
 
 @pytest.mark.parametrize(
+    "events",
+    [
+        [
+            _event(1, datetime(2026, 1, 15, 11, 0), 3),
+            _event(1, datetime(2026, 1, 15, 11, 0), 5),
+        ],
+        [
+            _event(1, datetime(2026, 1, 15, 11, 0), 3),
+            _event(1, datetime(2026, 1, 15, 11, 5), 3),
+        ],
+        [
+            _event(1, None, 3),
+            _event(1, datetime(2026, 1, 15, 11, 0), 3),
+        ],
+    ],
+)
+def test_conflicting_duplicate_event_ids_fail_safely(events):
+    result = get_device_status(
+        lambda device_id: _payload(events=events), 1001, now=NOW
+    )
+    assert result["status"] == "unavailable"
+    assert result["error"]["code"] == "invalid_source_payload"
+    assert result["device"] is None
+    assert result["events"] == []
+    assert "Synthetic INFO-SECRET raw text" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
     ("raw", "expected"),
     [
         ("OK", "ok"),
@@ -191,6 +219,11 @@ def test_malformed_source_payload_is_a_safe_unavailable_error(payload):
         ("offline", "offline"),
         ("Online printer not responding", "online_printer_not_responding"),
         (" online   printer NOT responding ", "online_printer_not_responding"),
+        ("Online, printer not responding.", "online_printer_not_responding"),
+        ("  ONLINE,   PRINTER NOT RESPONDING.  ", "online_printer_not_responding"),
+        ("Online, printer not responding", "unknown"),
+        ("Online printer not responding.", "unknown"),
+        ("Online, printer not responding. Extra", "unknown"),
         ("Printer paper jam", "unknown"),
         ("SYN-RAW-PRINTER-TEXT", "unknown"),
         (None, "unknown"),
@@ -351,7 +384,7 @@ def test_monitor_payload_is_ignored_and_linkage_stays_unavailable():
     result = get_device_status(lambda device_id: payload, 1001, now=NOW)
     assert result["monitor_linkage"] == {
         "available": False,
-        "reason": "mon_devicestatus has no rows; monitor linkage is not available.",
+        "reason": "not queried; linkage unverified",
     }
     assert result["device_id"] == 1001
 

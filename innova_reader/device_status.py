@@ -29,8 +29,8 @@ Limitations
 -----------
 Printer rows have no timestamp, so only allowlisted snapshot categories are
 exposed. Event log status codes are never diagnosed. Monitor linkage is not
-available because ``mon_devicestatus`` is empty. No result proves live
-connectivity or diagnoses cable or device faults.
+queried and remains unverified. No result proves live connectivity or diagnoses
+cable or device faults.
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ _PRINTER_TEXT_CATEGORIES = {
     "ok": "ok",
     "offline": "offline",
     "online printer not responding": "online_printer_not_responding",
+    "online, printer not responding.": "online_printer_not_responding",
 }
 _SAFE_ERROR_MESSAGES = {
     "source_unavailable": "Device evidence source is not configured.",
@@ -72,7 +73,7 @@ _WARNINGS = (
 )
 _MONITOR_LINKAGE = {
     "available": False,
-    "reason": "mon_devicestatus has no rows; monitor linkage is not available.",
+    "reason": "not queried; linkage unverified",
 }
 
 
@@ -209,7 +210,7 @@ def _normalize_events(
     ):
         raise _invalid("invalid_source_payload", "events must be a sequence")
     now_utc = now.astimezone(timezone.utc)
-    seen_ids: set[int] = set()
+    seen_events: dict[int, tuple[datetime | None, int]] = {}
     events: list[dict] = []
     latest_event: dict | None = None
     latest_dt: datetime | None = None
@@ -220,9 +221,14 @@ def _normalize_events(
         if isinstance(status_code, bool) or not isinstance(status_code, int):
             raise _invalid("invalid_source_payload", "status must be an integer")
         observed = _parse_regtime(item.get("regtime"))
-        if event_id in seen_ids:
+        signature = (observed, status_code)
+        if event_id in seen_events:
+            if seen_events[event_id] != signature:
+                raise _invalid(
+                    "invalid_source_payload", "conflicting duplicate event id"
+                )
             continue
-        seen_ids.add(event_id)
+        seen_events[event_id] = signature
         if observed is None:
             observed_at = None
             age_seconds = None
