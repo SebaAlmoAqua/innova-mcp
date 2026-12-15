@@ -24,6 +24,12 @@ from .devices import (
     parse_device_request,
     validated_ipv4,
 )
+from .incident_memory import (
+    CaseRevision,
+    IncidentSearchRequest,
+    SymptomSignature,
+    search_revisions,
+)
 from .incidents import PLANT_TIMEZONE, ScaleEvent
 from .sap_packing import PackingIntegrationRecord
 from .plant_lookups import (
@@ -44,6 +50,44 @@ from .sql_catalog import (
     parse_table_target,
     parse_tables_request,
 )
+
+_DEMO_INCIDENT_MEMORY: tuple[CaseRevision, ...] = (
+    CaseRevision(
+        case_id="demo-case-001",
+        revision=1,
+        status="confirmed",
+        signature=SymptomSignature(
+            "scale_terminal", "record_unit", "sql_datetime_conversion"
+        ),
+        evidence_ref="demo-ev-1042",
+        cause_code="date_format_mismatch",
+        resolution_code="fix_date_script",
+        decided_by="human",
+        recorded_at="2026-12-14T12:31:00+00:00",
+    ),
+    CaseRevision(
+        case_id="demo-case-002",
+        revision=1,
+        status="confirmed",
+        signature=SymptomSignature(
+            "sap_packing", "send_pack", "sap_program_or_inconsistency"
+        ),
+        evidence_ref="demo-ev-901",
+        cause_code="sap_program_or_inconsistency",
+        resolution_code="review_sap_program",
+        decided_by="human",
+        recorded_at="2026-12-15T10:37:00+00:00",
+    ),
+)
+
+
+def search_demo_incident_memory(
+    request: IncidentSearchRequest,
+) -> dict[str, Any]:
+    if not isinstance(request, IncidentSearchRequest):
+        raise ValueError("request must be an IncidentSearchRequest")
+    return search_revisions(_DEMO_INCIDENT_MEMORY, request)
+
 
 _DEMO_SCALE_EVENTS: tuple[ScaleEvent, ...] = (
     ScaleEvent(

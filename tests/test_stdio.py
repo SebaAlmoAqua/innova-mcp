@@ -246,6 +246,51 @@ SAP_PACKING_INCIDENTS_UNAVAILABLE = {
         },
     },
 }
+INCIDENT_MEMORY_SEARCH_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 27,
+    "method": "tools/call",
+    "params": {
+        "name": "incident_memory_search",
+        "arguments": {"component": "scale_terminal"},
+    },
+}
+INCIDENT_MEMORY_RECORD_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 28,
+    "method": "tools/call",
+    "params": {
+        "name": "incident_memory_record",
+        "arguments": {
+            "case_id": "case_demo_attempt",
+            "component": "scale_terminal",
+            "operation": "record_unit",
+            "error_code": "sql_datetime_conversion",
+            "evidence_ref": "ev_demo_attempt",
+        },
+    },
+}
+INCIDENT_MEMORY_SEARCH_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 29,
+    "method": "tools/call",
+    "params": {"name": "incident_memory_search", "arguments": {}},
+}
+INCIDENT_MEMORY_RECORD_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 30,
+    "method": "tools/call",
+    "params": {
+        "name": "incident_memory_record",
+        "arguments": {
+            "case_id": "case_live_attempt",
+            "component": "scale_terminal",
+            "operation": "record_unit",
+            "error_code": "sql_datetime_conversion",
+            "evidence_ref": "ev_live_attempt",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -334,7 +379,8 @@ def test_reply_timeout_is_bounded_and_process_is_cleaned_up():
     assert process.poll() is not None
 
 
-def test_stdio_server_serves_the_demo_catalog():
+def test_stdio_server_serves_the_demo_catalog(tmp_path):
+    memory_database = tmp_path / "demo-memory.db"
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_COSECHA_RUN", None)
@@ -342,6 +388,8 @@ def test_stdio_server_serves_the_demo_catalog():
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_DEVICE_ADDRESSES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
+    env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -379,6 +427,8 @@ def test_stdio_server_serves_the_demo_catalog():
             "device_inventory",
             "device_status",
             "sap_packing_incidents",
+            "incident_memory_search",
+            "incident_memory_record",
         }
 
         _send(process, SEARCH)
@@ -547,16 +597,43 @@ def test_stdio_server_serves_the_demo_catalog():
         )
         assert invalid_sap["error"] == "invalid_window"
         assert set(invalid_sap) == {"error", "detail"}
+
+        _send(process, INCIDENT_MEMORY_SEARCH_DEMO)
+        memory = json.loads(
+            _reply(process, 27)["result"]["content"][0]["text"]
+        )
+        assert memory["status"] == "ok"
+        assert memory["demo"] is True
+        assert memory["truncated"] is False
+        assert [item["case_id"] for item in memory["items"]] == [
+            "demo-case-001"
+        ]
+        assert memory["items"][0]["resolution_code"] == "fix_date_script"
+        assert "historical precedent only" in memory["warning"]
+
+        _send(process, INCIDENT_MEMORY_RECORD_DEMO)
+        refused = json.loads(
+            _reply(process, 28)["result"]["content"][0]["text"]
+        )
+        assert refused["status"] == "source_unavailable"
+        assert refused["demo"] is True
+        assert refused["revision"] is None
+        assert "historical precedent only" in refused["warning"]
+        assert not memory_database.exists()
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
 
 
-def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
+def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
+    tmp_path,
+):
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
+    env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -619,6 +696,30 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
         assert sap["classification"] == "unavailable"
         assert sap["total_packs"] == 0
         assert "SYN-LOT-901" not in json.dumps(sap)
+
+        _send(process, INCIDENT_MEMORY_SEARCH_UNAVAILABLE)
+        memory_search = json.loads(
+            _reply(process, 29)["result"]["content"][0]["text"]
+        )
+        assert memory_search["status"] == "source_unavailable"
+        assert memory_search["demo"] is False
+        assert memory_search["items"] == []
+        assert memory_search["history"] == []
+        assert memory_search["truncated"] is False
+        assert "historical precedent only" in memory_search["warning"]
+        assert "demo-case-001" not in json.dumps(memory_search)
+
+        _send(process, INCIDENT_MEMORY_RECORD_UNAVAILABLE)
+        memory_record = json.loads(
+            _reply(process, 30)["result"]["content"][0]["text"]
+        )
+        assert memory_record["status"] == "source_unavailable"
+        assert memory_record["demo"] is False
+        assert memory_record["revision"] is None
+        assert "historical precedent only" in memory_record["warning"]
+        assert list(tmp_path.glob("*.db")) == []
+        assert list(ROOT.glob("*.db")) == []
+        assert list(ROOT.glob("*.sqlite*")) == []
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

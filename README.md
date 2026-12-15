@@ -26,6 +26,8 @@ flowchart TD
     B --> AG["scale_incident_context: bounded single-event historical context"]
     B --> AE["device_inventory: bounded passive device configuration"]
     B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
+    B --> AK["incident_memory_search: gated local SQLite precedent lookup"]
+    B --> AL["incident_memory_record: gated append-only incident revision write"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -64,6 +66,11 @@ flowchart TD
     AJ -->|"--demo"| H
     AJ -->|"INNOVA_SAP_PACKING=1 historical adapter"| I
     AJ -->|"not opted in or no source"| AF
+    AK --> AM["Incident memory domain: structured codes, read-only URI, precedent warning"]
+    AL --> AM
+    AM -->|"--demo"| H
+    AM -->|"INNOVA_INCIDENT_MEMORY_DB configured"| AN[("Local SQLite incident memory")]
+    AM -->|"unset, invalid, or write not opted in"| AF
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -169,6 +176,21 @@ root, select the virtual environment's Python executable and pass
     `sap_service_degradation` episode marked `demo: true`. Raw status text,
     SOAP XML, barcodes and usernames are never returned, and no result proves
     a hardware or cable fault.
+19. Call `incident_memory_search` with `{}` or filters such as
+    `{"component":"scale_terminal"}` to read deterministic synthetic
+    confirmed precedent in `--demo`. Outside `--demo` it reads only the local
+    SQLite path in `INNOVA_INCIDENT_MEMORY_DB`, returns
+    `source_unavailable` with `demo: false` when unset or invalid, and returns
+    `no_matching_evidence` without creating the file when the configured path
+    does not exist.
+20. Call `incident_memory_record` with
+    `{"case_id":"case_001","component":"scale_terminal","operation":"record_unit","error_code":"sql_datetime_conversion","evidence_ref":"ev_001"}`
+    to append a pending revision. Outside `--demo` writes require BOTH
+    `INNOVA_INCIDENT_MEMORY_DB` and truthy `INNOVA_INCIDENT_MEMORY_WRITE`;
+    `--demo` always refuses writes with `source_unavailable` and
+    `demo: true` without touching disk. `confirmed` and `rejected` decisions
+    require structured `cause_code` and `resolution_code` plus
+    `decided_by: "human"`.
 
 ## Safety boundaries
 
@@ -233,6 +255,71 @@ never leave the adapter. Responses are bounded historical replica evidence
 only and never prove a hardware or cable fault; outside `--demo` a disabled or
 unconfigured source returns `source_unavailable` with `demo: false` and no
 demo fallback.
+
+`incident_memory_search` and `incident_memory_record` are the only tools that
+touch a local SQLite file, and only after explicit local configuration. The
+store is append-only (database triggers reject updates and deletes) and accepts
+only normalized structured codes plus opaque evidence references; raw logs and
+free text are rejected. Both tools validate requests before checking disk or
+environment, always include the warning that prior incident memory is
+historical precedent only and never proves the current root cause, and list
+only human-confirmed latest revisions as solutions. `incident_memory_search`
+opens existing databases through an SQLite read-only URI and never creates a
+missing file; `incident_memory_record` requires both
+`INNOVA_INCIDENT_MEMORY_DB` and truthy `INNOVA_INCIDENT_MEMORY_WRITE`
+(`1`, `true`, `yes` or `on`). In `--demo` search serves synthetic confirmed
+precedent marked `demo: true` and record always refuses with
+`source_unavailable` and zero disk writes. SQLite files (`*.db`, `*.db-wal`,
+`*.db-shm`, `*.sqlite`, `*.sqlite3`, `*.sqlite-wal`, `*.sqlite-shm`) are
+git-ignored so local operational memory stays out of Git. SQLite and OS
+failures map to a redacted `status: "source_error"` without leaking paths or
+exception details.
+
+## Incident memory
+
+`incident_memory_search(case_id?, component?, operation?, error_code?,
+include_history=false, max_rows=50)` searches local append-only incident
+memory through the pure `innova_reader/incident_memory.py` domain. Optional
+filters use normalized structured codes; `include_history=true` requires
+`case_id` and returns every revision for that case (pending, confirmed and
+rejected) alongside `items`. `max_rows` is a strict integer from 1 to 200,
+default 50; truncated result sets set `truncated: true` and
+`status: "truncated"`.
+
+- Validation runs before any disk or environment access and invalid input
+  returns only `error: "invalid_request"` plus a safe `detail`.
+- Outside `--demo`, `INNOVA_INCIDENT_MEMORY_DB` selects one explicit local
+  file path (`:memory:` and `file:` URIs are rejected). Unset, blank or invalid
+  paths return `status: "source_unavailable"` with `demo: false`, empty
+  `items`/`history`, `truncated: false` and no demo fallback.
+- If the configured path does not exist or is not a file, the tool returns
+  `status: "no_matching_evidence"` with empty results and never creates the
+  database. Existing files are opened with a read-only SQLite URI
+  (`?mode=ro`), so lookups do not modify the file even on schema or corruption
+  errors.
+- Responses include `status`, `demo`, `items`, `history`, `truncated` and
+  `warning`. Each item is `{case_id, revision, status, component, operation,
+  error_code, evidence_ref, cause_code, resolution_code, decided_by,
+  recorded_at}`. Only the latest revision per case is listed as a solution,
+  and only when it is `confirmed`; a later `rejected` revision hides the case
+  from confirmed results while preserving full history.
+- SQLite and OS failures map to redacted `status: "source_error"` without
+  leaking file paths or exception details.
+
+`incident_memory_record(case_id, component, operation, error_code,
+evidence_ref, status="pending", cause_code?, resolution_code?, decided_by?)`
+appends one revision. It validates structured codes, status and decision rules
+before any disk or environment access. A `pending` revision rejects
+`cause_code`, `resolution_code` and `decided_by`; `confirmed` and `rejected`
+require structured `cause_code` and `resolution_code` plus
+`decided_by: "human"`. In `--demo` it always returns
+`status: "source_unavailable"` with `demo: true` and `revision: null` without
+touching disk. Outside `--demo` it requires both `INNOVA_INCIDENT_MEMORY_DB`
+and truthy `INNOVA_INCIDENT_MEMORY_WRITE`; missing opt-in returns
+`source_unavailable` with `demo: false` and `revision: null`. Successful
+writes return `status: "ok"`, `demo: false`, the new revision and the
+precedent warning. SQLite and OS failures map to redacted
+`status: "source_error"` without leaking paths or exception details.
 
 ## Operational plant lookups
 
@@ -761,7 +848,12 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-18-tool discovery and `report_analyze`/`lot_cross_report` round-trips. SAP
+20-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
+memory coverage includes environment gating, zero-create read-only lookups,
+strict request validation before disk access, deterministic demo precedent and
+write refusal, configured live pending-confirmed-rejected round-trips, history
+preservation, corrupted-database error redaction, and stdio calls in demo and
+unconfigured modes. SAP
 packing coverage includes strict half-open `-03:00` window and limit
 validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
 reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
@@ -807,6 +899,7 @@ innova_reader/cosecha.py       pure verified Cosecha parser, preparation and opt
 innova_reader/report_engine.py pure generic report analysis, equivalence and grain-safe joins
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
+innova_reader/incident_memory.py append-only local SQLite incident memory, validation and gating
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure

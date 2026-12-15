@@ -11,12 +11,25 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 HUMAN_DECISION = "human"
+INCIDENT_MEMORY_DB_ENV = "INNOVA_INCIDENT_MEMORY_DB"
+INCIDENT_MEMORY_WRITE_ENV = "INNOVA_INCIDENT_MEMORY_WRITE"
+DEFAULT_SEARCH_LIMIT = 50
+MAX_SEARCH_LIMIT = 200
+INCIDENT_MEMORY_WARNING = (
+    "Prior incident memory is historical precedent only and never proves the "
+    "root cause of a current incident; only human-confirmed latest revisions "
+    "are listed as solutions."
+)
+_TRUTHY = {"1", "true", "yes", "on"}
 _DECISION_STATUSES = ("confirmed", "rejected")
+_RECORD_STATUSES = ("pending", "confirmed", "rejected")
 _MAX_CODE_LENGTH = 40
 _CODE_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
 _EVIDENCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -114,6 +127,54 @@ def _validate_signature(value: object) -> SymptomSignature:
     return value
 
 
+def _validate_local_path(path: object) -> Path:
+    if not isinstance(path, (str, os.PathLike)):
+        raise IncidentMemoryValidationError(
+            "path must be an explicit local file path"
+        )
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise IncidentMemoryValidationError(
+            "path must be an explicit local file path"
+        )
+    raw = raw.strip()
+    lowered = raw.lower()
+    if not raw or lowered == ":memory:" or lowered.startswith("file:"):
+        raise IncidentMemoryValidationError(
+            "path must be an explicit local file path"
+        )
+    return Path(raw)
+
+
+def incident_memory_db_path(
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    env = os.environ if environ is None else environ
+    raw = env.get(INCIDENT_MEMORY_DB_ENV)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise IncidentMemoryValidationError(
+            "path must be an explicit local file path"
+        )
+    if not raw.strip():
+        return None
+    return _validate_local_path(raw)
+
+
+def incident_memory_write_allowed(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    flag = env.get(INCIDENT_MEMORY_WRITE_ENV)
+    if not isinstance(flag, str) or flag.strip().lower() not in _TRUTHY:
+        return False
+    try:
+        return incident_memory_db_path(env) is not None
+    except IncidentMemoryValidationError:
+        return False
+
+
 @dataclass(frozen=True)
 class SymptomSignature:
     component: str
@@ -145,6 +206,135 @@ class CaseRevision:
     recorded_at: str = ""
 
 
+@dataclass(frozen=True)
+class IncidentSearchRequest:
+    case_id: str | None = None
+    component: str | None = None
+    operation: str | None = None
+    error_code: str | None = None
+    include_history: bool = False
+    max_rows: int = DEFAULT_SEARCH_LIMIT
+
+
+@dataclass(frozen=True)
+class IncidentRecordRequest:
+    case_id: str
+    signature: SymptomSignature
+    evidence_ref: str
+    status: str = "pending"
+    cause_code: str | None = None
+    resolution_code: str | None = None
+    decided_by: str | None = None
+
+
+def revision_to_dict(revision: CaseRevision) -> dict[str, Any]:
+    return {
+        "case_id": revision.case_id,
+        "revision": revision.revision,
+        "status": revision.status,
+        "component": revision.signature.component,
+        "operation": revision.signature.operation,
+        "error_code": revision.signature.error_code,
+        "evidence_ref": revision.evidence_ref,
+        "cause_code": revision.cause_code,
+        "resolution_code": revision.resolution_code,
+        "decided_by": revision.decided_by,
+        "recorded_at": revision.recorded_at,
+    }
+
+
+def _validate_limit(value: object, field: str = "limit") -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= MAX_SEARCH_LIMIT
+    ):
+        raise IncidentMemoryValidationError(
+            f"{field} must be an integer between 1 and {MAX_SEARCH_LIMIT}"
+        )
+    return value
+
+
+def parse_search_request(
+    *,
+    case_id: object = None,
+    component: object = None,
+    operation: object = None,
+    error_code: object = None,
+    include_history: object = False,
+    max_rows: object = DEFAULT_SEARCH_LIMIT,
+) -> IncidentSearchRequest:
+    if not isinstance(include_history, bool):
+        raise IncidentMemoryValidationError("include_history must be a boolean")
+    validated_case = None if case_id is None else _validate_case_id(case_id)
+    if include_history and validated_case is None:
+        raise IncidentMemoryValidationError("include_history requires case_id")
+    return IncidentSearchRequest(
+        case_id=validated_case,
+        component=(
+            None if component is None else _normalize_code("component", component)
+        ),
+        operation=(
+            None if operation is None else _normalize_code("operation", operation)
+        ),
+        error_code=(
+            None
+            if error_code is None
+            else _normalize_code("error_code", error_code)
+        ),
+        include_history=include_history,
+        max_rows=_validate_limit(max_rows, "max_rows"),
+    )
+
+
+def parse_record_request(
+    *,
+    case_id: object,
+    component: object,
+    operation: object,
+    error_code: object,
+    evidence_ref: object,
+    status: object = "pending",
+    cause_code: object = None,
+    resolution_code: object = None,
+    decided_by: object = None,
+) -> IncidentRecordRequest:
+    validated_case = _validate_case_id(case_id)
+    signature = SymptomSignature(component, operation, error_code)
+    validated_evidence = _validate_evidence_ref(evidence_ref)
+    if not isinstance(status, str) or status not in _RECORD_STATUSES:
+        raise IncidentMemoryValidationError(
+            "status must be 'pending', 'confirmed' or 'rejected'"
+        )
+    if status == "pending":
+        if any(
+            value is not None
+            for value in (cause_code, resolution_code, decided_by)
+        ):
+            raise IncidentMemoryValidationError(
+                "pending records cannot include cause_code, resolution_code "
+                "or decided_by"
+            )
+        return IncidentRecordRequest(
+            case_id=validated_case,
+            signature=signature,
+            evidence_ref=validated_evidence,
+        )
+    if not isinstance(decided_by, str) or decided_by != HUMAN_DECISION:
+        raise IncidentMemoryValidationError(
+            "confirmed or rejected decision requires human decision"
+        )
+    return IncidentRecordRequest(
+        case_id=validated_case,
+        signature=signature,
+        evidence_ref=validated_evidence,
+        status=status,
+        cause_code=_normalize_code("cause_code", cause_code),
+        resolution_code=_normalize_code("resolution_code", resolution_code),
+        decided_by=decided_by,
+    )
+
+
 def _row_to_revision(row: sqlite3.Row) -> CaseRevision:
     return CaseRevision(
         case_id=row["case_id"],
@@ -163,22 +353,7 @@ def _row_to_revision(row: sqlite3.Row) -> CaseRevision:
 
 class IncidentMemory:
     def __init__(self, path: str | os.PathLike[str]) -> None:
-        if not isinstance(path, (str, os.PathLike)):
-            raise IncidentMemoryValidationError(
-                "path must be an explicit local file path"
-            )
-        raw = os.fspath(path)
-        if not isinstance(raw, str):
-            raise IncidentMemoryValidationError(
-                "path must be an explicit local file path"
-            )
-        raw = raw.strip()
-        lowered = raw.lower()
-        if not raw or lowered == ":memory:" or lowered.startswith("file:"):
-            raise IncidentMemoryValidationError(
-                "path must be an explicit local file path"
-            )
-        self.path = Path(raw)
+        self.path = _validate_local_path(path)
         self._connection = sqlite3.connect(str(self.path))
         self._connection.row_factory = sqlite3.Row
         self._closed = False
@@ -327,6 +502,48 @@ class IncidentMemory:
         ).fetchall()
         return tuple(_row_to_revision(row) for row in rows)
 
+    def search_confirmed(
+        self,
+        *,
+        component: str | None = None,
+        operation: str | None = None,
+        error_code: str | None = None,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+    ) -> tuple[tuple[CaseRevision, ...], bool]:
+        self._require_open()
+        component_code = (
+            None if component is None else _normalize_code("component", component)
+        )
+        operation_code = (
+            None if operation is None else _normalize_code("operation", operation)
+        )
+        error_code_value = (
+            None
+            if error_code is None
+            else _normalize_code("error_code", error_code)
+        )
+        validated_limit = _validate_limit(limit)
+        matched: list[CaseRevision] = []
+        for revision in self.list_confirmed():
+            signature = revision.signature
+            if (
+                component_code is not None
+                and signature.component != component_code
+            ):
+                continue
+            if (
+                operation_code is not None
+                and signature.operation != operation_code
+            ):
+                continue
+            if (
+                error_code_value is not None
+                and signature.error_code != error_code_value
+            ):
+                continue
+            matched.append(revision)
+        return tuple(matched[:validated_limit]), len(matched) > validated_limit
+
     def close(self) -> None:
         if not self._closed:
             self._connection.close()
@@ -338,3 +555,102 @@ class IncidentMemory:
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
+
+
+def _empty_search_result() -> dict[str, Any]:
+    return {
+        "status": "no_matching_evidence",
+        "items": [],
+        "history": [],
+        "truncated": False,
+    }
+
+
+def _revision_matches(
+    revision: CaseRevision, request: IncidentSearchRequest
+) -> bool:
+    signature = revision.signature
+    if request.component is not None and signature.component != request.component:
+        return False
+    if request.operation is not None and signature.operation != request.operation:
+        return False
+    if request.error_code is not None and signature.error_code != request.error_code:
+        return False
+    return True
+
+
+def search_revisions(
+    revisions: Sequence[CaseRevision], request: IncidentSearchRequest
+) -> dict[str, Any]:
+    by_case: dict[str, list[CaseRevision]] = {}
+    for revision in revisions:
+        by_case.setdefault(revision.case_id, []).append(revision)
+    for revisions_for_case in by_case.values():
+        revisions_for_case.sort(key=lambda item: item.revision)
+
+    if request.case_id is not None:
+        case_history = by_case.get(request.case_id, [])
+        latest_confirmed = None
+        if case_history and case_history[-1].status == "confirmed":
+            latest_confirmed = case_history[-1]
+        items = [
+            latest_confirmed
+        ] if latest_confirmed is not None and _revision_matches(
+            latest_confirmed, request
+        ) else []
+        history = list(case_history) if request.include_history else []
+        return {
+            "status": (
+                "ok" if items or history else "no_matching_evidence"
+            ),
+            "items": [revision_to_dict(item) for item in items],
+            "history": [revision_to_dict(item) for item in history],
+            "truncated": False,
+        }
+
+    matched: list[CaseRevision] = []
+    for case_history in by_case.values():
+        if not case_history or case_history[-1].status != "confirmed":
+            continue
+        latest = case_history[-1]
+        if _revision_matches(latest, request):
+            matched.append(latest)
+    matched.sort(key=lambda item: item.case_id)
+    truncated = len(matched) > request.max_rows
+    visible = matched[: request.max_rows]
+    return {
+        "status": (
+            "truncated"
+            if truncated
+            else ("ok" if visible else "no_matching_evidence")
+        ),
+        "items": [revision_to_dict(item) for item in visible],
+        "history": [],
+        "truncated": truncated,
+    }
+
+
+def search_store_readonly(
+    db_path: Path, request: IncidentSearchRequest
+) -> dict[str, Any]:
+    if not db_path.exists():
+        return _empty_search_result()
+    if not db_path.is_file():
+        raise IncidentMemoryError("incident memory path must be a regular file")
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        connection.row_factory = sqlite3.Row
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = "
+            "'incident_case_revisions'"
+        ).fetchone()
+        if table is None:
+            return _empty_search_result()
+        rows = connection.execute(
+            f"SELECT {_COLUMNS} FROM incident_case_revisions "
+            "ORDER BY case_id ASC, revision ASC"
+        ).fetchall()
+    finally:
+        connection.close()
+    return search_revisions(tuple(_row_to_revision(row) for row in rows), request)
