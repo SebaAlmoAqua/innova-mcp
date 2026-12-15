@@ -74,6 +74,69 @@ _DEMO_DEVICES: tuple[DeviceRecord, ...] = (
     ),
 )
 
+_DEMO_DEVICE_STATUSES: dict[int, dict[str, Any]] = {
+    101: {
+        "device": {
+            "device": 101,
+            "code": "SYN-DEV-101",
+            "name": "Balanza Demo Recepción",
+            "shname": "Balanza demo recepción",
+            "extcode": "SYN-EXT-101",
+            "active": True,
+        },
+        "printer": None,
+        "events": [
+            {
+                "id": 101001,
+                "status": 1,
+                "regtime": datetime(2026, 12, 14, 12, 31),
+            }
+        ],
+    },
+    102: {
+        "device": {
+            "device": 102,
+            "code": "SYN-DEV-102",
+            "name": "Impresora Demo Etiquetas",
+            "shname": "Impresora demo",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": {"statusok": True, "statustext": "OK"},
+        "events": [
+            {
+                "id": 102001,
+                "status": 3,
+                "regtime": datetime(2026, 12, 14, 12, 32),
+            }
+        ],
+    },
+    103: {
+        "device": {
+            "device": 103,
+            "code": "SYN-DEV-103",
+            "name": "Balanza Demo Histórica",
+            "shname": "Balanza demo histórica",
+            "extcode": None,
+            "active": False,
+        },
+        "printer": None,
+        "events": [],
+    },
+    104: {
+        "device": {
+            "device": 104,
+            "code": "SYN-DEV-104",
+            "name": "Terminal Demo Planta",
+            "shname": "Terminal demo",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": None,
+        "events": [],
+    },
+}
+
 _DEMO_SQL_TABLES: tuple[SqlTable, ...] = (
     SqlTable("dbo", "base_guiitems"),
     SqlTable("dbo", "base_guinodes"),
@@ -961,6 +1024,12 @@ class DemoCatalog:
             for device in window[: request.max_rows]
         ]
         return records, has_more
+
+    def device_status_available(self) -> bool:
+        return True
+
+    def device_status(self, device_id: int) -> dict[str, Any] | None:
+        return _DEMO_DEVICE_STATUSES.get(device_id)
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

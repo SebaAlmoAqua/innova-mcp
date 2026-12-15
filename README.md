@@ -131,6 +131,14 @@ root, select the virtual environment's Python executable and pass
     contacted. Device addresses stay `null` unless local
     `INNOVA_DEVICE_ADDRESSES=1` is set; even then only validated IPv4 values
     are exposed, never raw addresses or hostnames.
+16. Call `device_status` with `{"device_id":101}` to read passive historical
+    evidence for one device: device master row, allowlisted untimestamped
+    printer snapshot category and latest event log entry. Historical reads
+    require local `INNOVA_DEVICES=1`; otherwise the tool returns
+    `status: "unavailable"` with `error.code: "source_unavailable"` and
+    `demo: false`, never synthetic evidence. Results never prove live
+    connectivity, event codes are never diagnosed, and raw printer text,
+    event info and addresses are never returned.
 
 ## Safety boundaries
 
@@ -325,6 +333,37 @@ status, and no probe or device is contacted.
 - In `--demo` mode deterministic synthetic devices include an inactive entry
   and a hostname entry that is never exposed; demo responses are marked
   `demo: true`.
+
+## Passive device status
+
+`device_status(device_id)` reads passive historical evidence for one positive
+SQL integer id from `dbo.base_devices` with optional allowlisted
+`dbo.proc_printerstatus` snapshot text and the latest `dbo.base_devicelog`
+entry (`ORDER BY regtime DESC, id DESC`). It is read-only and makes no live
+connectivity or fault-diagnosis claims.
+
+- `device_id` must be a positive SQL integer; booleans, zero, negatives and
+  values above 2147483647 fail with `error: "invalid_device_id"` before any
+  source read. Unknown devices return `status: "not_found"`.
+- The adapter runs one fixed parameterized statement gated by local
+  `INNOVA_DEVICES=1`, fetching at most two rows with `fetchmany(2)` to reject
+  duplicate join output. Raw printer text, event `info`, addresses and XML are
+  never selected or returned; printer text collapses to allowlisted snapshot
+  categories (`ok`, `offline`, `online_printer_not_responding`, `unknown`).
+- Responses include `status`, `demo`, `device`, `printer`, `events`,
+  `latest_event`, `monitor_linkage` (`available: false`, linkage unverified),
+  `error` and `warnings`. Printer rows carry no timestamp
+  (`timestamp_available: false`); event timestamps are reported in replica
+  local time UTC-03:00 with `age` (`missing`, `future`, `recent` or `old`
+  after 24 hours). Event `status_meaning` is always `unknown`.
+- Outside `--demo`, opt-out, missing `INNOVA_SERVER`, unavailable sources and
+  duplicate/malformed payloads return `status: "unavailable"` with an
+  allowlisted safe error code and never fall back to demo data. Source
+  timeouts map to `source_timeout`; other failures map to `source_error`
+  without echoing raw exception details.
+- In `--demo` mode synthetic devices include an active scale with an event, a
+  printer with an allowlisted `ok` category, an inactive device and a device
+  with no status evidence; responses are marked `demo: true`.
 
 ## SQL Server catalog metadata
 
@@ -544,7 +583,7 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-15-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
+16-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
 without demo fallback, typed invalid-window/limit validation before source
@@ -558,7 +597,13 @@ fixed `TOP (?)`/`CHARINDEX` parameterized `base_devices` SQL, `fetchmany`
 `max_rows + 1` pagination, IPv4-only address validation with
 `INNOVA_DEVICE_ADDRESSES` gating, redacted source failures, deterministic
 demo fixtures, `source_unavailable` without demo fallback, and end-to-end
-stdio discovery and calls.
+stdio discovery and calls. Device status coverage includes strict id
+validation before source reads, `INNOVA_DEVICES` opt-in gating without reads,
+the fixed parameterized latest-event query with `fetchmany(2)` duplicate
+rejection, printer-text masking, redacted adapter failures, timeout and source
+error mapping without raw details, unconfigured `source_unavailable` without
+demo fallback, synthetic demo evidence, and stdio inventory-to-status
+round-trips plus unknown-device handling.
 
 The tests never open a database connection.
 
@@ -572,6 +617,8 @@ innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and respon
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure
+innova_reader/device_status.py pure passive device status view, freshness and safe codes
+innova_reader/device_status_sql.py fixed parameterized device status evidence reader
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -588,8 +635,9 @@ reads are opt-in only (`INNOVA_SCALE_LOGS=1`) and this offline pilot makes no
 live-query claim; `scale_incident_search` returns synthetic evidence in demo
 mode and `source_unavailable` when not opted in. Passive device inventory is
 opt-in configuration evidence only (`INNOVA_DEVICES=1`, optional validated
-IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`); it never contacts devices,
-probes connectivity or reports live status. This tool is a catalog reader
+IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`) plus opt-in passive historical
+device status evidence (`device_status`, same `INNOVA_DEVICES=1` gate); it
+never contacts devices, probes connectivity or reports live status. This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
 bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
 Innova client or a general SQL console.

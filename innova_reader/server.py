@@ -1,12 +1,13 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Fifteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Sixteen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
 plant lookups for materials, orders and lots, bounded scale incident
-evidence search with opt-in historical log reads, and bounded passive device
-inventory with opt-in historical configuration reads.
+evidence search with opt-in historical log reads, bounded passive device
+inventory with opt-in historical configuration reads, and passive device
+status evidence with opt-in historical reads.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -38,6 +39,7 @@ from .adapter import (
 )
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
+from .device_status import DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 CROSS_REPORT_WARNING = (
@@ -80,7 +82,12 @@ INSTRUCTIONS = (
     "INNOVA_DEVICES opt-in and otherwise return source_unavailable without "
     "demo fallback. active is configuration, not connectivity; no device is "
     "contacted. Device addresses are omitted unless INNOVA_DEVICE_ADDRESSES "
-    "opt-in is set, and only validated IPv4 values are ever exposed."
+    "opt-in is set, and only validated IPv4 values are ever exposed. "
+    "device_status reads passive historical evidence for one positive "
+    "device_id with INNOVA_DEVICES opt-in and otherwise returns unavailable "
+    "with source_unavailable without demo fallback; printer categories are "
+    "untimestamped snapshots, event codes are never diagnosed, and no result "
+    "proves live connectivity."
 )
 
 
@@ -845,6 +852,35 @@ def build_server(source: Source) -> MCPServer:
             )
         except devices.DeviceInventoryError as exc:
             return {"error": exc.code, "detail": str(exc)}
+
+    @server.tool(
+        description=(
+            "Read passive historical evidence for one device_id (positive SQL "
+            "integer) from the replica: device master row, allowlisted "
+            "untimestamped printer snapshot category and latest event log "
+            "entry. Historical reads require INNOVA_DEVICES opt-in; otherwise "
+            "returns status unavailable with error code source_unavailable and "
+            "never falls back to demo. Unknown devices return not_found; no "
+            "device is contacted and no result proves live connectivity or "
+            "diagnoses fault codes. In --demo returns synthetic evidence "
+            "marked demo=true. Raw printer text, event info and addresses are "
+            "never returned."
+        )
+    )
+    def device_status(device_id: _ToolInt) -> dict:
+        source_callable = getattr(source, "device_status", None)
+        if callable(source_callable):
+            availability = getattr(source, "device_status_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
+        else:
+            source_callable = None
+        try:
+            result = get_device_status(source_callable, device_id)
+        except DeviceStatusError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        result["demo"] = bool(getattr(source, "is_demo", False))
+        return result
 
     return server
 

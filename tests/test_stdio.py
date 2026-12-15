@@ -165,6 +165,33 @@ DEVICE_INVENTORY_UNAVAILABLE = {
     "method": "tools/call",
     "params": {"name": "device_inventory", "arguments": {}},
 }
+DEVICE_STATUS = {
+    "jsonrpc": "2.0",
+    "id": 19,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 101},
+    },
+}
+DEVICE_STATUS_UNKNOWN = {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 999},
+    },
+}
+DEVICE_STATUS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 101},
+    },
+}
 
 
 def _send(process, message):
@@ -294,6 +321,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "lot_cross_report",
             "scale_incident_search",
             "device_inventory",
+            "device_status",
         }
 
         _send(process, SEARCH)
@@ -408,6 +436,34 @@ def test_stdio_server_serves_the_demo_catalog():
         assert payload["has_more"] is False
         assert "not connectivity" in payload["warning"].lower()
         assert "impresora-demo.local" not in json.dumps(payload)
+        inventory_id = payload["items"][0]["device_id"]
+
+        status_request = {
+            **DEVICE_STATUS,
+            "params": {
+                "name": "device_status",
+                "arguments": {"device_id": inventory_id},
+            },
+        }
+        _send(process, status_request)
+        status = json.loads(_reply(process, 19)["result"]["content"][0]["text"])
+        assert status["status"] == "found"
+        assert status["demo"] is True
+        assert status["device"]["device"] == inventory_id
+        assert status["printer"] is None
+        assert status["latest_event"]["status_code"] == 1
+        assert status["monitor_linkage"]["available"] is False
+        warning = " ".join(status["warnings"]).lower()
+        assert "does not prove live connectivity" in warning
+        assert "10.20.0.11" not in json.dumps(status)
+
+        _send(process, DEVICE_STATUS_UNKNOWN)
+        unknown = json.loads(
+            _reply(process, 20)["result"]["content"][0]["text"]
+        )
+        assert unknown["status"] == "not_found"
+        assert unknown["demo"] is True
+        assert unknown["device"] is None
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -447,6 +503,16 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
         assert payload["demo"] is False
         assert payload["items"] == []
         assert "demo-scale-001" not in json.dumps(payload)
+
+        _send(process, DEVICE_STATUS_UNAVAILABLE)
+        status = json.loads(
+            _reply(process, 21)["result"]["content"][0]["text"]
+        )
+        assert status["status"] == "unavailable"
+        assert status["error"]["code"] == "source_unavailable"
+        assert status["demo"] is False
+        assert status["device"] is None
+        assert "Balanza Demo" not in json.dumps(status)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

@@ -14,6 +14,8 @@ from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
 from .catalog import Node
+from .device_status import SQL_INT_MAX, DeviceStatusError
+from .device_status_sql import read_device_status
 from .devices import (
     DEVICES_ENV,
     DeviceInventoryRequest,
@@ -950,6 +952,30 @@ class SqlCatalog:
             return [_device_record(row) for row in selected], has_more
 
         return self._read(action)
+
+    def device_status_available(self) -> bool:
+        """True only when historical device evidence reads are opted in."""
+        return devices_allowed()
+
+    def device_status(self, device_id: int) -> dict[str, Any] | None:
+        """Read allowlisted historical evidence for one device id."""
+        if (
+            isinstance(device_id, bool)
+            or not isinstance(device_id, int)
+            or not 1 <= device_id <= SQL_INT_MAX
+        ):
+            raise DeviceStatusError(
+                "invalid_device_id", "device_id must be a positive SQL int"
+            )
+        if not devices_allowed():
+            raise DeviceStatusError(
+                "source_unavailable",
+                "Device status is disabled; set INNOVA_DEVICES=1 to enable "
+                "the bounded historical read.",
+            )
+        return self._read(
+            lambda cursor: read_device_status(cursor, device_id)
+        )
 
     def scale_events_available(self) -> bool:
         """True only when historical scale log reads are locally opted in."""

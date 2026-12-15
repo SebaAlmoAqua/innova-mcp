@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter, devices, plant_lookups, sql_catalog
+from innova_reader import adapter, device_status, devices, plant_lookups, sql_catalog
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
@@ -1831,6 +1831,132 @@ def test_device_inventory_failure_is_redacted(monkeypatch):
     message = str(caught.value)
     assert "Innova catalog query failed" in message
     assert "Error" in message
+    assert "SELECT" not in message
+    assert "base_devices" not in message
+    assert "innova-sql" not in message
+
+
+def test_device_status_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.device_status_available() is False
+    with pytest.raises(device_status.DeviceStatusError) as caught:
+        catalog.device_status(1001)
+
+    assert caught.value.code == "source_unavailable"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, 0, -1, 2147483648, "1001", 1001.0, None]
+)
+def test_device_status_rejects_invalid_id_before_read(monkeypatch, value):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(device_status.DeviceStatusError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").device_status(value)
+
+    assert caught.value.code == "invalid_device_id"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_status_reads_fixed_parameterized_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    event_time = datetime(2026, 1, 15, 12, 0)
+    rows = [
+        (
+            1001,
+            "SYN-DEV-001",
+            "Synthetic label printer",
+            "Label printer",
+            "EXT-DEV-001",
+            True,
+            True,
+            "Online printer not responding",
+            77,
+            event_time,
+            3,
+        )
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.device_status_available() is True
+    result = catalog.device_status(1001)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (2)")
+    assert "FROM dbo.base_devices d" in statement
+    assert "LEFT JOIN dbo.proc_printerstatus p ON p.device = d.device" in statement
+    assert "WHERE d.device = ?" in statement
+    assert params == [1001]
+    assert connection.cursor_instance.fetchmany_limits == [2]
+    assert result == {
+        "device": {
+            "device": 1001,
+            "code": "SYN-DEV-001",
+            "name": "Synthetic label printer",
+            "shname": "Label printer",
+            "extcode": "EXT-DEV-001",
+            "active": True,
+        },
+        "printer": {
+            "statusok": True,
+            "statustext": "Online printer not responding",
+        },
+        "events": [{"id": 77, "regtime": event_time, "status": 3}],
+    }
+
+
+def test_device_status_masks_unknown_printer_text(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    sentinel = "SYN-RAW-PRINTER-SECRET"
+    rows = [
+        (
+            1001,
+            "SYN-DEV-001",
+            "Synthetic label printer",
+            "Label printer",
+            None,
+            True,
+            False,
+            sentinel,
+            None,
+            None,
+            None,
+        )
+    ]
+    install_fake_pyodbc(monkeypatch, rows=rows)
+
+    result = adapter.SqlCatalog("DRIVER={x};SERVER=s").device_status(1001)
+
+    assert result["printer"] == {"statusok": False, "statustext": None}
+    assert result["events"] == []
+    assert sentinel not in repr(result)
+
+
+def test_device_status_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error=(
+            "SELECT TOP (2) d.device FROM dbo.base_devices server innova-sql"
+            " login failed"
+        ),
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").device_status(1001)
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
     assert "SELECT" not in message
     assert "base_devices" not in message
     assert "innova-sql" not in message

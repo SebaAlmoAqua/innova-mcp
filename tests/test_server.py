@@ -71,6 +71,7 @@ def test_lists_only_the_catalog_tools():
         "lot_cross_report",
         "scale_incident_search",
         "device_inventory",
+        "device_status",
     }
     assert set(tools["device_inventory"].input_schema["properties"]) == {
         "query",
@@ -82,6 +83,12 @@ def test_lists_only_the_catalog_tools():
     assert (
         set(tools["device_inventory"].input_schema.get("required", [])) == set()
     )
+    assert set(tools["device_status"].input_schema["properties"]) == {
+        "device_id",
+    }
+    assert set(tools["device_status"].input_schema["required"]) == {
+        "device_id",
+    }
     assert set(tools["scale_incident_search"].input_schema["properties"]) == {
         "start",
         "end",
@@ -2181,4 +2188,214 @@ def test_device_inventory_historical_adapter_is_gated_and_parameterized(
     assert "CHARINDEX(?, d.name) > 0" in statement
     assert "ORDER BY d.device" in statement
     assert params == [2, 0, "Synthetic"]
+    assert fetchmany_limits == [2]
+
+
+class DeviceStatusSource:
+    """Source exposing only the optional device_status seam."""
+
+    def __init__(
+        self, payload=None, error=None, *, is_demo=False, available=True
+    ):
+        self.payload = payload
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def device_status_available(self):
+        return self.available
+
+    def device_status(self, device_id):
+        self.calls.append(device_id)
+        if self.error is not None:
+            raise self.error
+        return self.payload
+
+
+def synthetic_status_payload(device_id=501):
+    return {
+        "device": {
+            "device": device_id,
+            "code": "SYN-DEV-501",
+            "name": "Synthetic status device",
+            "shname": "Status device",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": None,
+        "events": [],
+    }
+
+
+def test_device_status_tool_demo_evidence_has_no_live_claims():
+    payload = call("device_status", {"device_id": 102})
+
+    assert payload["status"] == "found"
+    assert payload["demo"] is True
+    assert payload["device"]["device"] == 102
+    assert payload["printer"]["category"] == "ok"
+    assert payload["printer"]["timestamp_available"] is False
+    assert payload["latest_event"]["status_code"] == 3
+    assert payload["latest_event"]["status_meaning"] == "unknown"
+    assert payload["monitor_linkage"]["available"] is False
+    assert payload["error"] is None
+    warning = " ".join(payload["warnings"]).lower()
+    assert "does not prove live connectivity" in warning
+    assert "verify live innova" in warning
+    text = json.dumps(payload)
+    assert "impresora-demo.local" not in text
+    assert "10.20.0.11" not in text
+
+    no_status = call("device_status", {"device_id": 104})
+    assert no_status["status"] == "found"
+    assert no_status["demo"] is True
+    assert no_status["printer"] is None
+    assert no_status["events"] == []
+    assert no_status["latest_event"] is None
+
+    unknown = call("device_status", {"device_id": 999})
+    assert unknown["status"] == "not_found"
+    assert unknown["demo"] is True
+    assert unknown["device"] is None
+    assert unknown["error"] is None
+
+
+def test_device_status_tool_uses_optional_device_status_source():
+    source = DeviceStatusSource(payload=synthetic_status_payload(501))
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert source.calls == [501]
+    assert payload["status"] == "found"
+    assert payload["demo"] is False
+    assert payload["device"]["device"] == 501
+    assert payload["latest_event"] is None
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_device_status_maps_source_failures_without_leaking_detail(
+    error, code
+):
+    source = DeviceStatusSource(error=error)
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"]["code"] == code
+    assert payload["device"] is None
+    assert "secret host" not in json.dumps(payload)
+
+
+def test_device_status_maps_typed_source_error_without_raw_message():
+    from innova_reader.device_status import DeviceStatusError
+
+    source = DeviceStatusSource(
+        error=DeviceStatusError("source_unavailable", "raw secret detail")
+    )
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"] == {
+        "code": "source_unavailable",
+        "message": "Device evidence source is not configured.",
+    }
+    assert "raw secret detail" not in json.dumps(payload)
+
+
+def test_device_status_unconfigured_source_is_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(source, "device_status", {"device_id": 101})
+
+        assert payload["status"] == "unavailable"
+        assert payload["error"]["code"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["device"] is None
+        assert payload["events"] == []
+
+
+@pytest.mark.parametrize(
+    "device_id",
+    [0, -1, True, 2147483648],
+)
+def test_device_status_validates_before_reading_source(device_id):
+    source = DeviceStatusSource(payload=synthetic_status_payload(501))
+
+    payload = counting_call(
+        source, "device_status", {"device_id": device_id}
+    )
+
+    assert payload["error"] == "invalid_device_id"
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_device_status_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(source, "device_status", {"device_id": 101})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"]["code"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_device_status_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    event_time = datetime(2026, 1, 15, 12, 0)
+    rows = [
+        (
+            201,
+            "SYN-DEV-201",
+            "Synthetic printer",
+            "Printer",
+            None,
+            True,
+            True,
+            "OK",
+            88,
+            event_time,
+            3,
+        )
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "device_status",
+        {"device_id": 201},
+    )
+
+    assert payload["status"] == "found"
+    assert payload["demo"] is False
+    assert payload["device"]["device"] == 201
+    assert payload["printer"]["category"] == "ok"
+    assert payload["latest_event"]["status_code"] == 3
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (2)")
+    assert "FROM dbo.base_devices d" in statement
+    assert "WHERE d.device = ?" in statement
+    assert params == [201]
     assert fetchmany_limits == [2]
