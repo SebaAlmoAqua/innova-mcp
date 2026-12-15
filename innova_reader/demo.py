@@ -33,6 +33,18 @@ from .incident_memory import (
 from .incidents import PLANT_TIMEZONE, ScaleEvent
 from . import kg_model, kg_sqlite
 from .kg_model import GraphEdge, GraphNode, GraphSnapshot
+from .observability import (
+    AlarmEventRecord,
+    DeviceAlarmErrorsRequest,
+    DeviceLogRecord,
+    ExportLogRecord,
+    ImportLogRecord,
+    IntegrationErrorsRequest,
+    ObservabilityQueryError,
+    WsStagingRecord,
+    WsStagingSummaryRow,
+)
+from .pivot_diagnostics import SystemLogRecord
 from .sap_packing import PackingIntegrationRecord
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
@@ -786,6 +798,315 @@ _DEMO_LOTS: tuple[LotRecord, ...] = (
 )
 
 
+_DEMO_SYSTEM_LOG_RECORDS: tuple[SystemLogRecord, ...] = (
+    SystemLogRecord(
+        log_id=910001,
+        time=datetime(2026, 12, 15, 10, 45, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WinUI/0 5.9.4.0",
+        obj=(
+            "Marel.Mp5.Base.UI.Windows.StandardReport.Pivot.Scripting."
+            "CustomSummaryExecuter"
+        ),
+        message="Failed executing operation set, result is ScriptingError",
+        info=(
+            "System.MissingMemberException:"
+            " 'PivotGridCustomSummaryEventArgs' object has no attribute"
+            " 'DisplayText' at SENTINEL_DEMO_STACK"
+        ),
+    ),
+    SystemLogRecord(
+        log_id=910002,
+        time=datetime(2026, 12, 15, 10, 44, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WsExportHandlerApplication/42 1.0",
+        obj="Marel.Mp5.Integration.ExportToWebServiceHandler",
+        message=(
+            "WebException occurred while posting staging record to web"
+            " service. Staging Record Id: 4821"
+        ),
+        info="System.Net.WebException: The remote server returned an error",
+    ),
+    SystemLogRecord(
+        log_id=910003,
+        time=datetime(2026, 12, 15, 10, 43, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WinUI/1 5.9.4.0",
+        obj="Marel.Mp5.Data.QueryThread",
+        message="Query exception while running report",
+        info="System.Data.SqlClient.SqlException",
+    ),
+    SystemLogRecord(
+        log_id=910004,
+        time=datetime(2026, 12, 15, 10, 42, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WinUI/2 5.9.4.0",
+        obj="Marel.Mp5.Base.UI.CriteriaHandler",
+        message="Form is trying to use a missing criteria",
+        info="System.ArgumentException",
+    ),
+    SystemLogRecord(
+        log_id=910005,
+        time=datetime(2026, 12, 15, 10, 41, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WinUI/3 5.9.4.0",
+        obj="Marel.Mp5.Base.UI.GridControl",
+        message="Unable to load one or more of the requested types",
+        info=(
+            "System.Reflection.ReflectionTypeLoadException:"
+            " Retrieve the LoaderExceptions property"
+        ),
+    ),
+    SystemLogRecord(
+        log_id=910006,
+        time=datetime(2026, 12, 15, 10, 40, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        application="SENTINEL_DEMO_HOST-WinUI/4 5.9.4.0",
+        obj="Marel.Mp5.Base.Data.ExtDataSet",
+        message=(
+            "Server encountered an internal error. For more information,"
+            " turn off customErrors"
+        ),
+        info="System.Exception",
+    ),
+)
+
+
+_DEMO_WS_SUMMARY: tuple[WsStagingSummaryRow, ...] = (
+    WsStagingSummaryRow(
+        exporttype=1,
+        status=3,
+        responsestatus="OK",
+        count=12,
+        retried_count=0,
+        max_retry=0,
+        with_error_count=0,
+        avg_transfer_ms=120,
+        max_transfer_ms=450,
+    ),
+    WsStagingSummaryRow(
+        exporttype=2,
+        status=1,
+        responsestatus="500",
+        count=1,
+        retried_count=2,
+        max_retry=2,
+        with_error_count=1,
+        avg_transfer_ms=None,
+        max_transfer_ms=None,
+    ),
+)
+
+_DEMO_WS_STAGING_RECORDS: tuple[WsStagingRecord, ...] = (
+    WsStagingRecord(
+        record_id=4821,
+        exporttype=2,
+        time=datetime(2026, 12, 15, 10, 44, 0, tzinfo=PLANT_TIMEZONE),
+        status=1,
+        retrycount=2,
+        lastretry=datetime(2026, 12, 15, 10, 45, 0, tzinfo=PLANT_TIMEZONE),
+        transfertime_ms=250,
+        responsestatus="500",
+        lasterror=(
+            "System.Net.WebException: The remote server returned an error:"
+            " (500) Internal Server Error SENTINEL_DEMO_WS"
+            " http://sentinel.example/secret 10.0.0.9 HOST-SENTINEL"
+        ),
+    ),
+    WsStagingRecord(
+        record_id=4822,
+        exporttype=1,
+        time=datetime(2026, 12, 15, 10, 43, 0, tzinfo=PLANT_TIMEZONE),
+        status=3,
+        retrycount=0,
+        transfertime_ms=120,
+        responsestatus="OK",
+        lasterror=None,
+    ),
+)
+
+_DEMO_IMPORT_LOG_RECORDS: tuple[ImportLogRecord, ...] = (
+    ImportLogRecord(
+        log_id=920001,
+        time=datetime(2026, 12, 15, 10, 43, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        importtype=1,
+        importhandler=21,
+        importprocess=5,
+        importprocessdetail=7,
+        destname="Operation",
+        fieldname=None,
+        errortext=(
+            "Error de programa o inconsistencia SENTINEL_DEMO_IMPORT"
+            " http://sentinel.example/secret"
+        ),
+    ),
+    ImportLogRecord(
+        log_id=920002,
+        time=datetime(2026, 12, 15, 10, 42, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        importtype=2,
+        importhandler=18,
+        importprocess=5,
+        importprocessdetail=8,
+        destname="Operation",
+        fieldname="pkweight",
+        errortext=(
+            "No value for element pkweight SENTINEL_DEMO_IMPORT"
+            " http://sentinel.example/secret"
+        ),
+    ),
+)
+
+_DEMO_EXPORT_LOG_RECORDS: tuple[ExportLogRecord, ...] = (
+    ExportLogRecord(
+        log_id=930001,
+        time=datetime(2026, 12, 15, 10, 41, 0, tzinfo=PLANT_TIMEZONE),
+        logtype=3,
+        exporthandler=7,
+        destname="No record available",
+        errortext=(
+            "Export to web service failed SENTINEL_DEMO_EXPORT"
+            " http://sentinel.example/secret 10.0.0.9"
+        ),
+    ),
+)
+
+_DEMO_ALARM_EVENT_RECORDS: tuple[AlarmEventRecord, ...] = (
+    AlarmEventRecord(
+        event_id=940001,
+        time=datetime(2026, 12, 15, 10, 40, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=True,
+        state=1,
+        state_short_description="Offline",
+    ),
+    AlarmEventRecord(
+        event_id=940002,
+        time=datetime(2026, 12, 15, 10, 41, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=False,
+        state=0,
+        state_short_description="OK",
+    ),
+    AlarmEventRecord(
+        event_id=940003,
+        time=datetime(2026, 12, 15, 10, 42, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=True,
+        state=1,
+        state_short_description="Offline",
+    ),
+    AlarmEventRecord(
+        event_id=940004,
+        time=datetime(2026, 12, 15, 10, 43, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=False,
+        state=0,
+        state_short_description="OK",
+    ),
+    AlarmEventRecord(
+        event_id=940005,
+        time=datetime(2026, 12, 15, 10, 44, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=True,
+        state=1,
+        state_short_description="Warning: paper low",
+    ),
+    AlarmEventRecord(
+        event_id=940006,
+        time=datetime(2026, 12, 15, 10, 45, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=False,
+        state=0,
+        state_short_description="OK",
+    ),
+    AlarmEventRecord(
+        event_id=940007,
+        time=datetime(2026, 12, 15, 10, 46, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=True,
+        state=1,
+        state_short_description="Online, printer not responding.",
+    ),
+    AlarmEventRecord(
+        event_id=940008,
+        time=datetime(2026, 12, 15, 10, 47, 0, tzinfo=PLANT_TIMEZONE),
+        alarm_id=301,
+        alarm_code="PRINTER_OFFLINE",
+        alarm_name="Printer offline",
+        alarm_level=2,
+        alarm_on=False,
+        state=0,
+        state_short_description="OK",
+    ),
+)
+
+_DEMO_DEVICE_LOG_RECORDS: tuple[DeviceLogRecord, ...] = (
+    DeviceLogRecord(
+        log_id=950001,
+        time=datetime(2026, 12, 15, 10, 40, 0, tzinfo=PLANT_TIMEZONE),
+        device_id=101,
+        device_name="Synthetic Printer 101",
+        device_type=2,
+        status=0,
+    ),
+    DeviceLogRecord(
+        log_id=950002,
+        time=datetime(2026, 12, 15, 10, 41, 0, tzinfo=PLANT_TIMEZONE),
+        device_id=101,
+        device_name="Synthetic Printer 101",
+        device_type=2,
+        status=1,
+    ),
+    DeviceLogRecord(
+        log_id=950003,
+        time=datetime(2026, 12, 15, 10, 42, 0, tzinfo=PLANT_TIMEZONE),
+        device_id=101,
+        device_name="Synthetic Printer 101",
+        device_type=2,
+        status=0,
+    ),
+    DeviceLogRecord(
+        log_id=950004,
+        time=datetime(2026, 12, 15, 10, 43, 0, tzinfo=PLANT_TIMEZONE),
+        device_id=101,
+        device_name="Synthetic Printer 101",
+        device_type=2,
+        status=2,
+    ),
+    DeviceLogRecord(
+        log_id=950005,
+        time=datetime(2026, 12, 15, 10, 44, 0, tzinfo=PLANT_TIMEZONE),
+        device_id=101,
+        device_name="Synthetic Printer 101",
+        device_type=2,
+        status=0,
+    ),
+)
+
+
 def _matches_text(value: Any, expected: str) -> bool:
     return isinstance(value, str) and value.lower() == expected.lower()
 
@@ -872,6 +1193,84 @@ def _layout(
     )
 
 
+def _pivot_layout() -> str:
+    """Build a synthetic PivotGrid payload with scripts and layout gaps."""
+    properties = (
+        '<property name="Item1">'
+        '<property name="Name">fieldLot</property>'
+        '<property name="FieldName">lot_code</property>'
+        '<property name="Area">DataArea</property>'
+        '<property name="AreaIndex">0</property>'
+        "</property>"
+        '<property name="Item2">'
+        '<property name="Name">fieldPeso</property>'
+        '<property name="FieldName">peso</property>'
+        '<property name="AreaIndex">0</property>'
+        "</property>"
+        '<property name="Item3">'
+        '<property name="Name">fieldPesoPremium</property>'
+        '<property name="FieldName">peso_premium</property>'
+        '<property name="Area">DataArea</property>'
+        '<property name="AreaIndex">1</property>'
+        '<property name="CellFormat">'
+        '<property name="FormatString">n2</property>'
+        "</property>"
+        "</property>"
+    )
+    serializer = (
+        '<XtraSerializer version="1.0"><property name="Root">'
+        f"{properties}</property></XtraSerializer>"
+    )
+    sql = (
+        "SELECT l.code AS lot_code, r.peso, r.peso_premium"
+        " FROM dbo.synthetic_lots AS l"
+        " JOIN dbo.synthetic_rows AS r ON r.lot = l.lot"
+    )
+    return (
+        "<DataRoot><Setup>"
+        f"<Sql>{html.escape(sql, quote=False)}</Sql>"
+        "<IsStoredProcedureReport>false</IsStoredProcedureReport>"
+        "<ExecuteSqlOnStartup>true</ExecuteSqlOnStartup>"
+        "<Mp5PivotGridGridFilter>"
+        "<ParamName>lot</ParamName>"
+        "<TableName>l</TableName>"
+        "<ColumnName>code</ColumnName>"
+        "</Mp5PivotGridGridFilter>"
+        "<GridLayout><GridLayout>"
+        f"{html.escape(serializer, quote=False)}"
+        "</GridLayout></GridLayout>"
+        "<GridColumns>"
+        "<PivotGridFieldSetup>"
+        "<PivotGridColumnName>peso</PivotGridColumnName>"
+        "<SummaryType>Sum</SummaryType>"
+        "<YieldColumnCalculations>"
+        "<TotalYieldColumn>peso_base</TotalYieldColumn>"
+        "<DividerColumn>peso_premium</DividerColumn>"
+        "<MultiplicationFactor>100</MultiplicationFactor>"
+        "<AdditionConstant>0</AdditionConstant>"
+        "<SummarizeDivider>true</SummarizeDivider>"
+        "<SummarizeYield>false</SummarizeYield>"
+        "</YieldColumnCalculations>"
+        "<ScriptSetup>"
+        "<CellCalculation>"
+        "<IsActive>true</IsActive>"
+        "<Script>e.DisplayText = str(e.Value)</Script>"
+        "</CellCalculation>"
+        "<TotalsCalculation>"
+        "<IsActive>true</IsActive>"
+        "<Script>e.DisplayText = 0</Script>"
+        "</TotalsCalculation>"
+        "</ScriptSetup>"
+        "</PivotGridFieldSetup>"
+        "<PivotGridFieldSetup>"
+        "<PivotGridColumnName>costo</PivotGridColumnName>"
+        "<SummaryType>Sum</SummaryType>"
+        "</PivotGridFieldSetup>"
+        "</GridColumns>"
+        "</Setup></DataRoot>"
+    )
+
+
 def demo_nodes() -> tuple[Node, ...]:
     """Return a deterministic catalog covering the named modules."""
     return (
@@ -938,6 +1337,17 @@ def demo_nodes() -> tuple[Node, ...]:
         Node(835, 400, MENU_GUI, 30, True, "Diseños", 9040, "TFrmLayouts", None),
         Node(840, 400, MENU_GUI, 40, False, "Editor heredado", 9041, "TFrmLegacyEditor", None),
         Node(900, None, 7, 50, True, "Lote 900 / 21-05", None, "TFrmLotRecord", None),
+        Node(
+            950,
+            None,
+            7,
+            60,
+            True,
+            "Reporte PivotGrid Sintético",
+            474,
+            "TFrmPivotReport",
+            _pivot_layout(),
+        ),
     )
 
 
@@ -1614,6 +2024,175 @@ class DemoCatalog:
             if start <= record.regtime < end
         ]
         return tuple(matches[:max_rows]), len(matches) > max_rows
+
+    def system_log_errors_available(self) -> bool:
+        return True
+
+    def system_log_errors(
+        self,
+        start: datetime,
+        end: datetime,
+        max_rows: int,
+        *,
+        logtype: str = "all",
+        obj_contains: str | None = None,
+    ) -> tuple[list[SystemLogRecord], bool]:
+        def aware(value: datetime) -> datetime:
+            if value.tzinfo is None or value.utcoffset() is None:
+                return value.replace(tzinfo=PLANT_TIMEZONE)
+            return value.astimezone(PLANT_TIMEZONE)
+
+        start_time = aware(start)
+        end_time = aware(end)
+        logtype_codes = {"error": 3, "warning": 2, "info": 1}
+        wanted_logtype = logtype_codes.get(logtype)
+        needle = obj_contains.casefold() if isinstance(obj_contains, str) else None
+        matches = []
+        for record in _DEMO_SYSTEM_LOG_RECORDS:
+            observed = aware(record.time)
+            if not start_time <= observed < end_time:
+                continue
+            if wanted_logtype is not None and record.logtype != wanted_logtype:
+                continue
+            if needle is not None:
+                if not isinstance(record.obj, str) or needle not in record.obj.casefold():
+                    continue
+            matches.append(record)
+        top_limit = min(max(max_rows * 4, max_rows + 1), 500)
+        return matches[:top_limit], len(matches) > top_limit
+
+    def integration_logs_available(self) -> bool:
+        return True
+
+    def integration_errors(
+        self, request: IntegrationErrorsRequest
+    ) -> dict[str, Any]:
+        if not isinstance(request, IntegrationErrorsRequest):
+            raise ObservabilityQueryError(
+                "invalid_request",
+                "request must be an IntegrationErrorsRequest",
+            )
+
+        def aware(value: datetime) -> datetime:
+            if value.tzinfo is None or value.utcoffset() is None:
+                return value.replace(tzinfo=PLANT_TIMEZONE)
+            return value.astimezone(PLANT_TIMEZONE)
+
+        start_time = aware(request.start)
+        end_time = aware(request.end)
+        ws_summary = []
+        ws_records = []
+        import_records = []
+        export_records = []
+        if request.source in ("all", "ws_staging"):
+            ws_summary = [
+                row
+                for row in _DEMO_WS_SUMMARY
+                if request.export_type is None
+                or row.exporttype == request.export_type
+            ]
+            for record in _DEMO_WS_STAGING_RECORDS:
+                if not start_time <= aware(record.time) < end_time:
+                    continue
+                if (
+                    request.export_type is not None
+                    and record.exporttype != request.export_type
+                ):
+                    continue
+                if request.only_failures:
+                    has_error = (
+                        isinstance(record.lasterror, str)
+                        and bool(record.lasterror.strip())
+                    )
+                    if not (
+                        record.status != 3
+                        or record.retrycount > 0
+                        or has_error
+                    ):
+                        continue
+                ws_records.append(record)
+        if request.source in ("all", "import_logs"):
+            for record in _DEMO_IMPORT_LOG_RECORDS:
+                if not start_time <= aware(record.time) < end_time:
+                    continue
+                if (
+                    request.handler_id is not None
+                    and record.importhandler != request.handler_id
+                ):
+                    continue
+                import_records.append(record)
+        if request.source in ("all", "export_logs"):
+            for record in _DEMO_EXPORT_LOG_RECORDS:
+                if not start_time <= aware(record.time) < end_time:
+                    continue
+                if (
+                    request.handler_id is not None
+                    and record.exporthandler != request.handler_id
+                ):
+                    continue
+                export_records.append(record)
+        truncated = any(
+            len(items) > request.max_rows
+            for items in (ws_summary, ws_records, import_records, export_records)
+        )
+        return {
+            "ws_summary": ws_summary[: request.max_rows],
+            "ws_records": ws_records[: request.max_rows],
+            "import_records": import_records[: request.max_rows],
+            "export_records": export_records[: request.max_rows],
+            "truncated": truncated,
+        }
+
+    def alarm_logs_available(self) -> bool:
+        return True
+
+    def device_alarm_errors(
+        self, request: DeviceAlarmErrorsRequest
+    ) -> dict[str, Any]:
+        if not isinstance(request, DeviceAlarmErrorsRequest):
+            raise ObservabilityQueryError(
+                "invalid_request",
+                "request must be a DeviceAlarmErrorsRequest",
+            )
+
+        def aware(value: datetime) -> datetime:
+            if value.tzinfo is None or value.utcoffset() is None:
+                return value.replace(tzinfo=PLANT_TIMEZONE)
+            return value.astimezone(PLANT_TIMEZONE)
+
+        start_time = aware(request.start)
+        end_time = aware(request.end)
+        alarms = []
+        devices = []
+        if request.source in ("all", "alarms"):
+            for record in _DEMO_ALARM_EVENT_RECORDS:
+                if not start_time <= aware(record.time) < end_time:
+                    continue
+                if request.only_active_alarms and not record.alarm_on:
+                    continue
+                if (
+                    request.alarm_id is not None
+                    and record.alarm_id != request.alarm_id
+                ):
+                    continue
+                alarms.append(record)
+        if request.source in ("all", "device_log"):
+            for record in _DEMO_DEVICE_LOG_RECORDS:
+                if not start_time <= aware(record.time) < end_time:
+                    continue
+                if (
+                    request.device_id is not None
+                    and record.device_id != request.device_id
+                ):
+                    continue
+                devices.append(record)
+        top_limit = min(max(request.max_rows * 4, request.max_rows + 1), 500)
+        truncated = len(alarms) > top_limit or len(devices) > top_limit
+        return {
+            "alarm_records": alarms[:top_limit],
+            "device_records": devices[:top_limit],
+            "truncated": truncated,
+        }
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

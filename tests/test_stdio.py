@@ -362,6 +362,109 @@ INNOVA_GRAPH_IMPACT_UNAVAILABLE = {
         "arguments": {"node_id": "table:dbo.proc_packs", "direction": "reverse"},
     },
 }
+REPORT_PIVOT_INSPECT_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 39,
+    "method": "tools/call",
+    "params": {
+        "name": "report_pivot_inspect",
+        "arguments": {"guiitem": 474},
+    },
+}
+REPORT_PIVOT_INSPECT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 40,
+    "method": "tools/call",
+    "params": {
+        "name": "report_pivot_inspect",
+        "arguments": {"guiitem": 474},
+    },
+}
+REPORT_SCRIPT_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 41,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+REPORT_SCRIPT_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 42,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+REPORT_SCRIPT_ERRORS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 43,
+    "method": "tools/call",
+    "params": {
+        "name": "innova_log_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+INTEGRATION_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 44,
+    "method": "tools/call",
+    "params": {
+        "name": "integration_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+INTEGRATION_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 45,
+    "method": "tools/call",
+    "params": {
+        "name": "integration_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+DEVICE_ALARM_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 46,
+    "method": "tools/call",
+    "params": {
+        "name": "device_alarm_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+DEVICE_ALARM_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 47,
+    "method": "tools/call",
+    "params": {
+        "name": "device_alarm_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+            "only_active_alarms": "yes",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -459,6 +562,10 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_DEVICE_ADDRESSES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
+    env.pop("INNOVA_SYSTEM_LOGS", None)
+    env.pop("INNOVA_INTEGRATION_LOGS", None)
+    env.pop("INNOVA_ALARM_LOGS", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
     graph_database = tmp_path / "demo-graph.sqlite"
@@ -500,6 +607,10 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "device_inventory",
             "device_status",
             "sap_packing_incidents",
+            "report_pivot_inspect",
+            "innova_log_errors",
+            "integration_errors",
+            "device_alarm_errors",
             "incident_memory_search",
             "incident_memory_record",
             "innova_graph_status",
@@ -760,6 +871,122 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert "never proves live" in impact["warning"].lower()
         assert "stale" in impact["stale_warning"].lower()
         assert not graph_database.exists()
+
+        _send(process, REPORT_PIVOT_INSPECT_DEMO)
+        pivot = json.loads(
+            _reply(process, 39)["result"]["content"][0]["text"]
+        )
+        assert pivot["guiitem"] == 474
+        assert pivot["demo"] is True
+        assert pivot["shared"] is False
+        assert pivot["sql"]["sql_detected"] is True
+        assert pivot["sql"]["source_revealed"] is False
+        assert "sql_text" not in pivot["sql"]
+        assert "totals_script_uses_display_text" in {
+            item["code"] for item in pivot["findings"]
+        }
+        assert "SELECT l.code" not in json.dumps(pivot)
+        assert "e.DisplayText = 0" not in json.dumps(pivot)
+
+        _send(process, REPORT_SCRIPT_ERRORS_DEMO)
+        script_errors = json.loads(
+            _reply(process, 41)["result"]["content"][0]["text"]
+        )
+        assert script_errors["status"] == "ok"
+        assert script_errors["demo"] is True
+        assert script_errors["event_count"] == 6
+        assert {
+            "pivot_script",
+            "ws_export",
+            "query",
+            "ui_criteria",
+            "ui_plugin",
+            "server_internal",
+        } <= set(script_errors["summary_by_category"])
+        assert any(
+            event["staging_record_id"] == 4821
+            for event in script_errors["events"]
+        )
+        assert any(
+            event["application_name"] == "WinUI 5.9.4.0"
+            for event in script_errors["events"]
+        )
+        assert "SENTINEL" not in json.dumps(script_errors)
+        assert "HOST01" not in json.dumps(script_errors)
+        assert "Failed executing operation set" not in json.dumps(
+            script_errors
+        )
+
+        _send(process, REPORT_SCRIPT_ERRORS_INVALID)
+        invalid_report = json.loads(
+            _reply(process, 42)["result"]["content"][0]["text"]
+        )
+        assert invalid_report["error"] == "invalid_datetime"
+        assert set(invalid_report) == {"error", "detail"}
+
+        _send(process, INTEGRATION_ERRORS_DEMO)
+        integration = json.loads(
+            _reply(process, 44)["result"]["content"][0]["text"]
+        )
+        assert integration["status"] == "ok"
+        assert integration["demo"] is True
+        assert integration["truncated"] is False
+        assert integration["ws_staging_summary"]
+        assert any(
+            event["error_code"] == "ws_http_server_error"
+            for event in integration["ws_events"]
+        )
+        assert {
+            event["error_code"] for event in integration["import_events"]
+        } == {"sap_program_or_inconsistency", "missing_required_element"}
+        assert any(
+            event.get("missing_element") == "pkweight"
+            for event in integration["import_events"]
+        )
+        assert {
+            event["error_code"] for event in integration["export_events"]
+        } == {"ws_export_handler_failed"}
+        assert "integration log evidence" in integration["warning"]
+        assert "SENTINEL" not in json.dumps(integration)
+        assert "http://sentinel.example" not in json.dumps(integration)
+        assert "Error de programa o inconsistencia" not in json.dumps(
+            integration
+        )
+
+        _send(process, INTEGRATION_ERRORS_INVALID)
+        invalid_integration = json.loads(
+            _reply(process, 45)["result"]["content"][0]["text"]
+        )
+        assert invalid_integration["error"] == "invalid_datetime"
+        assert set(invalid_integration) == {"error", "detail"}
+
+        _send(process, DEVICE_ALARM_ERRORS_DEMO)
+        alarms = json.loads(
+            _reply(process, 46)["result"]["content"][0]["text"]
+        )
+        assert alarms["status"] == "ok"
+        assert alarms["demo"] is True
+        assert alarms["truncated"] is False
+        assert alarms["alarm_rollups"][0]["flapping_detected"] is True
+        assert alarms["alarm_rollups"][0]["alarm_on_count"] >= 3
+        assert alarms["alarm_rollups"][0]["alarm_clear_count"] >= 3
+        assert "offline" in alarms["alarm_rollups"][0]["state_categories"]
+        assert (
+            "not_responding"
+            in alarms["alarm_rollups"][0]["state_categories"]
+        )
+        assert alarms["device_rollups"]
+        assert alarms["device_events"]
+        assert "alarm log evidence" in alarms["warning"]
+        assert "SENTINEL" not in json.dumps(alarms)
+        assert "printer not responding." not in json.dumps(alarms)
+
+        _send(process, DEVICE_ALARM_ERRORS_INVALID)
+        invalid_alarms = json.loads(
+            _reply(process, 47)["result"]["content"][0]["text"]
+        )
+        assert invalid_alarms["error"] == "invalid_only_active_alarms"
+        assert set(invalid_alarms) == {"error", "detail"}
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -772,6 +999,10 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_SAP_PACKING", None)
+    env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
+    env.pop("INNOVA_SYSTEM_LOGS", None)
+    env.pop("INNOVA_INTEGRATION_LOGS", None)
+    env.pop("INNOVA_ALARM_LOGS", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
     env.pop("INNOVA_GRAPH_DB", None)
@@ -903,6 +1134,53 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert impact["impacted_nodes"] == []
         assert impact["counts_by_kind"] == {}
         assert "table:dbo.proc_packs" not in json.dumps(impact)
+
+        _send(process, REPORT_PIVOT_INSPECT_UNAVAILABLE)
+        pivot = json.loads(
+            _reply(process, 40)["result"]["content"][0]["text"]
+        )
+        assert pivot["error"] == "catalog_unavailable"
+        assert "INNOVA_SERVER" in pivot["detail"]
+
+        _send(process, REPORT_SCRIPT_ERRORS_UNAVAILABLE)
+        script_errors = json.loads(
+            _reply(process, 43)["result"]["content"][0]["text"]
+        )
+        assert script_errors["status"] == "source_unavailable"
+        assert script_errors["demo"] is False
+        assert script_errors["event_count"] == 0
+        assert script_errors["events"] == []
+        assert script_errors["truncated"] is False
+        assert "SENTINEL" not in json.dumps(script_errors)
+        assert "HOST01" not in json.dumps(script_errors)
+
+        _send(process, INTEGRATION_ERRORS_DEMO)
+        integration = json.loads(
+            _reply(process, 44)["result"]["content"][0]["text"]
+        )
+        assert integration["status"] == "source_unavailable"
+        assert integration["demo"] is False
+        assert integration["ws_staging_summary"] == []
+        assert integration["ws_events"] == []
+        assert integration["import_events"] == []
+        assert integration["export_events"] == []
+        assert integration["truncated"] is False
+        assert "SENTINEL" not in json.dumps(integration)
+        assert "integration log evidence" in integration["warning"]
+
+        _send(process, DEVICE_ALARM_ERRORS_DEMO)
+        alarms = json.loads(
+            _reply(process, 46)["result"]["content"][0]["text"]
+        )
+        assert alarms["status"] == "source_unavailable"
+        assert alarms["demo"] is False
+        assert alarms["alarm_rollups"] == []
+        assert alarms["alarm_events"] == []
+        assert alarms["device_rollups"] == []
+        assert alarms["device_events"] == []
+        assert alarms["truncated"] is False
+        assert "SENTINEL" not in json.dumps(alarms)
+        assert "alarm log evidence" in alarms["warning"]
 
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []

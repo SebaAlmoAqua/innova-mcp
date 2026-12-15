@@ -1,0 +1,26 @@
+# S10 - PivotGrid Report Inspection & Generalized System Log Diagnostics | odd/tasks/pivot-report-diagnostics.md
+Locator: odd/tasks/pivot-report-diagnostics.md
+Goal: add read-only PivotGrid/StandardReport configuration diagnostics (`report_pivot_inspect`, tool #25) and generalized bounded Innova system error diagnostics over `dbo.base_log` (`innova_log_errors`, tool #26) using an `O(log N)` clustered-PK `id`-bound seek (avoiding full table scans) and structured PII/hostname-safe classification across all `base_log` error families (PivotGrid/IronPython scripts, WS export exceptions, query exceptions, missing criteria, assembly loader errors, server internal errors, scale scripting errors, and generic warnings/errors).
+Scope: local branch `feat/pivot-report-diagnostics` from `main` (`a064d43`, 1,277 tests, 24 MCP tools). No SQL Server writes, no GitHub push or persistent T3 Code MCP config changes until authorized. Follow-up slice S11 will cover `dbo.itgr_wsstaging`, `dbo.itgr_importlogs`, `dbo.itgr_exportlogs`, `dbo.base_devicelog`, and `dbo.base_alarmevents`.
+User TDD: behavioral RED, GREEN, REFACTOR via OpenCode Go DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`); parent verifies independently. Runner: `python -B -m pytest -q -p no:cacheprovider`. RDD disabled clone-local. Rollback: return to `main` (`a064d43`).
+
+- [x] M1 Live read-only schema & aggregate audit on `historico_magallanes`:
+  - Verified `guiitem` 474 & 499 XML anatomy (`GridColumns/PivotGridFieldSetup`, `ScriptSetup/{CellCalculation,TotalsCalculation}/{IsActive,Script}`, `YieldColumnCalculations`, escaped `XtraSerializer` `GridLayout` where omitted `Area` defaults to `FilterArea`).
+  - Verified indexes across all 6 error/log/staging tables (`base_log`, `itgr_wsstaging`, `itgr_importlogs`, `itgr_exportlogs`, `base_devicelog`, `base_alarmevents`): ALL have ONLY a clustered PK on `id` (zero index on `regtime`). Confirmed an `O(log N)` binary-search PK `id`-bound seek narrows `base_log` (`352k` rows) to a 1-day range in ~2s and queries in 146ms.
+  - Verified real 2026-12-15 `dbo.base_log` error families and `<HOST>-<AppName>/<instance> <version>` prefix in `base_log.application`.
+- [x] M2 Delegated TDD implementation (`opencode-go/deepseek-v4.1-flash`):
+  - RED observed (`ImportError: cannot import name 'SYSTEM_LOG_CATEGORIES' from 'innova_reader.pivot_diagnostics'`), then implemented `innova_reader/pivot_diagnostics.py`, `innova_reader/adapter.py` (`find_regtime_id_bounds`, `system_log_errors_available`, `system_log_errors`), `innova_reader/demo.py`, `innova_reader/server.py` (tools #25 `report_pivot_inspect`, #26 `innova_log_errors`), `README.md`, and tests (`tests/test_pivot_diagnostics.py`, `tests/test_server.py`, `tests/test_stdio.py`).
+  - Delegate GREEN: `1379 passed, 1 warning in 27.38s`, `git diff --check` clean.
+- [x] M3 Independent parent verification, TDD audit fixes & live replay on `historico_magallanes`:
+  - Parent code audit caught 2 edge cases: multi-hyphen hostnames without `/` in `sanitize_application_name` (`split` -> `rsplit`) and generic `ScriptingError` messages from non-scale `obj` classes; added 2 TDD regression tests -> RED (`2 failed, 71 passed`) -> fixed -> full suite GREEN (`1381 passed, 1 warning in 38.17s`), `git diff --check` clean, hygiene scan clean.
+  - Live read-only replay against `historico_magallanes`:
+    - `report_pivot_inspect(474, include_source=False)`: detected `Item8` (`fieldPesoPremium`) and `Item9` (`Peso Premium`) in default `FilterArea` (`area_explicit=False`), 2 `grid_columns`, 8 SQL tables, zero `sql_text`/`script_text`.
+    - `report_pivot_inspect(499, include_source=False)` and `(include_source=True, reveal_source=True)`: detected 4 `grid_columns`, active `CellCalculation` (384 chars) & `TotalsCalculation` (369 chars) with SHA-256 hashes; source text revealed ONLY with explicit opt-in.
+    - `innova_log_errors` on `2026-12-15T08:00:00-03:00..20:00:00-03:00` (`INNOVA_SYSTEM_LOGS=1`): classified `pivot_totals_missing_display_text` (rows `493735`/`493736`), `ws_export_web_exception` (row `493800`, `staging_record_id=6623441`), `query_execution_exception` (row `493734`, `System.Data.SqlClient.SqlException`), `server_internal_error` (row `493798`), `ui_missing_criteria`, and `ui_assembly_loader_exception`; stripped workstation hostname prefixes (`WinUI 5.9.4.0`, `WsExportHandlerApplication 1.0`); zero raw message/stack/PII/hostname leaks.
+
+Key safety constraints:
+- `report_pivot_inspect`: never returns SQL or IronPython script text unless BOTH `include_source=True` AND local env `INNOVA_REPORT_REVEAL_SOURCE=1` are set; always rejects DTD/ENTITY XML.
+- `innova_log_errors`: outside `--demo` requires `INNOVA_SYSTEM_LOGS=1` (otherwise returns `source_unavailable`, `demo: false`, no demo fallback); NEVER selects or returns `computer`, `username`, raw `message`, raw `info` stack traces, or workstation hostnames (strips `<HOST>-` prefix from `application`); uses `O(log N)` PK `id`-bound seek.
+
+Route: live schema & aggregate audit -> delegated multi-file TDD writer (`opencode-go/deepseek-v4.1-flash`) -> independent parent verification, TDD fixes & live replay -> local commit on `feat/pivot-report-diagnostics`.
+Status: DONE locally (ready for S11 stack or push upon user authorization).

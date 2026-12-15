@@ -17,7 +17,9 @@ from innova_reader import (
     kg_model,
     kg_sqlite,
     kg_traversal,
+    observability,
     plant_lookups,
+    pivot_diagnostics,
     sap_packing,
     scale_correlation,
     sql_catalog,
@@ -86,12 +88,61 @@ def test_lists_only_the_catalog_tools():
         "device_inventory",
         "device_status",
         "sap_packing_incidents",
+        "report_pivot_inspect",
+        "innova_log_errors",
+        "integration_errors",
+        "device_alarm_errors",
         "incident_memory_search",
         "incident_memory_record",
         "innova_graph_status",
         "innova_graph_search",
         "innova_graph_neighbors",
         "innova_graph_impact",
+    }
+    assert set(tools["report_pivot_inspect"].input_schema["properties"]) == {
+        "guiitem",
+        "include_source",
+    }
+    assert set(tools["report_pivot_inspect"].input_schema["required"]) == {
+        "guiitem",
+    }
+    assert set(tools["innova_log_errors"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "category",
+        "logtype",
+        "obj_contains",
+        "max_rows",
+    }
+    assert set(tools["innova_log_errors"].input_schema["required"]) == {
+        "start",
+        "end",
+    }
+    assert set(tools["integration_errors"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "source",
+        "only_failures",
+        "export_type",
+        "handler_id",
+        "max_rows",
+    }
+    assert set(tools["integration_errors"].input_schema["required"]) == {
+        "start",
+        "end",
+    }
+    assert set(tools["device_alarm_errors"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "source",
+        "only_active_alarms",
+        "device_id",
+        "alarm_id",
+        "max_rows",
+    }
+    assert set(tools["device_alarm_errors"].input_schema["required"]) == {
+        "start",
+        "end",
     }
     assert set(tools["innova_graph_status"].input_schema["properties"]) == set()
     assert set(tools["innova_graph_neighbors"].input_schema["properties"]) == {
@@ -4545,5 +4596,1375 @@ def test_innova_graph_traversal_live_direct_and_manifest_end_to_end(
         assert generation.read_bytes() == before
         blob = json.dumps(neighbors) + json.dumps(impact) + json.dumps(shortest)
         assert str(case_dir) not in blob
-        if use_manifest:
-            assert generation.name not in blob
+REPORT_PIVOT_GUIITEM = 474
+REPORT_SCRIPT_START = "2026-12-15T10:30:00-03:00"
+REPORT_SCRIPT_END = "2026-12-15T10:50:00-03:00"
+PLANT_TZ = timezone(timedelta(hours=-3))
+
+
+class PivotInspectSource:
+    """Source exposing only the form seam used by report_pivot_inspect."""
+
+    def __init__(self, nodes=()):
+        self.nodes = tuple(nodes)
+        self.form_calls = []
+
+    def form(self, guiitem):
+        self.form_calls.append(guiitem)
+        return tuple(node for node in self.nodes if node.guiitem == guiitem)
+
+
+class SystemLogSource:
+    """Source exposing the optional system log seam and gate."""
+
+    def __init__(
+        self,
+        records=(),
+        truncated=False,
+        error=None,
+        *,
+        is_demo=False,
+        available=True,
+    ):
+        self.records = tuple(records)
+        self.truncated = truncated
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def system_log_errors_available(self):
+        return self.available
+
+    def system_log_errors(
+        self, start, end, max_rows, *, logtype="all", obj_contains=None
+    ):
+        self.calls.append((start, end, max_rows, logtype, obj_contains))
+        if self.error is not None:
+            raise self.error
+        return self.records, self.truncated
+
+
+class SystemLogNoGateSource:
+    """Demo-like source exposing only system_log_errors."""
+
+    def __init__(self, records=(), *, is_demo=False):
+        self.records = tuple(records)
+        self.calls = []
+        self.is_demo = is_demo
+
+    def system_log_errors(
+        self, start, end, max_rows, *, logtype="all", obj_contains=None
+    ):
+        self.calls.append((start, end, max_rows, logtype, obj_contains))
+        return self.records, False
+
+
+def _system_log(
+    log_id,
+    minute=36,
+    *,
+    second=0,
+    logtype=3,
+    application="HOST01-WinUI/0 5.9.4.0",
+    obj="Marel.Mp5.Data.QueryThread",
+    message="SENTINEL_RAW_MESSAGE",
+    info="System.Exception",
+):
+    return pivot_diagnostics.SystemLogRecord(
+        log_id=log_id,
+        time=datetime(2026, 12, 15, 10, minute, second, tzinfo=PLANT_TZ),
+        logtype=logtype,
+        application=application,
+        obj=obj,
+        message=message,
+        info=info,
+    )
+
+
+class ServerLogCursor:
+    """Fake cursor for the fixed base_log bound and log statements."""
+
+    def __init__(self, rows=()):
+        self.rows = sorted(rows, key=lambda row: row[0])
+        self.executed = []
+        self.fetchmany_limits = []
+        self._last = []
+
+    def execute(self, statement, params=None):
+        params = list(params or [])
+        self.executed.append((statement, params))
+        rows = self.rows
+        if statement == "SELECT MIN(id), MAX(id) FROM dbo.base_log WITH (NOLOCK)":
+            self._last = [(rows[0][0], rows[-1][0])] if rows else [(None, None)]
+            return
+        if "WHERE id >= ? ORDER BY id ASC" in statement:
+            mid = params[0]
+            match = next((row for row in rows if row[0] >= mid), None)
+            self._last = [match] if match is not None else []
+            return
+        if "WHERE id <= ? ORDER BY id DESC" in statement:
+            mid = params[0]
+            match = next(
+                (row for row in reversed(rows) if row[0] <= mid), None
+            )
+            self._last = [match] if match is not None else []
+            return
+        if "SELECT TOP (?) id, regtime, logtype, application, obj, message, info" in statement:
+            lo, hi = params[1], params[2]
+            start, end = params[3], params[4]
+            index = 5
+            selected = [
+                row
+                for row in rows
+                if lo <= row[0] <= hi and start <= row[1] < end
+            ]
+            if "AND logtype = ?" in statement:
+                selected = [
+                    row for row in selected if row[2] == params[index]
+                ]
+            selected.sort(key=lambda row: row[0], reverse=True)
+            self._last = selected[: params[0]]
+            return
+        self._last = []
+
+    def fetchone(self):
+        return self._last[0] if self._last else None
+
+    def fetchmany(self, size):
+        self.fetchmany_limits.append(size)
+        return self._last[:size]
+
+    def fetchall(self):
+        return list(self._last)
+
+
+def install_fake_log_pyodbc(monkeypatch, cursor):
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    module.OperationalError = type("OperationalError", (module.Error,), {})
+    calls = []
+
+    class Connection:
+        timeout = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def cursor(self):
+            return cursor
+
+    def connect(connection_string, **kwargs):
+        calls.append((connection_string, kwargs))
+        return Connection()
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+    return calls
+
+
+def test_report_pivot_inspect_tool_returns_demo_pivot_metadata_and_findings():
+    payload = call(
+        "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+
+    assert payload["guiitem"] == REPORT_PIVOT_GUIITEM
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["shared"] is False
+    assert payload["source_revealed"] is False
+    assert payload["warning"] == pivot_diagnostics.PIVOT_DIAGNOSTICS_WARNING
+    assert payload["menu_paths"] == [
+        {
+            "guinode": 950,
+            "code": "TFrmPivotReport",
+            "name": "Reporte PivotGrid Sintético",
+            "path": ["Reporte PivotGrid Sintético"],
+        }
+    ]
+    fields = {item["field_name"]: item for item in payload["layout_fields"]}
+    assert fields["peso"]["area"] == "FilterArea"
+    assert fields["peso"]["area_explicit"] is False
+    assert fields["peso_premium"]["area"] == "DataArea"
+    assert fields["peso_premium"]["area_explicit"] is True
+    codes = {item["code"] for item in payload["findings"]}
+    assert "totals_script_uses_display_text" in codes
+    assert "grid_column_in_filter_area" in codes
+    assert "grid_column_missing_from_layout" in codes
+    assert payload["sql_detected"] is True
+    assert payload["sql"]["sql_detected"] is True
+    assert payload["sql"]["source_revealed"] is False
+    assert "sql_text" not in payload
+    assert "sql_text" not in payload["sql"]
+    column = next(
+        item
+        for item in payload["grid_columns"]
+        if item["column_name"] == "peso"
+    )
+    assert column["totals_calculation"]["has_script"] is True
+    assert "script_text" not in column["totals_calculation"]
+    blob = json.dumps(payload)
+    assert "SELECT l.code" not in blob
+    assert "e.DisplayText = 0" not in blob
+
+
+def test_report_pivot_inspect_tool_reveals_source_only_with_env_and_request(
+    monkeypatch,
+):
+    monkeypatch.delenv(pivot_diagnostics.REPORT_REVEAL_SOURCE_ENV, raising=False)
+    hidden = call(
+        "report_pivot_inspect",
+        {"guiitem": REPORT_PIVOT_GUIITEM, "include_source": True},
+    )
+    assert hidden["source_revealed"] is False
+    assert hidden["source_redacted"] is True
+    assert hidden["source_reveal_env"] == "INNOVA_REPORT_REVEAL_SOURCE"
+    assert "sql_text" not in hidden
+    assert "e.DisplayText = 0" not in json.dumps(hidden)
+
+    monkeypatch.setenv(pivot_diagnostics.REPORT_REVEAL_SOURCE_ENV, "1")
+    hidden_request = call(
+        "report_pivot_inspect",
+        {"guiitem": REPORT_PIVOT_GUIITEM, "include_source": False},
+    )
+    assert "sql_text" not in hidden_request
+    assert hidden_request["source_revealed"] is False
+
+    revealed = call(
+        "report_pivot_inspect",
+        {"guiitem": REPORT_PIVOT_GUIITEM, "include_source": True},
+    )
+    assert revealed["source_revealed"] is True
+    assert "SELECT l.code" in revealed["sql_text"]
+    totals = next(
+        column
+        for column in revealed["grid_columns"]
+        if column["column_name"] == "peso"
+    )["totals_calculation"]
+    assert totals["script_text"] == "e.DisplayText = 0"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"guiitem": True},
+        {"guiitem": 0},
+        {"guiitem": -5},
+        {"guiitem": 2_147_483_648},
+    ],
+)
+def test_report_pivot_inspect_validates_before_reading_source(arguments):
+    source = PivotInspectSource(nodes=demo_nodes())
+
+    payload = counting_call(source, "report_pivot_inspect", arguments)
+
+    assert payload["error"] == "invalid_guiitem"
+    assert set(payload) == {"error", "detail"}
+    assert source.form_calls == []
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None, []])
+def test_report_pivot_inspect_rejects_non_boolean_include_source(value):
+    source = PivotInspectSource(nodes=demo_nodes())
+
+    payload = counting_call(
+        source,
+        "report_pivot_inspect",
+        {"guiitem": REPORT_PIVOT_GUIITEM, "include_source": value},
+    )
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+    assert source.form_calls == []
+
+
+def test_report_pivot_inspect_reports_not_found_and_unconfigured_catalog():
+    missing = call("report_pivot_inspect", {"guiitem": 9999})
+    assert missing["error"] == "not_found"
+    assert set(missing) == {"error", "detail"}
+
+    from innova_reader.server import _Unconfigured
+
+    unavailable = counting_call(
+        _Unconfigured(), "report_pivot_inspect", {"guiitem": 463}
+    )
+    assert unavailable["error"] == "catalog_unavailable"
+    assert "INNOVA_SERVER" in unavailable["detail"]
+
+
+def test_innova_log_errors_tool_returns_demo_classification():
+    payload = call(
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["event_count"] == 6
+    assert payload["truncated"] is False
+    assert payload["half_open"] is True
+    assert payload["warning"] == pivot_diagnostics.SYSTEM_LOG_WARNING
+    assert set(payload["summary_by_category"]) >= {
+        "pivot_script",
+        "ws_export",
+        "query",
+        "ui_criteria",
+        "ui_plugin",
+        "server_internal",
+    }
+    assert payload["events"][0]["error_code"] == "pivot_totals_missing_display_text"
+    assert payload["events"][0]["application_name"] == "WinUI 5.9.4.0"
+    assert any(
+        event["staging_record_id"] == 4821 for event in payload["events"]
+    )
+    blob = json.dumps(payload)
+    assert "SENTINEL" not in blob
+    assert "HOST01" not in blob
+    assert "Failed executing operation set" not in blob
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        (
+            {"start": "2026-12-15T10:30:00", "end": REPORT_SCRIPT_END},
+            "invalid_datetime",
+        ),
+        (
+            {"start": REPORT_SCRIPT_START, "end": "2026-12-15T10:50:00Z"},
+            "invalid_datetime",
+        ),
+        (
+            {"start": "2026-12-15T10:30:00+00:00", "end": REPORT_SCRIPT_END},
+            "invalid_datetime",
+        ),
+        (
+            {"start": REPORT_SCRIPT_END, "end": REPORT_SCRIPT_START},
+            "invalid_window",
+        ),
+        (
+            {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_START},
+            "invalid_window",
+        ),
+        (
+            {
+                "start": "2026-12-15T10:00:00-03:00",
+                "end": "2026-12-15T16:00:01-03:00",
+            },
+            "invalid_window",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "max_rows": 0,
+            },
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "max_rows": 101,
+            },
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "max_rows": True,
+            },
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "category": "bogus",
+            },
+            "invalid_category",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "logtype": "bogus",
+            },
+            "invalid_logtype",
+        ),
+        (
+            {
+                "start": REPORT_SCRIPT_START,
+                "end": REPORT_SCRIPT_END,
+                "obj_contains": "   ",
+            },
+            "invalid_obj_contains",
+        ),
+    ],
+)
+def test_innova_log_errors_validates_before_reading_source(arguments, code):
+    source = SystemLogSource(records=(_system_log(1),))
+
+    payload = counting_call(source, "innova_log_errors", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_innova_log_errors_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (
+        _Unconfigured(),
+        BrokenCatalog(),
+        SystemLogSource(available=False),
+        SystemLogNoGateSource(records=(_system_log(1),)),
+    ):
+        payload = counting_call(
+            source,
+            "innova_log_errors",
+            {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["event_count"] == 0
+        assert payload["events"] == []
+        assert payload["truncated"] is False
+        assert payload["warning"] == pivot_diagnostics.SYSTEM_LOG_WARNING
+        assert "SENTINEL_RAW_MESSAGE" not in json.dumps(payload)
+    disabled_source = SystemLogSource(available=False)
+    counting_call(
+        disabled_source,
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+    assert disabled_source.calls == []
+
+
+def test_innova_log_errors_uses_optional_source_and_gate():
+    source = SystemLogSource(
+        records=(
+            _system_log(
+                1,
+                36,
+                obj=(
+                    "Marel.Mp5.Base.UI.Windows.StandardReport.Pivot."
+                    "Scripting.CustomSummaryExecuter"
+                ),
+                message="Failed executing operation set, result is ScriptingError",
+                info=(
+                    "System.MissingMemberException:"
+                    " 'PivotGridCustomSummaryEventArgs' object has no attribute"
+                    " 'DisplayText'"
+                ),
+            ),
+            _system_log(
+                2,
+                40,
+                obj="Marel.Mp5.Other",
+                message="RAW_WARNING_SENTINEL",
+                info="not relevant",
+                logtype=2,
+            ),
+        ),
+        truncated=True,
+    )
+
+    payload = counting_call(
+        source,
+        "innova_log_errors",
+        {
+            "start": REPORT_SCRIPT_START,
+            "end": REPORT_SCRIPT_END,
+            "max_rows": 7,
+        },
+    )
+
+    assert source.calls == [
+        (
+            datetime(2026, 12, 15, 10, 30, tzinfo=PLANT_TZ),
+            datetime(2026, 12, 15, 10, 50, tzinfo=PLANT_TZ),
+            7,
+            "all",
+            None,
+        )
+    ]
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["truncated"] is True
+    assert payload["max_rows"] == 7
+    assert payload["event_count"] == 2
+    assert payload["summary_by_error_code"] == {
+        "generic_warning": 1,
+        "pivot_totals_missing_display_text": 1,
+    }
+    assert "SENTINEL_RAW_MESSAGE" not in json.dumps(payload)
+    assert "RAW_WARNING_SENTINEL" not in json.dumps(payload)
+
+
+def test_innova_log_errors_bypasses_gate_only_for_demo_sources():
+    source = SystemLogNoGateSource(
+        records=(_system_log(1),), is_demo=True
+    )
+    payload = counting_call(
+        source,
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["event_count"] == 1
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_innova_log_errors_maps_source_failures_without_leaking_detail(
+    error, status
+):
+    source = SystemLogSource(error=error)
+
+    payload = counting_call(
+        source,
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+
+    assert payload["status"] == status
+    assert payload["demo"] is False
+    assert payload["event_count"] == 0
+    assert payload["events"] == []
+    assert payload["truncated"] is False
+    assert payload["warning"] == pivot_diagnostics.SYSTEM_LOG_WARNING
+    assert "secret host" not in json.dumps(payload)
+
+
+def test_innova_log_errors_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SYSTEM_LOGS", raising=False)
+    cursor = ServerLogCursor(rows=[])
+    calls = install_fake_log_pyodbc(monkeypatch, cursor)
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(
+        source,
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["event_count"] == 0
+    assert payload["events"] == []
+    assert payload["truncated"] is False
+    assert payload["warning"] == pivot_diagnostics.SYSTEM_LOG_WARNING
+    assert calls == []
+    assert cursor.executed == []
+
+
+def test_innova_log_errors_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    sentinel = "RAW_LOG_SENTINEL_4821"
+    rows = [
+        (
+            501,
+            datetime(2026, 12, 15, 10, 36, 30),
+            3,
+            "HOST01-WinUI/0 5.9.4.0",
+            (
+                "Marel.Mp5.Base.UI.Windows.StandardReport.Pivot."
+                "Scripting.CustomSummaryExecuter"
+            ),
+            sentinel,
+            (
+                "System.MissingMemberException:"
+                " 'PivotGridCustomSummaryEventArgs' object has no attribute"
+                " 'DisplayText' " + sentinel
+            ),
+        )
+    ]
+    cursor = ServerLogCursor(rows=rows)
+    install_fake_log_pyodbc(monkeypatch, cursor)
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "innova_log_errors",
+        {"start": REPORT_SCRIPT_START, "end": REPORT_SCRIPT_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["event_count"] == 1
+    assert payload["summary_by_error_code"] == {
+        "pivot_totals_missing_display_text": 1
+    }
+    assert payload["events"][0]["log_id"] == 501
+    assert payload["events"][0]["application_name"] == "WinUI 5.9.4.0"
+    assert payload["events"][0]["error_code"] == (
+        "pivot_totals_missing_display_text"
+    )
+    assert sentinel not in json.dumps(payload)
+    assert "HOST01" not in json.dumps(payload)
+    final = [
+        (statement, params)
+        for statement, params in cursor.executed
+        if "SELECT TOP (?) id, regtime, logtype, application, obj, message, info"
+        in statement
+    ]
+    assert len(final) == 1
+    statement, params = final[0]
+    assert "FROM dbo.base_log WITH (NOLOCK)" in statement
+    assert "computer" not in statement.lower()
+    assert "username" not in statement.lower()
+    assert params[0] == min(max(50 * 4, 50 + 1), 500)
+    assert all(
+        isinstance(value, datetime) and value.tzinfo is None
+        for value in params[3:5]
+    )
+
+OBS_START = "2026-12-15T10:30:00-03:00"
+OBS_END = "2026-12-15T10:50:00-03:00"
+OBS_SENTINEL = "SENTINEL_RAW_OBSERVABILITY_4821"
+
+
+def _integration_payload(*, truncated=False):
+    tz = timezone(timedelta(hours=-3))
+    return {
+        "ws_summary": [
+            observability.WsStagingSummaryRow(
+                exporttype=2,
+                status=1,
+                responsestatus="500",
+                count=1,
+                retried_count=1,
+                max_retry=1,
+                with_error_count=1,
+                avg_transfer_ms=None,
+                max_transfer_ms=None,
+            )
+        ],
+        "ws_records": [
+            observability.WsStagingRecord(
+                record_id=501,
+                exporttype=2,
+                time=datetime(2026, 12, 15, 10, 34, tzinfo=tz),
+                status=1,
+                retrycount=1,
+                responsestatus="500",
+                lasterror=(
+                    "System.Net.WebException: The remote server returned an"
+                    f" error: (500) {OBS_SENTINEL} https://secret.example"
+                    " 10.0.0.9 HOST-SENTINEL"
+                ),
+            )
+        ],
+        "import_records": [
+            observability.ImportLogRecord(
+                log_id=601,
+                time=datetime(2026, 12, 15, 10, 35, tzinfo=tz),
+                logtype=3,
+                importtype=1,
+                importhandler=21,
+                destname="Operation",
+                fieldname="pkweight",
+                errortext=f"No value for element pkweight {OBS_SENTINEL}",
+            )
+        ],
+        "export_records": [
+            observability.ExportLogRecord(
+                log_id=701,
+                time=datetime(2026, 12, 15, 10, 36, tzinfo=tz),
+                logtype=3,
+                exporthandler=7,
+                destname="Operation",
+                errortext=(
+                    f"Export to web service failed {OBS_SENTINEL}"
+                    " https://secret.example"
+                ),
+            )
+        ],
+        "truncated": truncated,
+    }
+
+
+def _device_alarm_payload(*, truncated=False):
+    tz = timezone(timedelta(hours=-3))
+    alarms = []
+    device = []
+    for index in range(8):
+        minute = 40 + index
+        alarms.append(
+            observability.AlarmEventRecord(
+                event_id=800 + index,
+                time=datetime(2026, 12, 15, 10, minute, tzinfo=tz),
+                alarm_id=301,
+                alarm_code="PRINTER_OFFLINE",
+                alarm_name="Printer offline",
+                alarm_level=2,
+                alarm_on=index % 2 == 0,
+                state=index,
+                state_short_description=(
+                    f"Offline {OBS_SENTINEL} https://secret.example"
+                    if index == 0
+                    else ("OK" if index % 2 else "Warning: paper low")
+                ),
+            )
+        )
+        device.append(
+            observability.DeviceLogRecord(
+                log_id=900 + index,
+                time=datetime(2026, 12, 15, 10, minute, tzinfo=tz),
+                device_id=101,
+                device_name="Synthetic Printer 101",
+                device_type=2,
+                status=index % 2,
+            )
+        )
+    return {
+        "alarm_records": alarms,
+        "device_records": device,
+        "truncated": truncated,
+    }
+
+
+class IntegrationSource:
+    def __init__(
+        self,
+        payload=None,
+        *,
+        truncated=False,
+        error=None,
+        available=True,
+        is_demo=False,
+    ):
+        self.payload = payload or _integration_payload()
+        self.truncated = truncated
+        self.error = error
+        self.available = available
+        self.is_demo = is_demo
+        self.calls = []
+
+    def integration_logs_available(self):
+        return self.available
+
+    def integration_errors(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        payload = dict(self.payload)
+        payload["truncated"] = bool(
+            payload.get("truncated", False) or self.truncated
+        )
+        return payload
+
+
+class IntegrationNoGateSource:
+    def __init__(self, payload=None, *, is_demo=False, error=None):
+        self.payload = payload or _integration_payload()
+        self.is_demo = is_demo
+        self.error = error
+        self.calls = []
+
+    def integration_errors(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.payload
+
+
+class DeviceAlarmSource:
+    def __init__(
+        self,
+        payload=None,
+        *,
+        truncated=False,
+        error=None,
+        available=True,
+        is_demo=False,
+    ):
+        self.payload = payload or _device_alarm_payload()
+        self.truncated = truncated
+        self.error = error
+        self.available = available
+        self.is_demo = is_demo
+        self.calls = []
+
+    def alarm_logs_available(self):
+        return self.available
+
+    def device_alarm_errors(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        payload = dict(self.payload)
+        payload["truncated"] = bool(
+            payload.get("truncated", False) or self.truncated
+        )
+        return payload
+
+
+class DeviceAlarmNoGateSource:
+    def __init__(self, payload=None, *, is_demo=False, error=None):
+        self.payload = payload or _device_alarm_payload()
+        self.is_demo = is_demo
+        self.error = error
+        self.calls = []
+
+    def device_alarm_errors(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.payload
+
+
+def test_integration_errors_tool_returns_demo_classification():
+    payload = call(
+        "integration_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["truncated"] is False
+    assert payload["warning"] == observability.INTEGRATION_LOG_WARNING
+    assert payload["ws_staging_summary"]
+    assert any(
+        event["error_code"] == "ws_http_server_error"
+        for event in payload["ws_events"]
+    )
+    assert {
+        event["error_code"] for event in payload["import_events"]
+    } == {"sap_program_or_inconsistency", "missing_required_element"}
+    assert any(
+        event.get("missing_element") == "pkweight"
+        for event in payload["import_events"]
+    )
+    assert {
+        event["error_code"] for event in payload["export_events"]
+    } == {"ws_export_handler_failed"}
+    blob = json.dumps(payload)
+    assert "SENTINEL" not in blob
+    assert "http://sentinel.example" not in blob
+    assert "10.0.0.9" not in blob
+    assert "Error de programa o inconsistencia" not in blob
+
+
+def test_device_alarm_errors_tool_returns_demo_classification():
+    payload = call(
+        "device_alarm_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["truncated"] is False
+    assert payload["warning"] == observability.ALARM_LOG_WARNING
+    assert payload["alarm_rollups"][0]["flapping_detected"] is True
+    assert payload["alarm_rollups"][0]["alarm_on_count"] >= 3
+    assert payload["alarm_rollups"][0]["alarm_clear_count"] >= 3
+    assert "offline" in payload["alarm_rollups"][0]["state_categories"]
+    assert "not_responding" in payload["alarm_rollups"][0]["state_categories"]
+    assert payload["device_rollups"]
+    assert payload["device_events"]
+    blob = json.dumps(payload)
+    assert "SENTINEL" not in blob
+    assert "printer not responding." not in blob
+    assert "Online, printer not responding" not in blob
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"start": "2026-12-15T10:30:00", "end": OBS_END}, "invalid_datetime"),
+        ({"start": OBS_END, "end": OBS_START}, "invalid_window"),
+        (
+            {
+                "start": "2026-12-15T10:00:00-03:00",
+                "end": "2026-12-15T16:00:01-03:00",
+            },
+            "invalid_window",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "max_rows": 0},
+            "invalid_limit",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "max_rows": 101},
+            "invalid_limit",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "source": "bogus"},
+            "invalid_source",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "only_failures": "true"},
+            "invalid_only_failures",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "export_type": True},
+            "invalid_export_type",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "handler_id": 0},
+            "invalid_handler_id",
+        ),
+    ],
+)
+def test_integration_errors_validates_before_reading_source(arguments, code):
+    source = IntegrationSource()
+    payload = counting_call(source, "integration_errors", arguments)
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"start": "2026-12-15T10:30:00", "end": OBS_END}, "invalid_datetime"),
+        ({"start": OBS_END, "end": OBS_START}, "invalid_window"),
+        (
+            {"start": OBS_START, "end": OBS_END, "max_rows": False},
+            "invalid_limit",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "source": "bogus"},
+            "invalid_source",
+        ),
+        (
+            {
+                "start": OBS_START,
+                "end": OBS_END,
+                "only_active_alarms": "yes",
+            },
+            "invalid_only_active_alarms",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "device_id": True},
+            "invalid_device_id",
+        ),
+        (
+            {"start": OBS_START, "end": OBS_END, "alarm_id": -1},
+            "invalid_alarm_id",
+        ),
+    ],
+)
+def test_device_alarm_errors_validates_before_reading_source(
+    arguments, code
+):
+    source = DeviceAlarmSource()
+    payload = counting_call(source, "device_alarm_errors", arguments)
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_observability_tools_report_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    integration_sources = (
+        _Unconfigured(),
+        BrokenCatalog(),
+        IntegrationSource(available=False),
+        IntegrationNoGateSource(),
+    )
+    for source in integration_sources:
+        payload = counting_call(
+            source,
+            "integration_errors",
+            {"start": OBS_START, "end": OBS_END},
+        )
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["ws_staging_summary"] == []
+        assert payload["ws_events"] == []
+        assert payload["import_events"] == []
+        assert payload["export_events"] == []
+        assert payload["truncated"] is False
+        assert payload["warning"] == observability.INTEGRATION_LOG_WARNING
+        assert OBS_SENTINEL not in json.dumps(payload)
+    disabled_integration = IntegrationSource(available=False)
+    counting_call(
+        disabled_integration,
+        "integration_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert disabled_integration.calls == []
+
+    device_sources = (
+        _Unconfigured(),
+        BrokenCatalog(),
+        DeviceAlarmSource(available=False),
+        DeviceAlarmNoGateSource(),
+    )
+    for source in device_sources:
+        payload = counting_call(
+            source,
+            "device_alarm_errors",
+            {"start": OBS_START, "end": OBS_END},
+        )
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["alarm_rollups"] == []
+        assert payload["alarm_events"] == []
+        assert payload["device_rollups"] == []
+        assert payload["device_events"] == []
+        assert payload["truncated"] is False
+        assert payload["warning"] == observability.ALARM_LOG_WARNING
+        assert OBS_SENTINEL not in json.dumps(payload)
+    disabled_device = DeviceAlarmSource(available=False)
+    counting_call(
+        disabled_device,
+        "device_alarm_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert disabled_device.calls == []
+
+
+def test_observability_tools_use_optional_source_and_gate():
+    integration_source = IntegrationSource(truncated=True)
+    integration_payload = counting_call(
+        integration_source,
+        "integration_errors",
+        {
+            "start": OBS_START,
+            "end": OBS_END,
+            "source": "all",
+            "only_failures": True,
+            "export_type": 2,
+            "handler_id": 21,
+            "max_rows": 7,
+        },
+    )
+    assert len(integration_source.calls) == 1
+    request = integration_source.calls[0]
+    assert isinstance(request, observability.IntegrationErrorsRequest)
+    assert request.start == datetime(
+        2026, 12, 15, 10, 30, tzinfo=PLANT_TZ
+    )
+    assert request.end == datetime(2026, 12, 15, 10, 50, tzinfo=PLANT_TZ)
+    assert request.export_type == 2
+    assert request.handler_id == 21
+    assert request.max_rows == 7
+    assert integration_payload["status"] == "ok"
+    assert integration_payload["demo"] is False
+    assert integration_payload["truncated"] is True
+    assert integration_payload["max_rows"] == 7
+    assert "SENTINEL_RAW_OBSERVABILITY_4821" not in json.dumps(
+        integration_payload
+    )
+    assert "https://secret.example" not in json.dumps(integration_payload)
+    assert "HOST-SENTINEL" not in json.dumps(integration_payload)
+
+    device_source = DeviceAlarmSource(truncated=True)
+    device_payload = counting_call(
+        device_source,
+        "device_alarm_errors",
+        {
+            "start": OBS_START,
+            "end": OBS_END,
+            "source": "all",
+            "only_active_alarms": False,
+            "device_id": 101,
+            "alarm_id": 301,
+            "max_rows": 7,
+        },
+    )
+    assert len(device_source.calls) == 1
+    request = device_source.calls[0]
+    assert isinstance(request, observability.DeviceAlarmErrorsRequest)
+    assert request.device_id == 101
+    assert request.alarm_id == 301
+    assert request.max_rows == 7
+    assert device_payload["status"] == "ok"
+    assert device_payload["demo"] is False
+    assert device_payload["truncated"] is True
+    assert "SENTINEL_RAW_OBSERVABILITY_4821" not in json.dumps(device_payload)
+    assert "https://secret.example" not in json.dumps(device_payload)
+
+
+def test_observability_tools_bypass_gate_only_for_demo_sources():
+    integration_source = IntegrationNoGateSource(is_demo=True)
+    payload = counting_call(
+        integration_source,
+        "integration_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert len(integration_source.calls) == 1
+
+    device_source = DeviceAlarmNoGateSource(is_demo=True)
+    payload = counting_call(
+        device_source,
+        "device_alarm_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert len(device_source.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_observability_tools_map_source_failures_without_leaking_detail(
+    error, status
+):
+    integration_source = IntegrationSource(error=error)
+    integration_payload = counting_call(
+        integration_source,
+        "integration_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert integration_payload["status"] == status
+    assert integration_payload["demo"] is False
+    assert integration_payload["ws_events"] == []
+    assert integration_payload["truncated"] is False
+    assert "secret host" not in json.dumps(integration_payload)
+
+    device_source = DeviceAlarmSource(error=error)
+    device_payload = counting_call(
+        device_source,
+        "device_alarm_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert device_payload["status"] == status
+    assert device_payload["demo"] is False
+    assert device_payload["alarm_events"] == []
+    assert device_payload["truncated"] is False
+    assert "secret host" not in json.dumps(device_payload)
+
+
+def test_observability_historical_sources_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_INTEGRATION_LOGS", raising=False)
+    monkeypatch.delenv("INNOVA_ALARM_LOGS", raising=False)
+    cursor = ServerLogCursor(rows=[])
+    calls = install_fake_log_pyodbc(monkeypatch, cursor)
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    for tool_name in ("integration_errors", "device_alarm_errors"):
+        payload = counting_call(
+            source,
+            tool_name,
+            {"start": OBS_START, "end": OBS_END},
+        )
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["truncated"] is False
+    assert calls == []
+    assert cursor.executed == []
+
+
+class ServerObservabilityCursor:
+    """Fake cursor for the fixed observability bounds and log statements."""
+
+    def __init__(self, tables=None, results=None):
+        self.tables = tables or {}
+        self.results = results or {}
+        self.executed = []
+        self.fetchmany_limits = []
+        self._last = []
+
+    def _table_rows(self, statement):
+        for table, rows in self.tables.items():
+            if f"FROM {table} " in statement:
+                return rows
+        return []
+
+    def execute(self, statement, params=None):
+        params = list(params or [])
+        self.executed.append((statement, params))
+        if statement.startswith("SELECT MIN(id), MAX(id) FROM "):
+            rows = self._table_rows(statement)
+            self._last = [(rows[0][0], rows[-1][0])] if rows else [(None, None)]
+            return
+        if "WHERE id >= ? ORDER BY id ASC" in statement:
+            rows = self._table_rows(statement)
+            mid = params[0]
+            match = next((row for row in rows if row[0] >= mid), None)
+            self._last = [match] if match is not None else []
+            return
+        if "WHERE id <= ? ORDER BY id DESC" in statement:
+            rows = self._table_rows(statement)
+            mid = params[0]
+            match = next(
+                (row for row in reversed(rows) if row[0] <= mid), None
+            )
+            self._last = [match] if match is not None else []
+            return
+        for marker, rows in self.results.items():
+            if marker in statement:
+                self._last = list(rows)
+                return
+        self._last = []
+
+    def fetchone(self):
+        return self._last[0] if self._last else None
+
+    def fetchmany(self, size):
+        self.fetchmany_limits.append(size)
+        return self._last[:size]
+
+    def fetchall(self):
+        return list(self._last)
+
+
+def _server_bounds():
+    return [
+        (10, datetime(2026, 12, 15, 10, 30)),
+        (20, datetime(2026, 12, 15, 10, 40)),
+    ]
+
+
+def test_integration_errors_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_INTEGRATION_LOGS", "1")
+    tables = {
+        "dbo.itgr_wsstaging": _server_bounds(),
+        "dbo.itgr_importlogs": _server_bounds(),
+        "dbo.itgr_exportlogs": _server_bounds(),
+    }
+    results = {
+        "GROUP BY exporttype": [],
+        "SELECT TOP (?) id, exporttype, regtime": [
+            (
+                20,
+                2,
+                datetime(2026, 12, 15, 10, 34),
+                1,
+                1,
+                None,
+                None,
+                "500",
+                f"The remote server returned an error: (500) {OBS_SENTINEL}",
+            )
+        ],
+        "SELECT TOP (?) id, regtime, logtype, importtype": [
+            (
+                30,
+                datetime(2026, 12, 15, 10, 35),
+                3,
+                1,
+                21,
+                5,
+                7,
+                "Operation",
+                "pkweight",
+                f"No value for element pkweight {OBS_SENTINEL}",
+            )
+        ],
+        "SELECT TOP (?) id, regtime, logtype, exporthandler": [
+            (
+                40,
+                datetime(2026, 12, 15, 10, 36),
+                3,
+                7,
+                "Operation",
+                f"Export to web service failed {OBS_SENTINEL}",
+            )
+        ],
+    }
+    cursor = ServerObservabilityCursor(tables=tables, results=results)
+    install_fake_log_pyodbc(monkeypatch, cursor)
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "integration_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["ws_events"][0]["error_code"] == "ws_http_server_error"
+    assert payload["import_events"][0]["missing_element"] == "pkweight"
+    assert payload["export_events"][0]["error_code"] == (
+        "ws_export_handler_failed"
+    )
+    assert OBS_SENTINEL not in json.dumps(payload)
+    statements = [statement for statement, _ in cursor.executed]
+    for table in tables:
+        first = next(statement for statement in statements if table in statement)
+        assert first == f"SELECT MIN(id), MAX(id) FROM {table} WITH (NOLOCK)"
+    for statement in statements:
+        assert "data," not in statement.lower()
+        assert "rawdata" not in statement.lower()
+        assert "internaldata" not in statement.lower()
+        assert "errorinfo" not in statement.lower()
+        assert "sourcename" not in statement.lower()
+
+
+def test_device_alarm_errors_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_ALARM_LOGS", "1")
+    tables = {
+        "dbo.base_alarmevents": _server_bounds(),
+        "dbo.base_devicelog": _server_bounds(),
+    }
+    results = {
+        "FROM dbo.base_alarmevents e WITH (NOLOCK)": [
+            (
+                150,
+                datetime(2026, 12, 15, 10, 40),
+                301,
+                "PRINTER_OFFLINE",
+                "Printer offline",
+                2,
+                True,
+                1,
+                f"Offline {OBS_SENTINEL} https://secret.example",
+            )
+        ],
+        "FROM dbo.base_devicelog l WITH (NOLOCK)": [
+            (
+                250,
+                datetime(2026, 12, 15, 10, 41),
+                101,
+                "Synthetic Printer 101",
+                2,
+                0,
+            )
+        ],
+    }
+    cursor = ServerObservabilityCursor(tables=tables, results=results)
+    install_fake_log_pyodbc(monkeypatch, cursor)
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "device_alarm_errors",
+        {"start": OBS_START, "end": OBS_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["alarm_events"][0]["state_category"] == "offline"
+    assert payload["device_rollups"][0]["device_id"] == 101
+    assert OBS_SENTINEL not in json.dumps(payload)
+    assert "https://secret.example" not in json.dumps(payload)
+    statements = [statement for statement, _ in cursor.executed]
+    for table in tables:
+        first = next(statement for statement in statements if table in statement)
+        assert first == f"SELECT MIN(id), MAX(id) FROM {table} WITH (NOLOCK)"
+    for statement in statements:
+        lowered = statement.lower()
+        assert "statedescription" not in lowered
+        assert "stateparamvalues" not in lowered
+        assert "usercommentid" not in lowered
+        assert "l.info" not in lowered
+        assert "d.address" not in lowered

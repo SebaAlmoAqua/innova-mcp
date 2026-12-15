@@ -26,6 +26,10 @@ flowchart TD
     B --> AG["scale_incident_context: bounded single-event historical context"]
     B --> AE["device_inventory: bounded passive device configuration"]
     B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
+    B --> BM["report_pivot_inspect: read-only PivotGrid report diagnostics"]
+    B --> BN["innova_log_errors: bounded system error and warning signatures"]
+    B --> BS["integration_errors: bounded integration log evidence and redaction"]
+    B --> BT["device_alarm_errors: bounded alarm and device log rollups"]
     B --> AK["incident_memory_search: gated local SQLite precedent lookup"]
     B --> AL["incident_memory_record: gated append-only incident revision write"]
     B --> BA["innova_graph_status: read-only derived structural graph status"]
@@ -70,6 +74,24 @@ flowchart TD
     AJ -->|"--demo"| H
     AJ -->|"INNOVA_SAP_PACKING=1 historical adapter"| I
     AJ -->|"not opted in or no source"| AF
+    BM --> BO["Pivot diagnostics domain: hardened XML, opt-in source reveal, static findings"]
+    BO -->|"--demo"| H
+    BO -->|"source.form historical catalog"| I
+    BO -->|"DTD/ENTITY or malformed XML"| BP["invalid_xml (raw XML never echoed)"]
+    BN --> BQ["System log domain: half-open window, safe signatures, hostname stripping, redaction"]
+    BQ -->|"--demo"| H
+    BQ -->|"INNOVA_SYSTEM_LOGS=1 historical adapter (O(log N) id bounds)"| I
+    BQ -->|"not opted in or no source"| AF
+    BS --> BU["Integration log domain: half-open window, safe events, strict redaction"]
+    BU -->|"--demo"| H
+    BU -->|"INNOVA_INTEGRATION_LOGS=1 historical adapter (O(log N) id bounds)"| I
+    BU -->|"not opted in or no source"| AF
+    BT --> BV["Device alarm domain: safe state categories, flapping detection, strict redaction"]
+    BV -->|"--demo"| H
+    BV -->|"INNOVA_ALARM_LOGS=1 historical adapter (O(log N) id bounds)"| I
+    BV -->|"not opted in or no source"| AF
+    BM -->|"include_source=false or INNOVA_REPORT_REVEAL_SOURCE not truthy"| P
+    BM -->|"INNOVA_REPORT_REVEAL_SOURCE truthy and include_source=true"| BR["SQL and script text included (never executed)"]
     AK --> AM["Incident memory domain: structured codes, read-only URI, precedent warning"]
     AL --> AM
     AM -->|"--demo"| H
@@ -251,6 +273,45 @@ root, select the virtual environment's Python executable and pass
     inactive target to match with `active: false`. In `--demo` it runs the
     pure traversal over the synthetic mini-graph marked `demo: true` without
     touching `INNOVA_GRAPH_DB`.
+25. Call `report_pivot_inspect` with `{"guiitem":474}` to inspect synthetic
+    PivotGrid/StandardReport metadata, layout fields, GridColumns, script setup
+    metadata and deterministic static findings without returning SQL or script
+    text. Raw SQL and script text require BOTH `{"include_source":true}` and
+    local `INNOVA_REPORT_REVEAL_SOURCE=1`; report XML with DTD/ENTITY
+    declarations is rejected with `status: "invalid_xml"` without echoing raw
+    XML.
+26. Call `innova_log_errors` with
+    `{"start":"2026-12-15T10:30:00-03:00","end":"2026-12-15T10:50:00-03:00"}`
+    to classify bounded system error and warning signatures from
+    `dbo.base_log` across allowlisted categories (`all`, `pivot_script`,
+    `ws_export`, `query`, `ui_criteria`, `ui_plugin`, `server_internal`,
+    `scale_script`, `other`) and log types (`all`, `error`, `warning`,
+    `info`). Historical reads require local `INNOVA_SYSTEM_LOGS=1`; otherwise
+    the tool returns `status: "source_unavailable"` with `demo: false` and
+    never falls back to demo data. Raw messages, raw info stack traces,
+    computer, username and workstation hostnames are never selected or
+    returned.
+27. Call `integration_errors` with
+    `{"start":"2026-12-15T10:30:00-03:00","end":"2026-12-15T10:50:00-03:00"}`
+    to classify synthetic bounded integration log evidence from
+    `dbo.itgr_wsstaging`, `dbo.itgr_importlogs` and `dbo.itgr_exportlogs`
+    (sources `all`, `ws_staging`, `import_logs`, `export_logs`), with
+    allowlisted `ws_*`, `import_*`, `sap_program_or_inconsistency`,
+    `missing_required_element`, `data_error_not_halted`,
+    `ws_export_handler_failed` and generic codes plus remediation hints.
+    Historical reads require local `INNOVA_INTEGRATION_LOGS=1`; otherwise
+    the tool returns `status: "source_unavailable"` with `demo: false` and
+    never falls back to demo data. Raw errortext, lasterror, response
+    payloads, request parameters, URLs, IPs and hostnames are never echoed.
+28. Call `device_alarm_errors` with the same window to inspect synthetic
+    flapping printer alarms and device log transitions from
+    `dbo.base_alarmevents` and `dbo.base_devicelog` (sources `all`,
+    `alarms`, `device_log`). Historical reads require local
+    `INNOVA_ALARM_LOGS=1`; otherwise the tool returns
+    `status: "source_unavailable"` with `demo: false` and never falls back
+    to demo data. Raw state descriptions, parameter values, device log
+    `info`, addresses, IPs and hostnames are never echoed, and no result
+    proves live connectivity or root cause.
 
 ## Safety boundaries
 
@@ -315,6 +376,51 @@ never leave the adapter. Responses are bounded historical replica evidence
 only and never prove a hardware or cable fault; outside `--demo` a disabled or
 unconfigured source returns `source_unavailable` with `demo: false` and no
 demo fallback.
+
+`report_pivot_inspect` is static and metadata-only. It reads stored report XML
+through `source.form(guiitem)`, rejects `DOCTYPE`/`ENTITY` declarations before
+parsing with `status: "invalid_xml"` and never echoes raw XML, and never
+returns SQL or IronPython script text unless BOTH `include_source: true` and a
+truthy local `INNOVA_REPORT_REVEAL_SOURCE` are present. Static findings such
+as `DisplayText` misuse in `TotalsCalculation` still run on the in-memory script
+without echoing it. `innova_log_errors` is opt-in only (`INNOVA_SYSTEM_LOGS=1`)
+and runs a bounded, parameterized `dbo.base_log WITH (NOLOCK)` read selecting
+only `id, regtime, logtype, application, obj, message, info` (never `computer`
+or `username`) inside an `O(log N)` clustered primary-key `id` range found by
+`find_regtime_id_bounds` (the log tables have no `regtime` index). Responses
+expose only allowlisted structured fields, extracted safe tokens, hostname-
+stripped `application_name` values and remediation hints; raw messages, raw
+info stack traces, computers, usernames, workstation hostnames and
+non-allowlisted fields never leave the adapter, and outside `--demo` a
+disabled or unconfigured source returns `source_unavailable` with `demo: false`
+and no demo fallback.
+
+`integration_errors` is opt-in only (`INNOVA_INTEGRATION_LOGS=1`) and reads
+bounded historical replica evidence from `dbo.itgr_wsstaging`,
+`dbo.itgr_importlogs` and `dbo.itgr_exportlogs` with `WITH (NOLOCK)` after an
+`O(log N)` clustered primary-key `id` bound search via
+`find_regtime_id_bounds`. It never selects staging `data`, `response` or
+`queryparams`, import `sourcename`, `errorinfo` or `internaldata`, or export
+`errorinfo` or `rawdata`. Responses contain only allowlisted structured
+fields, bounded safe identifiers (`dest_kind`, `field_name`, extracted
+`missing_element`), numeric HTTP status codes `100-599` and remediation hints;
+raw errortext, lasterror, responsestatus text, URLs, IPs and hostnames never
+leave the adapter. Outside `--demo` a disabled or unconfigured source returns
+`source_unavailable` with `demo: false` and no demo fallback.
+
+`device_alarm_errors` is opt-in only (`INNOVA_ALARM_LOGS=1`) and reads bounded
+historical replica evidence from `dbo.base_alarmevents` and
+`dbo.base_devicelog` with `WITH (NOLOCK)` after the same clustered primary-key
+`id` bound search, joining only allowlisted `base_alarms` metadata and passive
+`base_devices` names/types. It never selects alarm `statedescription`,
+`stateparamvalues` or `usercommentid`, device log `l.info` or device
+`d.address`. Output classifies alarm state descriptions into allowlisted
+categories (`offline`, `not_responding`, `ok_recovered`, `error_fault`,
+`warning_state`, `other_state`), detects flapping rollups and reports passive
+device transitions; raw descriptions, parameter values, info text, addresses,
+IPs and hostnames never leave the adapter, and no result proves live
+connectivity or root cause. Outside `--demo` a disabled or unconfigured source
+returns `source_unavailable` with `demo: false` and no demo fallback.
 
 `incident_memory_search` and `incident_memory_record` are the only tools that
 write a local SQLite file, and only after explicit local configuration. The
@@ -464,7 +570,7 @@ traversal with shared validation) and `innova_reader/kg_sqlite.py` (immutable
 SQLite snapshot writes with `journal_mode=DELETE`, `synchronous=FULL`,
 integrity checks and zero-sidecar atomic publication plus a plain
 `current.json` manifest, and indexed read-only traversal queries).
-The server exposes 24 MCP tools total, including four Knowledge Graph tools:
+The server exposes 28 MCP tools total, including four Knowledge Graph tools:
 `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors` and
 `innova_graph_impact`. They open existing snapshots
 read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
@@ -858,6 +964,180 @@ Example MCP arguments for the demo window:
 }
 ```
 
+## PivotGrid report diagnostics
+
+`report_pivot_inspect(guiitem, include_source=false)` reads read-only
+PivotGrid/StandardReport metadata through the pure
+`innova_reader/pivot_diagnostics.py` domain and the existing `source.form`
+seam. `guiitem` must be a positive SQL integer (`1` to `2147483647`); booleans,
+zero, negatives, out-of-range values and non-boolean `include_source` values
+fail with `error` before any source read. Unknown `guiitem` values return
+`not_found`. Report XML is parsed with hardened limits (maximum 2,000,000
+UTF-8 bytes, nesting depth 32, element cap 50,000) and rejects
+`DOCTYPE`/`ENTITY` declarations before parsing with `status: "invalid_xml"`;
+details never echo raw XML.
+
+- `shared` is true when more than one menu node references the form item and
+  `menu_paths` lists each node's `guinode`, `code`, `name` and ancestry
+  `path`.
+- Top-level SQL metadata includes `sql_detected`, `sql_length`, `sql_sha256`
+  of the raw untrimmed `<Sql>` text, comment/string-aware `tables` and
+  `filters` as safe strings; the nested `sql` object also reports
+  `is_stored_procedure_report` and `execute_sql_on_startup`. `sql_text` is
+  included only when `include_source` is true AND local
+  `INNOVA_REPORT_REVEAL_SOURCE` is truthy; otherwise an `include_source` request
+  carries `source_redacted: true` and `source_reveal_env`. The statement is
+  never executed.
+- `layout_fields` extracts escaped `XtraSerializer` GridLayout items with
+  `item_name`, `name`, `field_name`, `caption`, `area`, `area_explicit` (a
+  missing or blank `Area` defaults to DevExpress `FilterArea`), `area_index`,
+  `visible`, `summary_type`, `format_string` and `format_type`.
+- `grid_columns` extracts each `PivotGridFieldSetup`: summary metadata,
+  format fields, optional booleans, `yield_calculations`
+  (`total_yield_column`, `divider_column`, `multiplication_factor`,
+  `addition_constant`, `summarize_divider`, `summarize_yield`, `configured`)
+  and `cell_calculation` / `totals_calculation` (`is_active`, `has_script`,
+  `script_length`, `script_sha256`; `script_text` only when BOTH
+  `include_source: true` and `INNOVA_REPORT_REVEAL_SOURCE` are set).
+- Deterministic static findings use `{code, severity, field, detail}` and never
+  contain raw SQL or script source: `shared_guiitem`, `empty_guiitem`,
+  `totals_script_uses_display_text`, `cell_script_uses_custom_value`,
+  `active_script_empty`, `grid_column_missing_from_layout`,
+  `grid_column_in_filter_area` and `data_field_missing_grid_column`.
+- In `--demo` mode a deterministic synthetic PivotGrid form item (474) returns
+  metadata and findings marked `demo: true`.
+
+## System log errors
+
+`innova_log_errors(start, end, category="all", logtype="all",
+obj_contains=None, max_rows=50)` classifies bounded structured `dbo.base_log`
+signatures through `parse_system_log_errors_request` and
+`classify_system_log_errors` in `innova_reader/pivot_diagnostics.py`.
+
+- `start` and `end` are required strict ISO-8601 datetimes with explicit
+  `-03:00` offset; other formats fail with `error: "invalid_datetime"`. The
+  half-open window `[start, end)` requires `start < end` and at most 6 hours
+  (`error: "invalid_window"`). `max_rows` is a strict integer 1-100, default
+  50 (`error: "invalid_limit"`). `category` and `logtype` must be allowlisted
+  (`invalid_category`, `invalid_logtype`) and optional `obj_contains` is a
+  non-empty string of at most 120 characters (`invalid_obj_contains`).
+  Validation runs before any source read and returns only `error` and a safe
+  `detail`.
+- The server calls optional `source.system_log_errors(start, end, max_rows,
+  logtype=..., obj_contains=...)` only when the source exposes it and, outside
+  `--demo`, its `system_log_errors_available()` gate returns truthy. Historical
+  reads require local `INNOVA_SYSTEM_LOGS=1`; opt-out, missing
+  `INNOVA_SERVER`, unconfigured sources or a disabled gate return
+  `status: "source_unavailable"` with `demo: false`, `event_count: 0`,
+  `events: []`, `truncated: false` and no demo fallback. Source timeouts map to
+  `source_timeout` and other failures to `source_error` without echoing
+  exception details.
+- The adapter calls `find_regtime_id_bounds(cursor, "dbo.base_log", start,
+  end)` (allowlisted tables only) to run one `MIN/MAX(id)` aggregate plus an
+  `O(log N)` binary search on the clustered primary key; the allowlisted log
+  tables have no `regtime` index. It then runs one fixed parameterized
+  statement against `dbo.base_log WITH (NOLOCK)` selecting only
+  `id, regtime, logtype, application, obj, message, info` (never `computer` or
+  `username`) inside `id BETWEEN ? AND ? AND regtime >= ? AND regtime < ?` with
+  optional `logtype = ?` and `obj LIKE ?`, ordered by `id DESC`, capped by
+  `TOP (min(max(max_rows * 4, max_rows + 1), 500))` for category-filtering
+  headroom, with a 15-second timeout and naive plant-local parameters.
+- Events are returned newest-first and carry only `log_id`, ISO `-03:00`
+  `time`, `logtype`, `severity`, `category`, `error_code`,
+  hostname-stripped `application_name`, safe `obj_component`, `exception_type`,
+  `event_args_type`, `missing_attribute`, `staging_record_id` and deterministic
+  `remediation_hint`, plus `summary_by_category` and `summary_by_error_code`.
+  Raw `message`, raw `info` stack traces, `computer`, `username` and
+  workstation hostnames are never echoed. Recognized families include
+  `pivot_totals_missing_display_text`, `pivot_script_missing_member`,
+  `pivot_script_exception`, `ws_export_web_exception`,
+  `query_execution_exception`, `ui_missing_criteria`,
+  `ui_assembly_loader_exception`, `server_internal_error`,
+  `scale_scripting_error` and generic error/warning/info signatures.
+- In `--demo` mode deterministic synthetic records cover the main categories
+  with synthetic hostname-prefixed application values and marked
+  `demo: true`.
+
+## Integration log errors
+
+`integration_errors(start, end, source="all", only_failures=true,
+export_type=None, handler_id=None, max_rows=50)` classifies bounded
+`dbo.itgr_wsstaging`, `dbo.itgr_importlogs` and `dbo.itgr_exportlogs` evidence
+through `parse_integration_errors_request` and
+`analyze_integration_errors` in `innova_reader/observability.py`.
+
+- `start` and `end` are required strict ISO-8601 datetimes with explicit
+  `-03:00` offset (`invalid_datetime`). The half-open window `[start, end)`
+  requires `start < end` and at most 6 hours (`invalid_window`). `source` must
+  be one of `all`, `ws_staging`, `import_logs` or `export_logs`
+  (`invalid_source`), `only_failures` must be a strict boolean
+  (`invalid_only_failures`), optional `export_type` and `handler_id` are
+  positive SQL integers (`invalid_export_type`, `invalid_handler_id`), and
+  `max_rows` is a strict integer 1-100, default 50 (`invalid_limit`).
+  Validation runs before any source read and returns only `error` and a safe
+  `detail`.
+- Historical reads require local `INNOVA_INTEGRATION_LOGS=1` (truthy `1`,
+  `true`, `yes` or `on`). Outside `--demo` a disabled or unconfigured source
+  returns `status: "source_unavailable"` with `demo: false` and empty lists,
+  never falling back to demo data. Timeouts map to `source_timeout` and other
+  failures to `source_error` without echoing exception details.
+- The adapter starts every requested sub-source with
+  `find_regtime_id_bounds(cursor, table, start, end)`; missing bounds skip that
+  sub-source cleanly with no full-table `regtime` scan. Staging selects
+  `id, exporttype, regtime, status, retrycount, lastretry, transfertime,
+  LEFT(responsestatus, 64), LEFT(lasterror, 512)` (never `data`, `response` or
+  `queryparams`), import logs never select `sourcename`, `errorinfo` or
+  `internaldata`, and export logs never select `errorinfo` or `rawdata`. All
+  statements use `WITH (NOLOCK)`, `?` placeholders, `TOP (max_rows + 1)` for
+  newest-first event lists and a 15-second timeout.
+- Events expose only allowlisted fields and remediation hints. Staging error
+  families are `ws_http_server_error`, `ws_http_client_error`, `ws_timeout`,
+  `ws_connection_error`, `ws_web_exception`, `ws_retry_pending`, `ws_ok` and
+  `ws_unknown_error`, with only an allowlisted numeric HTTP status code
+  `100-599`. Import families are `sap_program_or_inconsistency`,
+  `missing_required_element` (with a bounded safe `missing_element` token),
+  `data_error_not_halted`, `import_validation_error` and
+  `import_generic_error`; export families are `ws_export_handler_failed` and
+  `export_generic_error`. Raw errortext, lasterror, responsestatus text, URLs,
+  IPs, hostnames and payloads are never echoed. Responses include
+  `ws_staging_summary`, `ws_events`, `import_events`, `export_events`,
+  `import_summary_by_error_code`, `import_summary_by_handler`,
+  `export_summary_by_error_code`, `totals`, `truncated` and a warning.
+
+## Device and alarm errors
+
+`device_alarm_errors(start, end, source="all", only_active_alarms=false,
+device_id=None, alarm_id=None, max_rows=50)` classifies bounded
+`dbo.base_alarmevents` and `dbo.base_devicelog` evidence through
+`parse_device_alarm_errors_request` and `analyze_device_alarm_errors` in
+`innova_reader/observability.py`.
+
+- `start` and `end` follow the same strict `-03:00` half-open window rules;
+  `source` is one of `all`, `alarms` or `device_log` (`invalid_source`),
+  `only_active_alarms` is a strict boolean (`invalid_only_active_alarms`),
+  optional `device_id` and `alarm_id` are positive SQL integers
+  (`invalid_device_id`, `invalid_alarm_id`), and `max_rows` is 1-100, default
+  50 (`invalid_limit`).
+- Historical reads require local `INNOVA_ALARM_LOGS=1`. Outside `--demo` a
+  disabled or unconfigured source returns `status: "source_unavailable"` with
+  `demo: false` and empty lists, never falling back to demo. Timeouts map to
+  `source_timeout` and other failures to `source_error` without leaking detail.
+- Both sub-sources start with `find_regtime_id_bounds`; alarm reads join
+  allowlisted `dbo.base_alarms` metadata and device reads join passive
+  `dbo.base_devices` names/types only. Statements use `WITH (NOLOCK)`,
+  `?` placeholders, a bounded `TOP (min(max(max_rows * 4, max_rows + 1),
+  500))` headroom for rollups and a 15-second timeout. Alarm
+  `statedescription`, `stateparamvalues` and `usercommentid`, device log
+  `l.info` and device `d.address` are never selected or returned.
+- Responses expose `alarm_rollups` (`alarm_on_count`, `alarm_clear_count`,
+  `flapping_detected`, allowlisted `state_categories`, latest values),
+  `alarm_events`, `device_rollups` (stringified status counts), `device_events`,
+  `totals`, `truncated`, `status` and a warning. State descriptions are
+  classified into `offline`, `not_responding`, `ok_recovered`, `error_fault`,
+  `warning_state` and `other_state`; raw descriptions, parameter values, info
+  text, addresses, IPs and hostnames are never echoed, and no result proves
+  live connectivity or root cause.
+
 ## SQL Server catalog metadata
 
 - `sql_tables(query?, schema?, page=1, page_size=25)` pages non-system tables
@@ -1076,7 +1356,7 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-22-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
+28-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
 memory coverage includes environment gating, zero-create read-only lookups,
 strict request validation before disk access, deterministic demo precedent and
 write refusal, configured live pending-confirmed-rejected round-trips, history
@@ -1105,6 +1385,30 @@ reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
 classifications, minute/station aggregation and lot capping, the fixed
 parameterized `dbo.proc_packs` query excluding staging, unit-oplog and barcode
 tables, timeout/error redaction, and demo plus unconfigured stdio round-trips.
+Pivot diagnostics and system log coverage includes hardened XML DTD/ENTITY
+and malformed rejection with `status: "invalid_xml"` without raw XML leakage,
+shared menu paths, GridLayout default `FilterArea` handling, full
+GridColumns/YieldColumnCalculations/ScriptSetup extraction, all eight static
+findings without script/SQL echo, strict dual-gate source reveal
+(`include_source` AND `INNOVA_REPORT_REVEAL_SOURCE`), strict `-03:00` window,
+category, log type, filter and limit validation, allowlisted structured
+classification across all recognized error families with remediation hints,
+hostname-stripped application names, sentinel redaction of raw
+message/info/application/computer/username text, the allowlisted
+`find_regtime_id_bounds` binary search and `dbo.base_log WITH (NOLOCK)` adapter
+query excluding `computer` and `username`, `INNOVA_SYSTEM_LOGS=1` gating,
+deterministic demo fixtures and 28-tool stdio discovery/round-trips.
+Integration and alarm log coverage includes strict window, source, boolean,
+identifier and limit validation before source reads, opt-in
+`INNOVA_INTEGRATION_LOGS=1` and `INNOVA_ALARM_LOGS=1` gating without reads,
+indexed `find_regtime_id_bounds` reads for all five log tables, exclusion of
+`data`, `response`, `queryparams`, `rawdata`, `internaldata`, `errorinfo`,
+`sourcename`, `statedescription`, `stateparamvalues`, `l.info` and
+`d.address`, allowlisted HTTP statuses and event classifications, safe
+destination and missing-element extraction, strict redaction of raw error
+text and state descriptions plus URLs/IPs/hostnames, alarm flapping rollups,
+device rollups, timeout/error redaction, deterministic demo fixtures and
+stdio discovery/round-trips.
 Scale
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
@@ -1158,6 +1462,8 @@ innova_reader/device_status.py pure passive device status view, freshness and sa
 innova_reader/device_status_sql.py fixed parameterized device status evidence reader
 innova_reader/sap_packing.py   pure SAP packing rejection validation, redaction and summaries
 innova_reader/sap_packing_sql.py fixed parameterized SAP packing evidence reader
+innova_reader/pivot_diagnostics.py pure PivotGrid report metadata, findings and system log classification
+innova_reader/observability.py pure integration and device/alarm log validation, classification and redaction
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -1183,7 +1489,19 @@ never contacts devices, probes connectivity or reports live status. SAP
 packing integration rejection diagnostics are opt-in historical replica
 evidence only (`INNOVA_SAP_PACKING=1`), summarized from indexed `dbo.proc_packs`
 rows without exposing raw status text, SOAP XML, barcodes or usernames and
-without proving a hardware or cable fault. This tool is a catalog reader
+without proving a hardware or cable fault. PivotGrid report diagnostics are
+read-only historical replica metadata and system log diagnostics
+(`report_pivot_inspect` with opt-in `INNOVA_REPORT_REVEAL_SOURCE=1` source
+reveal, and `innova_log_errors` with opt-in `INNOVA_SYSTEM_LOGS=1` log reads)
+and must be verified against live Innova before editing or
+sharing/unsharing reports; they never execute SQL or report scripts and never
+expose raw log text, hostnames or PII. Integration and device/alarm log
+diagnostics (`integration_errors` with opt-in `INNOVA_INTEGRATION_LOGS=1`,
+`device_alarm_errors` with opt-in `INNOVA_ALARM_LOGS=1`) are bounded
+historical replica evidence only, never echo raw error text, state
+descriptions, response payloads or device info/addresses, and never prove
+live connectivity or root cause.
+This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
 bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
 Innova client or a general SQL console.

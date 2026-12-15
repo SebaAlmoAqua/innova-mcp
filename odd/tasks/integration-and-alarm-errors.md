@@ -1,0 +1,24 @@
+# S11 - Integration Staging/Log & Device/Alarm Error Diagnostics | odd/tasks/integration-and-alarm-errors.md
+Locator: odd/tasks/integration-and-alarm-errors.md
+Goal: add two read-only MCP observability tools covering the remaining active Innova error sources — `integration_errors` (tool #27 over `dbo.itgr_wsstaging`, `dbo.itgr_importlogs`, `dbo.itgr_exportlogs`) and `device_alarm_errors` (tool #28 over `dbo.base_alarmevents` + `dbo.base_alarms` and `dbo.base_devicelog`) — using the existing `O(log N)` clustered-PK `id`-bound seek (`find_regtime_id_bounds`) so no full-table scans run on multi-million-row tables, and zero raw payloads, raw error strings, IPs, or hostnames leak.
+Scope: local branch `feat/integration-and-alarm-errors` stacked on S10 (`9216246`, 26 tools, 1,381 tests). No SQL Server writes, no GitHub push or persistent T3 Code MCP config changes until authorized.
+User TDD: behavioral RED, GREEN, REFACTOR via OpenCode Go DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`); parent verifies independently. Runner: `python -B -m pytest -q -p no:cacheprovider`. RDD disabled clone-local. Rollback: return to `feat/pivot-report-diagnostics` (`9216246`) or `main` (`a064d43`).
+
+- [x] M1 Live read-only schema, index & 2026-12-15 aggregate audit on `historico_magallanes`:
+  - Verified exact column lists via `sql_columns` for `dbo.itgr_wsstaging` (12 cols, 6.52M rows), `dbo.itgr_importlogs` (14 cols, 941k rows), `dbo.itgr_exportlogs` (8 cols, 8.5k rows), `dbo.base_devicelog` (5 cols, 373k rows), `dbo.base_alarmevents` (13 cols, 262k rows), and `dbo.base_alarms` (25 cols, 45 rows).
+  - Confirmed all 5 event tables have ONLY a clustered PK on `id` (zero index on `regtime`) and are allowlisted in `adapter._REGTIME_ID_TABLES` for `find_regtime_id_bounds`.
+- [x] M2 Delegated TDD implementation (`opencode-go/deepseek-v4.1-flash`):
+  - RED observed (`ImportError: cannot import name 'observability' from 'innova_reader'`), then implemented `innova_reader/observability.py`, `innova_reader/adapter.py` (`integration_logs_available`, `integration_errors`, `alarm_logs_available`, `device_alarm_errors`), `innova_reader/demo.py`, `innova_reader/server.py` (tools #27 `integration_errors`, #28 `device_alarm_errors`), `README.md`, and tests (`tests/test_observability.py`, `tests/test_server.py`, `tests/test_stdio.py`).
+  - Delegate GREEN: `1484 passed, 1 warning in 39.74s`, `git diff --check` clean.
+- [x] M3 Independent parent verification, TDD live-replay fix & live replay on `historico_magallanes`:
+  - Live read-only replay against `historico_magallanes` (`2026-12-15T10:00:00-03:00..16:00:00-03:00`) caught a real edge case: `_safe_label` dropped dotted Innova alarm codes like `Impresora.78` (`alarm_code: null`). Added TDD regression test (`test_alarm_code_preserves_entity_dot_id_and_rejects_fqdn_and_ip`) -> RED (`1 failed, 77 passed`) -> implemented `_safe_alarm_code` allowing `[A-Za-z][A-Za-z0-9_]{0,47}(?:\.\d{1,10})?` while rejecting FQDNs and IPv4 -> full suite GREEN (`1485 passed, 1 warning`).
+  - Verified live `integration_errors` (7.19s across all 3 tables): `ws_staging_summary` (2,150 OK `export_type=1`, avg 1546ms, max 66951ms; 142 OK `export_type=2`, avg 3979ms, max 55825ms; 1 failed/retried), `ws_events` (`staging_record_id=6623441`, `http_status_code=502`, `ws_http_server_error`), `import_events` (handler 21: `sap_program_or_inconsistency` 16x + `data_error_not_halted` 16x), `export_events` (`log_id=8487`, `ws_export_handler_failed`), hygiene scan CLEAN.
+  - Verified live `device_alarm_errors` (4.53s across both tables): `alarm_id=13` (`alarm_code="Impresora.78"`, `alarm_name="Impresora Empaque 6 status"`, `flapping_detected=True`, 20 offline / 20 ok_recovered), `device_rollups` (`device_id=78`, `device_id=5`, `device_id=6`, `device_id=370`, `device_id=371`), hygiene scan CLEAN.
+
+Key safety constraints:
+- `integration_errors`: outside `--demo` requires `INNOVA_INTEGRATION_LOGS=1` (otherwise `source_unavailable`, `demo: false`, no demo fallback); NEVER selects or returns `data`, `response`, `queryparams`, `rawdata`, `internaldata`, `errorinfo`, `sourcename`, raw `lasterror`, or raw `errortext`.
+- `device_alarm_errors`: outside `--demo` requires `INNOVA_ALARM_LOGS=1` (otherwise `source_unavailable`, `demo: false`, no demo fallback); NEVER selects or returns `base_devices.address`, `base_devicelog.info`, `statedescription`, `stateparamvalues`, or raw `stateshortdescription`.
+- Every time-windowed SQL read bounds `id` via `find_regtime_id_bounds` first.
+
+Route: live schema & aggregate audit -> delegated multi-file TDD writer (`opencode-go/deepseek-v4.1-flash`) -> independent parent verification, TDD live-replay fix & live replay -> local commit on `feat/integration-and-alarm-errors`.
+Status: DONE locally (ready for push/PR and T3 Code MCP opt-in activation upon user authorization).

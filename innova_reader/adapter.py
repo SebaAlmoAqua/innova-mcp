@@ -32,6 +32,19 @@ from .incidents import (
     ScaleEvent,
     SourceUnavailable,
 )
+from . import observability, pivot_diagnostics
+from .observability import (
+    AlarmEventRecord,
+    DeviceAlarmErrorsRequest,
+    DeviceLogRecord,
+    ExportLogRecord,
+    ImportLogRecord,
+    IntegrationErrorsRequest,
+    ObservabilityQueryError,
+    WsStagingRecord,
+    WsStagingSummaryRow,
+)
+from .pivot_diagnostics import SystemLogRecord
 from .scale_context_sql import read_scale_context, validate_scale_context
 from .sap_packing import PackingIntegrationRecord, sap_packing_allowed
 from .sap_packing_sql import (
@@ -62,6 +75,16 @@ DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 CONNECTION_TIMEOUT = 15
 QUERY_TIMEOUT = 30
+SYSTEM_LOG_ERRORS_TIMEOUT = 15
+OBSERVABILITY_TIMEOUT = 15
+_REGTIME_ID_TABLES = {
+    "dbo.base_log": ("id", "regtime"),
+    "dbo.itgr_wsstaging": ("id", "regtime"),
+    "dbo.itgr_importlogs": ("id", "regtime"),
+    "dbo.itgr_exportlogs": ("id", "regtime"),
+    "dbo.base_devicelog": ("id", "regtime"),
+    "dbo.base_alarmevents": ("id", "regtime"),
+}
 SCALE_LOGS_ENV = "INNOVA_SCALE_LOGS"
 MAX_SCALE_EVENT_LIMIT = 101
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -433,6 +456,381 @@ def _device_record(row: Sequence[Any]) -> DeviceRecord:
         devicetype=_json_value(row[3]),
         address=validated_ipv4(row[4]),
     )
+
+
+def _fetch_one(cursor: Any) -> Any:
+    fetchone = getattr(cursor, "fetchone", None)
+    if callable(fetchone):
+        return fetchone()
+    fetchmany = getattr(cursor, "fetchmany", None)
+    if callable(fetchmany):
+        rows = fetchmany(1)
+        return rows[0] if rows else None
+    fetchall = getattr(cursor, "fetchall", None)
+    if callable(fetchall):
+        rows = fetchall()
+        return rows[0] if rows else None
+    return None
+
+
+def _canonical_regtime_table(table: Any) -> str:
+    if not isinstance(table, str):
+        raise ValueError("table must be an allowlisted Innova log table")
+    lowered = table.strip().lower()
+    for allowed in _REGTIME_ID_TABLES:
+        if lowered == allowed:
+            return allowed
+    raise ValueError("table must be an allowlisted Innova log table")
+
+
+def _regtime_naive(value: Any) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError("regtime must be a datetime")
+    return _plant_naive(value)
+
+
+def find_regtime_id_bounds(
+    cursor: Any,
+    table: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    margin: int = 500,
+) -> tuple[int, int] | None:
+    """Find a bounded clustered-PK ``id`` window covering a time range.
+
+    The allowlisted Innova log tables have only a clustered primary key on
+    ``id`` and no index on ``regtime``. One ``MIN/MAX(id)`` aggregate plus an
+    ``O(log N)`` binary search over the clustered key yields a narrow ``id``
+    range without scanning ``regtime`` or reading the whole table.
+    """
+    canonical = _canonical_regtime_table(table)
+    if not isinstance(start_dt, datetime) or not isinstance(end_dt, datetime):
+        raise ValueError("start_dt and end_dt must be datetimes")
+    if (
+        isinstance(margin, bool)
+        or not isinstance(margin, int)
+        or margin < 0
+    ):
+        raise ValueError("margin must be a non-negative integer")
+    target_start = _plant_naive(start_dt)
+    target_end = _plant_naive(end_dt)
+    if target_start >= target_end:
+        raise ValueError("start_dt must be earlier than end_dt")
+
+    cursor.execute(
+        f"SELECT MIN(id), MAX(id) FROM {canonical} WITH (NOLOCK)"
+    )
+    row = _fetch_one(cursor)
+    if row is None or len(row) < 2 or row[0] is None or row[1] is None:
+        return None
+    min_id = int(row[0])
+    max_id = int(row[1])
+    if min_id > max_id:
+        return None
+
+    lo, hi = min_id, max_id
+    id_start: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cursor.execute(
+            f"SELECT TOP (1) id, regtime FROM {canonical} WITH (NOLOCK)"
+            " WHERE id >= ? ORDER BY id ASC",
+            [mid],
+        )
+        probe = _fetch_one(cursor)
+        if probe is None or len(probe) < 2 or probe[0] is None:
+            hi = mid - 1
+            continue
+        row_id = int(probe[0])
+        observed = _regtime_naive(probe[1])
+        if observed >= target_start:
+            id_start = row_id
+            hi = mid - 1
+        else:
+            lo = row_id + 1
+
+    lo, hi = min_id, max_id
+    id_end: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cursor.execute(
+            f"SELECT TOP (1) id, regtime FROM {canonical} WITH (NOLOCK)"
+            " WHERE id <= ? ORDER BY id DESC",
+            [mid],
+        )
+        probe = _fetch_one(cursor)
+        if probe is None or len(probe) < 2 or probe[0] is None:
+            lo = mid + 1
+            continue
+        row_id = int(probe[0])
+        observed = _regtime_naive(probe[1])
+        if observed < target_end:
+            id_end = row_id
+            lo = mid + 1
+        else:
+            hi = row_id - 1
+
+    if id_start is None or id_end is None or id_start > id_end:
+        return None
+    lower = max(min_id, id_start - margin)
+    upper = min(max_id, id_end + margin)
+    if lower > upper:
+        return None
+    return lower, upper
+
+
+def _system_log_record(row: Sequence[Any]) -> SystemLogRecord:
+    if len(row) < 7:
+        raise ValueError("system log row is incomplete")
+    log_id = row[0]
+    if log_id is None or isinstance(log_id, bool):
+        raise ValueError("system log row id is invalid")
+    log_id_value = int(log_id)
+    regtime = _plant_aware(row[1])
+    if not isinstance(regtime, datetime):
+        raise ValueError("system log row time must be a datetime")
+    logtype_value: int | None
+    if row[2] is None or isinstance(row[2], bool):
+        logtype_value = None
+    else:
+        logtype_value = int(row[2])
+
+    def optional_text(value: Any) -> str | None:
+        if value is None:
+            return None
+        return value if isinstance(value, str) else str(value)
+
+    return SystemLogRecord(
+        log_id=log_id_value,
+        time=regtime,
+        logtype=logtype_value,
+        application=optional_text(row[3]),
+        obj=optional_text(row[4]),
+        message=optional_text(row[5]),
+        info=optional_text(row[6]),
+    )
+
+
+def _optional_cell_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _cell_int(value: Any, default: int = 0) -> int:
+    parsed = _optional_cell_int(value)
+    return default if parsed is None else parsed
+
+
+def _optional_cell_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _required_plant_time(value: Any) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError("observability row time must be a datetime")
+    return _plant_aware(value)
+
+
+def _optional_plant_time(value: Any) -> datetime | str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _plant_aware(value)
+    return str(value)
+
+
+def _ws_summary_record(row: Sequence[Any]) -> WsStagingSummaryRow:
+    if len(row) < 9:
+        raise ValueError("ws staging summary row is incomplete")
+    return WsStagingSummaryRow(
+        exporttype=_cell_int(row[0]),
+        status=_cell_int(row[1]),
+        responsestatus=_optional_cell_text(row[2]),
+        count=_cell_int(row[3]),
+        retried_count=_cell_int(row[4]),
+        max_retry=_cell_int(row[5]),
+        with_error_count=_cell_int(row[6]),
+        avg_transfer_ms=_optional_cell_int(row[7]),
+        max_transfer_ms=_optional_cell_int(row[8]),
+    )
+
+
+def _ws_staging_record(row: Sequence[Any]) -> WsStagingRecord:
+    if len(row) < 9:
+        raise ValueError("ws staging row is incomplete")
+    return WsStagingRecord(
+        record_id=_cell_int(row[0]),
+        exporttype=_cell_int(row[1]),
+        time=_required_plant_time(row[2]),
+        status=_cell_int(row[3]),
+        retrycount=_cell_int(row[4]),
+        lastretry=_optional_plant_time(row[5]),
+        transfertime_ms=_optional_cell_int(row[6]),
+        responsestatus=_optional_cell_text(row[7]),
+        lasterror=_optional_cell_text(row[8]),
+    )
+
+
+def _import_log_record(row: Sequence[Any]) -> ImportLogRecord:
+    if len(row) < 10:
+        raise ValueError("import log row is incomplete")
+    return ImportLogRecord(
+        log_id=_cell_int(row[0]),
+        time=_required_plant_time(row[1]),
+        logtype=_optional_cell_int(row[2]),
+        importtype=_optional_cell_int(row[3]),
+        importhandler=_optional_cell_int(row[4]),
+        importprocess=_optional_cell_int(row[5]),
+        importprocessdetail=_optional_cell_int(row[6]),
+        destname=_optional_cell_text(row[7]),
+        fieldname=_optional_cell_text(row[8]),
+        errortext=_optional_cell_text(row[9]),
+    )
+
+
+def _export_log_record(row: Sequence[Any]) -> ExportLogRecord:
+    if len(row) < 6:
+        raise ValueError("export log row is incomplete")
+    return ExportLogRecord(
+        log_id=_cell_int(row[0]),
+        time=_required_plant_time(row[1]),
+        logtype=_optional_cell_int(row[2]),
+        exporthandler=_optional_cell_int(row[3]),
+        destname=_optional_cell_text(row[4]),
+        errortext=_optional_cell_text(row[5]),
+    )
+
+
+def _alarm_event_record(row: Sequence[Any]) -> AlarmEventRecord:
+    if len(row) < 9:
+        raise ValueError("alarm event row is incomplete")
+    return AlarmEventRecord(
+        event_id=_cell_int(row[0]),
+        time=_required_plant_time(row[1]),
+        alarm_id=_cell_int(row[2]),
+        alarm_code=_optional_cell_text(row[3]),
+        alarm_name=_optional_cell_text(row[4]),
+        alarm_level=_optional_cell_int(row[5]),
+        alarm_on=bool(row[6]) if row[6] is not None else False,
+        state=_optional_cell_int(row[7]),
+        state_short_description=_optional_cell_text(row[8]),
+    )
+
+
+def _device_log_record(row: Sequence[Any]) -> DeviceLogRecord:
+    if len(row) < 6:
+        raise ValueError("device log row is incomplete")
+    return DeviceLogRecord(
+        log_id=_cell_int(row[0]),
+        time=_required_plant_time(row[1]),
+        device_id=_cell_int(row[2]),
+        device_name=_optional_cell_text(row[3]),
+        device_type=_optional_cell_int(row[4]),
+        status=_cell_int(row[5]),
+    )
+
+
+def _fetch_bounded_rows(cursor: Any, limit: int) -> list[Any]:
+    fetchmany = getattr(cursor, "fetchmany", None)
+    if callable(fetchmany):
+        return list(fetchmany(limit))
+    return list(cursor.fetchall())[:limit]
+
+
+def _fetch_all_rows(cursor: Any) -> list[Any]:
+    fetchall = getattr(cursor, "fetchall", None)
+    if callable(fetchall):
+        return list(fetchall())
+    fetchmany = getattr(cursor, "fetchmany", None)
+    if callable(fetchmany):
+        return list(fetchmany(10000))
+    return []
+
+
+def _pyodbc_error_summary(exc: Any) -> str:
+    return " ".join(
+        str(arg) for arg in getattr(exc, "args", ())
+    ).lower()
+
+
+def _raise_redacted_observability_error(
+    pyodbc_module: Any, exc: Any, timeout_message: str
+) -> None:
+    operational = getattr(pyodbc_module, "OperationalError", None)
+    detail = _pyodbc_error_summary(exc)
+    if (
+        operational is not None
+        and isinstance(exc, operational)
+        and (
+            "hyt00" in detail
+            or "timeout" in detail
+            or "timed out" in detail
+        )
+    ):
+        raise TimeoutError(timeout_message) from None
+    # Deliberately drops the message: it can echo the server or SQL.
+    raise CatalogUnavailable(
+        f"Innova catalog query failed ({type(exc).__name__})"
+    ) from None
+
+
+_WS_SUMMARY_STATEMENT = (
+    "SELECT exporttype, status, LEFT(responsestatus, 64), COUNT(*),"
+    " SUM(CASE WHEN retrycount > 0 THEN 1 ELSE 0 END), MAX(retrycount),"
+    " SUM(CASE WHEN lasterror IS NOT NULL"
+    " AND LTRIM(RTRIM(lasterror)) <> '' THEN 1 ELSE 0 END),"
+    " AVG(CAST(transfertime AS bigint)), MAX(transfertime)"
+    " FROM dbo.itgr_wsstaging WITH (NOLOCK)"
+    " WHERE id BETWEEN ? AND ? AND regtime >= ? AND regtime < ?"
+)
+_WS_EVENT_STATEMENT = (
+    "SELECT TOP (?) id, exporttype, regtime, status, retrycount, lastretry,"
+    " transfertime, LEFT(responsestatus, 64), LEFT(lasterror, 512)"
+    " FROM dbo.itgr_wsstaging WITH (NOLOCK)"
+    " WHERE id BETWEEN ? AND ? AND regtime >= ? AND regtime < ?"
+)
+_WS_FAILED_PREDICATE = (
+    " AND (status <> 3 OR retrycount > 0"
+    " OR (lasterror IS NOT NULL AND LTRIM(RTRIM(lasterror)) <> ''))"
+)
+_IMPORT_LOG_STATEMENT = (
+    "SELECT TOP (?) id, regtime, logtype, importtype, importhandler,"
+    " importprocess, importprocessdetail, destname, fieldname,"
+    " LEFT(errortext, 256)"
+    " FROM dbo.itgr_importlogs WITH (NOLOCK)"
+    " WHERE id BETWEEN ? AND ? AND regtime >= ? AND regtime < ?"
+)
+_EXPORT_LOG_STATEMENT = (
+    "SELECT TOP (?) id, regtime, logtype, exporthandler, destname,"
+    " LEFT(errortext, 256)"
+    " FROM dbo.itgr_exportlogs WITH (NOLOCK)"
+    " WHERE id BETWEEN ? AND ? AND regtime >= ? AND regtime < ?"
+)
+_ALARM_EVENT_STATEMENT = (
+    "SELECT TOP (?) e.id, e.regtime, e.alarm, a.code, a.name, a.alarmlevel,"
+    " e.alarmon, e.state, LEFT(e.stateshortdescription, 160)"
+    " FROM dbo.base_alarmevents e WITH (NOLOCK)"
+    " LEFT JOIN dbo.base_alarms a WITH (NOLOCK) ON a.alarm = e.alarm"
+    " WHERE e.id BETWEEN ? AND ? AND e.regtime >= ? AND e.regtime < ?"
+)
+_DEVICE_LOG_STATEMENT = (
+    "SELECT TOP (?) l.id, l.regtime, l.device, d.name, d.devicetype,"
+    " l.status"
+    " FROM dbo.base_devicelog l WITH (NOLOCK)"
+    " LEFT JOIN dbo.base_devices d WITH (NOLOCK) ON d.device = l.device"
+    " WHERE l.id BETWEEN ? AND ? AND l.regtime >= ? AND l.regtime < ?"
+)
 
 
 def _fetch_packaging(
@@ -1039,6 +1437,148 @@ class SqlCatalog:
                 f"Innova catalog query failed ({type(exc).__name__})"
             ) from None
 
+    def system_log_errors_available(self) -> bool:
+        """True only when historical system log reads are opted in."""
+        return pivot_diagnostics.system_logs_allowed()
+
+    def system_log_errors(
+        self,
+        start: datetime,
+        end: datetime,
+        max_rows: int,
+        *,
+        logtype: str = "all",
+        obj_contains: str | None = None,
+    ) -> tuple[list[SystemLogRecord], bool]:
+        """Read bounded historical ``dbo.base_log`` rows in an ``id`` window.
+
+        Requires the explicit ``INNOVA_SYSTEM_LOGS`` opt-in. Uses an
+        ``O(log N)`` clustered-PK ``id`` bound search so no full-table
+        ``regtime`` scan runs. Selects only
+        ``id, regtime, logtype, application, obj, message, info`` and never
+        selects ``computer`` or ``username``.
+        """
+        if not self.system_log_errors_available():
+            raise SourceUnavailable(
+                "System log reads require INNOVA_SYSTEM_LOGS opt-in"
+            )
+        if not isinstance(start, datetime) or not isinstance(end, datetime):
+            raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                "invalid_window", "start and end must be datetimes"
+            )
+        parsed_start = _plant_naive(_plant_aware(start))
+        parsed_end = _plant_naive(_plant_aware(end))
+        if parsed_start >= parsed_end:
+            raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                "invalid_window", "start must be earlier than end"
+            )
+        if parsed_end - parsed_start > pivot_diagnostics.MAX_WINDOW:
+            raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                "invalid_window", "search window must not exceed 6 hours"
+            )
+        if (
+            isinstance(max_rows, bool)
+            or not isinstance(max_rows, int)
+            or not 1 <= max_rows <= pivot_diagnostics.MAX_ERROR_ROWS
+        ):
+            raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                "invalid_limit",
+                "max_rows must be an integer between 1 and"
+                f" {pivot_diagnostics.MAX_ERROR_ROWS}",
+            )
+        if (
+            not isinstance(logtype, str)
+            or logtype not in pivot_diagnostics.SYSTEM_LOG_TYPES
+        ):
+            raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                "invalid_logtype", "logtype is not allowlisted"
+            )
+        normalized_obj: str | None = None
+        if obj_contains is not None:
+            if not isinstance(obj_contains, str):
+                raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                    "invalid_obj_contains",
+                    "obj_contains must be None or a non-empty string",
+                )
+            stripped = obj_contains.strip()
+            if not stripped or len(stripped) > 120:
+                raise pivot_diagnostics.PivotDiagnosticsQueryError(
+                    "invalid_obj_contains",
+                    "obj_contains must be 1-120 characters",
+                )
+            normalized_obj = stripped
+
+        top_limit = min(max(max_rows * 4, max_rows + 1), 500)
+        logtype_value = pivot_diagnostics.logtype_code(logtype)
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = SYSTEM_LOG_ERRORS_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                bounds = find_regtime_id_bounds(
+                    cursor, "dbo.base_log", parsed_start, parsed_end
+                )
+                if bounds is None:
+                    return [], False
+                lower_id, upper_id = bounds
+                statement = (
+                    "SELECT TOP (?) id, regtime, logtype, application, obj,"
+                    " message, info FROM dbo.base_log WITH (NOLOCK)"
+                    " WHERE id BETWEEN ? AND ?"
+                    " AND regtime >= ? AND regtime < ?"
+                )
+                params: list[Any] = [
+                    top_limit,
+                    lower_id,
+                    upper_id,
+                    parsed_start,
+                    parsed_end,
+                ]
+                if logtype_value is not None:
+                    statement += " AND logtype = ?"
+                    params.append(logtype_value)
+                if normalized_obj is not None:
+                    statement += " AND obj LIKE ?"
+                    params.append(f"%{normalized_obj}%")
+                statement += " ORDER BY id DESC"
+                cursor.execute(statement, params)
+                fetchmany = getattr(cursor, "fetchmany", None)
+                if callable(fetchmany):
+                    rows = list(fetchmany(top_limit))
+                else:
+                    rows = list(cursor.fetchall())[:top_limit]
+                truncated = len(rows) >= top_limit
+                return [
+                    _system_log_record(row) for row in rows
+                ], truncated
+        except pyodbc.Error as exc:
+            operational = getattr(pyodbc, "OperationalError", None)
+            detail = " ".join(
+                str(arg) for arg in getattr(exc, "args", ())
+            ).lower()
+            if (
+                operational is not None
+                and isinstance(exc, operational)
+                and (
+                    "hyt00" in detail
+                    or "timeout" in detail
+                    or "timed out" in detail
+                )
+            ):
+                raise TimeoutError("System log read timed out") from None
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
+
     def scale_events_available(self) -> bool:
         """True only when historical scale log reads are locally opted in."""
         return scale_logs_allowed()
@@ -1119,6 +1659,289 @@ class SqlCatalog:
                 cursor, event_id, lookback_hours
             )
         )
+
+    def integration_logs_available(self) -> bool:
+        """True only when historical integration log reads are opted in."""
+        return observability.integration_logs_allowed()
+
+    def integration_errors(
+        self, request: IntegrationErrorsRequest
+    ) -> dict[str, Any]:
+        """Read bounded integration log rows in an indexed ``id`` window.
+
+        Requires the explicit ``INNOVA_INTEGRATION_LOGS`` opt-in. Each
+        requested sub-source starts with ``find_regtime_id_bounds`` so no
+        full-table ``regtime`` scan runs. Payload, response body, query
+        parameters and raw internal columns are never selected.
+        """
+        if not self.integration_logs_available():
+            raise SourceUnavailable(
+                "Integration log reads require INNOVA_INTEGRATION_LOGS opt-in"
+            )
+        if not isinstance(request, IntegrationErrorsRequest):
+            raise ObservabilityQueryError(
+                "invalid_request",
+                "request must be an IntegrationErrorsRequest",
+            )
+        parsed_start = _plant_naive(_plant_aware(request.start))
+        parsed_end = _plant_naive(_plant_aware(request.end))
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+
+        ws_summary: list[WsStagingSummaryRow] = []
+        ws_records: list[WsStagingRecord] = []
+        import_records: list[ImportLogRecord] = []
+        export_records: list[ExportLogRecord] = []
+        truncated = False
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = OBSERVABILITY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                if request.source in ("all", "ws_staging"):
+                    bounds = find_regtime_id_bounds(
+                        cursor,
+                        "dbo.itgr_wsstaging",
+                        parsed_start,
+                        parsed_end,
+                    )
+                    if bounds is not None:
+                        lower_id, upper_id = bounds
+                        summary_statement = _WS_SUMMARY_STATEMENT
+                        summary_params: list[Any] = [
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.export_type is not None:
+                            summary_statement += " AND exporttype = ?"
+                            summary_params.append(request.export_type)
+                        summary_statement += (
+                            " GROUP BY exporttype, status,"
+                            " LEFT(responsestatus, 64)"
+                        )
+                        cursor.execute(
+                            summary_statement, summary_params
+                        )
+                        ws_summary = [
+                            _ws_summary_record(row)
+                            for row in _fetch_all_rows(cursor)
+                        ]
+
+                        top_limit = request.max_rows + 1
+                        event_statement = _WS_EVENT_STATEMENT
+                        event_params: list[Any] = [
+                            top_limit,
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.export_type is not None:
+                            event_statement += " AND exporttype = ?"
+                            event_params.append(request.export_type)
+                        if request.only_failures:
+                            event_statement += _WS_FAILED_PREDICATE
+                        event_statement += " ORDER BY id DESC"
+                        cursor.execute(event_statement, event_params)
+                        rows = _fetch_bounded_rows(cursor, top_limit)
+                        if len(rows) > request.max_rows:
+                            truncated = True
+                        ws_records = [
+                            _ws_staging_record(row)
+                            for row in rows[: request.max_rows]
+                        ]
+
+                if request.source in ("all", "import_logs"):
+                    bounds = find_regtime_id_bounds(
+                        cursor,
+                        "dbo.itgr_importlogs",
+                        parsed_start,
+                        parsed_end,
+                    )
+                    if bounds is not None:
+                        lower_id, upper_id = bounds
+                        top_limit = request.max_rows + 1
+                        statement = _IMPORT_LOG_STATEMENT
+                        params: list[Any] = [
+                            top_limit,
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.handler_id is not None:
+                            statement += " AND importhandler = ?"
+                            params.append(request.handler_id)
+                        statement += " ORDER BY id DESC"
+                        cursor.execute(statement, params)
+                        rows = _fetch_bounded_rows(cursor, top_limit)
+                        if len(rows) > request.max_rows:
+                            truncated = True
+                        import_records = [
+                            _import_log_record(row)
+                            for row in rows[: request.max_rows]
+                        ]
+
+                if request.source in ("all", "export_logs"):
+                    bounds = find_regtime_id_bounds(
+                        cursor,
+                        "dbo.itgr_exportlogs",
+                        parsed_start,
+                        parsed_end,
+                    )
+                    if bounds is not None:
+                        lower_id, upper_id = bounds
+                        top_limit = request.max_rows + 1
+                        statement = _EXPORT_LOG_STATEMENT
+                        params: list[Any] = [
+                            top_limit,
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.handler_id is not None:
+                            statement += " AND exporthandler = ?"
+                            params.append(request.handler_id)
+                        statement += " ORDER BY id DESC"
+                        cursor.execute(statement, params)
+                        rows = _fetch_bounded_rows(cursor, top_limit)
+                        if len(rows) > request.max_rows:
+                            truncated = True
+                        export_records = [
+                            _export_log_record(row)
+                            for row in rows[: request.max_rows]
+                        ]
+        except pyodbc.Error as exc:
+            _raise_redacted_observability_error(
+                pyodbc, exc, "Integration log read timed out"
+            )
+        return {
+            "ws_summary": ws_summary,
+            "ws_records": ws_records,
+            "import_records": import_records,
+            "export_records": export_records,
+            "truncated": truncated,
+        }
+
+    def alarm_logs_available(self) -> bool:
+        """True only when historical device alarm log reads are opted in."""
+        return observability.alarm_logs_allowed()
+
+    def device_alarm_errors(
+        self, request: DeviceAlarmErrorsRequest
+    ) -> dict[str, Any]:
+        """Read bounded alarm and device log rows in indexed ``id`` windows.
+
+        Requires the explicit ``INNOVA_ALARM_LOGS`` opt-in. Raw alarm state
+        descriptions, parameter values, comments, device log info and
+        device addresses are never selected.
+        """
+        if not self.alarm_logs_available():
+            raise SourceUnavailable(
+                "Device alarm log reads require INNOVA_ALARM_LOGS opt-in"
+            )
+        if not isinstance(request, DeviceAlarmErrorsRequest):
+            raise ObservabilityQueryError(
+                "invalid_request",
+                "request must be a DeviceAlarmErrorsRequest",
+            )
+        parsed_start = _plant_naive(_plant_aware(request.start))
+        parsed_end = _plant_naive(_plant_aware(request.end))
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+
+        alarm_records: list[AlarmEventRecord] = []
+        device_records: list[DeviceLogRecord] = []
+        truncated = False
+        top_limit = min(max(request.max_rows * 4, request.max_rows + 1), 500)
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = OBSERVABILITY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                if request.source in ("all", "alarms"):
+                    bounds = find_regtime_id_bounds(
+                        cursor,
+                        "dbo.base_alarmevents",
+                        parsed_start,
+                        parsed_end,
+                    )
+                    if bounds is not None:
+                        lower_id, upper_id = bounds
+                        statement = _ALARM_EVENT_STATEMENT
+                        params: list[Any] = [
+                            top_limit,
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.only_active_alarms:
+                            statement += " AND e.alarmon = 1"
+                        if request.alarm_id is not None:
+                            statement += " AND e.alarm = ?"
+                            params.append(request.alarm_id)
+                        statement += " ORDER BY e.id DESC"
+                        cursor.execute(statement, params)
+                        rows = _fetch_bounded_rows(cursor, top_limit)
+                        if len(rows) >= top_limit:
+                            truncated = True
+                        alarm_records = [
+                            _alarm_event_record(row) for row in rows
+                        ]
+
+                if request.source in ("all", "device_log"):
+                    bounds = find_regtime_id_bounds(
+                        cursor,
+                        "dbo.base_devicelog",
+                        parsed_start,
+                        parsed_end,
+                    )
+                    if bounds is not None:
+                        lower_id, upper_id = bounds
+                        statement = _DEVICE_LOG_STATEMENT
+                        params = [
+                            top_limit,
+                            lower_id,
+                            upper_id,
+                            parsed_start,
+                            parsed_end,
+                        ]
+                        if request.device_id is not None:
+                            statement += " AND l.device = ?"
+                            params.append(request.device_id)
+                        statement += " ORDER BY l.id DESC"
+                        cursor.execute(statement, params)
+                        rows = _fetch_bounded_rows(cursor, top_limit)
+                        if len(rows) >= top_limit:
+                            truncated = True
+                        device_records = [
+                            _device_log_record(row) for row in rows
+                        ]
+        except pyodbc.Error as exc:
+            _raise_redacted_observability_error(
+                pyodbc, exc, "Device alarm log read timed out"
+            )
+        return {
+            "alarm_records": alarm_records,
+            "device_records": device_records,
+            "truncated": truncated,
+        }
 
     def execute_readonly(
         self,
