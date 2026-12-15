@@ -291,6 +291,18 @@ INCIDENT_MEMORY_RECORD_UNAVAILABLE = {
         },
     },
 }
+INNOVA_GRAPH_STATUS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 31,
+    "method": "tools/call",
+    "params": {"name": "innova_graph_status", "arguments": {}},
+}
+INNOVA_GRAPH_STATUS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 32,
+    "method": "tools/call",
+    "params": {"name": "innova_graph_status", "arguments": {}},
+}
 
 
 def _send(process, message):
@@ -390,6 +402,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_SAP_PACKING", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
+    graph_database = tmp_path / "demo-graph.sqlite"
+    env["INNOVA_GRAPH_DB"] = str(graph_database)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -429,6 +443,7 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "sap_packing_incidents",
             "incident_memory_search",
             "incident_memory_record",
+            "innova_graph_status",
         }
 
         _send(process, SEARCH)
@@ -620,6 +635,18 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert refused["revision"] is None
         assert "historical precedent only" in refused["warning"]
         assert not memory_database.exists()
+
+        _send(process, INNOVA_GRAPH_STATUS_DEMO)
+        graph = json.loads(
+            _reply(process, 31)["result"]["content"][0]["text"]
+        )
+        assert graph["status"] == "ok"
+        assert graph["demo"] is True
+        assert graph["node_count"] > 0
+        assert graph["edge_count"] > 0
+        assert "never proves live" in graph["warning"].lower()
+        assert "stale" in graph["stale_warning"].lower()
+        assert not graph_database.exists()
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -634,6 +661,7 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_SAP_PACKING", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
+    env.pop("INNOVA_GRAPH_DB", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -717,7 +745,23 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert memory_record["demo"] is False
         assert memory_record["revision"] is None
         assert "historical precedent only" in memory_record["warning"]
+
+        _send(process, INNOVA_GRAPH_STATUS_UNAVAILABLE)
+        graph = json.loads(
+            _reply(process, 32)["result"]["content"][0]["text"]
+        )
+        assert graph == {
+            "status": "source_unavailable",
+            "demo": False,
+            "warning": (
+                "The Innova Knowledge Graph is a derived historical "
+                "structural index that may be stale relative to live Innova; "
+                "it never proves live runtime state or root cause."
+            ),
+        }
         assert list(tmp_path.glob("*.db")) == []
+        assert list(tmp_path.glob("*.sqlite*")) == []
+        assert list(tmp_path.iterdir()) == []
         assert list(ROOT.glob("*.db")) == []
         assert list(ROOT.glob("*.sqlite*")) == []
     finally:

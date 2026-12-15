@@ -1,6 +1,6 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Twenty tools, no arbitrary SQL: paged menu, menu search, form/report field
+Twenty-one tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
@@ -9,9 +9,10 @@ evidence search with opt-in historical log reads, bounded single-event scale
 historical context with opt-in log and device reads, bounded passive device
 inventory with opt-in historical configuration reads, passive device status
 evidence with opt-in historical reads, bounded SAP packing integration
-rejection diagnostics with opt-in historical reads, and gated local SQLite
+rejection diagnostics with opt-in historical reads, gated local SQLite
 incident memory precedent search and recording with strict structured-code
-validation and explicit write opt-in.
+validation and explicit write opt-in, and read-only derived Knowledge Graph
+snapshot status.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -33,6 +34,8 @@ from . import (
     devices,
     incident_memory,
     incidents,
+    kg_model,
+    kg_sqlite,
     plant_lookups,
     report_engine,
     sap_packing,
@@ -47,7 +50,7 @@ from .adapter import (
     SqlCatalog,
 )
 from .catalog import Node, XmlLoader
-from .demo import DemoCatalog, search_demo_incident_memory
+from .demo import DemoCatalog, demo_graph_status, search_demo_incident_memory
 from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
@@ -126,7 +129,18 @@ INSTRUCTIONS = (
     "it refuses writes in --demo (source_unavailable, demo=true) and requires "
     "decided_by=human for confirmed or rejected decisions. Both tools warn "
     "that prior incident memory is historical precedent only, never proof of "
-    "current root cause."
+    "current root cause. "
+    "innova_graph_status reads read-only status of the local derived Innova "
+    "Knowledge Graph snapshot from INNOVA_GRAPH_DB (local absolute SQLite file "
+    "or current.json pointer manifest); it is strictly read-only and never "
+    "creates or modifies files. Outside --demo unset, invalid, or missing "
+    "sources return status source_unavailable with demo=false without demo "
+    "fallback, directories/symlinks/corrupt or malformed sources return "
+    "redacted source_error, and schema mismatch returns schema_incompatible. "
+    "In --demo it returns a deterministic synthetic structural snapshot marked "
+    "demo=true and never touches INNOVA_GRAPH_DB. The graph is a derived "
+    "historical structural index that may be stale and never proves live "
+    "runtime state or root cause."
 )
 
 
@@ -1266,6 +1280,63 @@ def build_server(source: Source) -> MCPServer:
             "status": "ok",
             "demo": False,
             "revision": incident_memory.revision_to_dict(revision),
+            "warning": warning,
+        }
+
+    @server.tool(
+        description=(
+            "Read read-only status of the local derived Innova Knowledge Graph "
+            "snapshot. Strictly read-only and never creates or modifies files; "
+            "returns structural metadata, counts and pillars only. Outside "
+            "--demo requires INNOVA_GRAPH_DB to point to a local absolute "
+            "SQLite graph file or current.json pointer manifest; unset, "
+            "invalid or missing returns status source_unavailable with "
+            "demo=false without demo fallback. Directories, symlinks, corrupt "
+            "files and malformed manifests return redacted source_error; "
+            "schema mismatch returns schema_incompatible. In --demo returns a "
+            "deterministic synthetic structural snapshot marked demo=true and "
+            "never touches INNOVA_GRAPH_DB. The graph is a derived historical "
+            "structural index that may be stale and never proves live runtime "
+            "state or root cause."
+        )
+    )
+    def innova_graph_status() -> dict:
+        warning = kg_model.GRAPH_WARNING
+        if bool(getattr(source, "is_demo", False)):
+            return demo_graph_status()
+
+        def failure(status: str) -> dict:
+            return {"status": status, "demo": False, "warning": warning}
+
+        try:
+            path = kg_model.resolve_graph_path()
+        except kg_model.KnowledgeGraphValidationError:
+            return failure("source_unavailable")
+        if path is None:
+            return failure("source_unavailable")
+        try:
+            status = kg_sqlite.read_graph_status(path)
+        except kg_model.KnowledgeGraphSchemaError:
+            return failure("schema_incompatible")
+        except Exception:
+            return failure("source_error")
+        if status is None:
+            return failure("source_unavailable")
+        return {
+            "status": "ok",
+            "demo": False,
+            "snapshot_id": status["snapshot_id"],
+            "schema_version": status["schema_version"],
+            "builder_version": status["builder_version"],
+            "built_at": status["built_at"],
+            "source_hash": status["source_hash"],
+            "node_count": status["node_count"],
+            "edge_count": status["edge_count"],
+            "counts_by_kind": status["counts_by_kind"],
+            "counts_by_subsystem": status["counts_by_subsystem"],
+            "pillars": status["pillars"],
+            "fts5_available": status["fts5_available"],
+            "stale_warning": kg_model.GRAPH_STALE_WARNING,
             "warning": warning,
         }
 

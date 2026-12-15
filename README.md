@@ -28,6 +28,7 @@ flowchart TD
     B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
     B --> AK["incident_memory_search: gated local SQLite precedent lookup"]
     B --> AL["incident_memory_record: gated append-only incident revision write"]
+    B --> BA["innova_graph_status: read-only derived structural graph status"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -71,6 +72,12 @@ flowchart TD
     AM -->|"--demo"| H
     AM -->|"INNOVA_INCIDENT_MEMORY_DB configured"| AN[("Local SQLite incident memory")]
     AM -->|"unset, invalid, or write not opted in"| AF
+    BA --> BB["Knowledge Graph domain: strict allowlists, redaction, canonical metadata"]
+    BB -->|"--demo"| H
+    BB -->|"INNOVA_GRAPH_DB configured"| BC[("Derived local SQLite graph snapshot")]
+    BB -->|"unset, invalid, or missing"| AF
+    BB -->|"directory, symlink, corrupt, or bad manifest"| BD["source_error (redacted)"]
+    BB -->|"schema mismatch"| BE["schema_incompatible"]
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -191,6 +198,15 @@ root, select the virtual environment's Python executable and pass
     `demo: true` without touching disk. `confirmed` and `rejected` decisions
     require structured `cause_code` and `resolution_code` plus
     `decided_by: "human"`.
+21. Call `innova_graph_status` with `{}` to read read-only status of the
+    derived Innova Knowledge Graph snapshot. In `--demo` it returns a
+    deterministic synthetic structural snapshot marked `demo: true` without
+    reading `INNOVA_GRAPH_DB`. Outside `--demo` it reads only the local
+    absolute SQLite graph file or `current.json` pointer manifest configured
+    in `INNOVA_GRAPH_DB`; unset, invalid or missing paths return
+    `source_unavailable` with `demo: false` without creating files, corrupt or
+    unsafe sources return redacted `source_error`, and schema mismatch returns
+    `schema_incompatible`.
 
 ## Safety boundaries
 
@@ -257,7 +273,7 @@ unconfigured source returns `source_unavailable` with `demo: false` and no
 demo fallback.
 
 `incident_memory_search` and `incident_memory_record` are the only tools that
-touch a local SQLite file, and only after explicit local configuration. The
+write a local SQLite file, and only after explicit local configuration. The
 store is append-only (database triggers reject updates and deletes) and accepts
 only normalized structured codes plus opaque evidence references; raw logs and
 free text are rejected. Both tools validate requests before checking disk or
@@ -274,6 +290,23 @@ precedent marked `demo: true` and record always refuses with
 git-ignored so local operational memory stays out of Git. SQLite and OS
 failures map to a redacted `status: "source_error"` without leaking paths or
 exception details.
+
+`innova_graph_status` is strictly read-only: it never creates, modifies or
+migrates any file on disk. Outside `--demo`, `INNOVA_GRAPH_DB` must point to a
+local absolute SQLite graph file or a `current.json` pointer manifest; `:memory:`,
+`file:` URIs, relative paths, UNC paths and symlinks are rejected. Unset,
+invalid or missing configured paths return `status: "source_unavailable"` with
+`demo: false` and no demo fallback, directories, corrupt files and malformed
+manifests map to redacted `status: "source_error"` without leaking paths or
+exception details, and an incompatible stored `schema_version` returns
+`status: "schema_incompatible"`. The graph is a derived historical structural
+index that may be stale relative to live Innova and never proves live runtime
+state or root cause. Nodes, edges and attributes are restricted to frozen
+allowlists and fail-closed deny patterns that exclude secrets, IPv4 addresses,
+UNC/drive paths, raw SQL/XML, emails and control characters; attributes are
+canonically serialized within 2,048 UTF-8 bytes and FTS5 shadow tables index
+only normalized search text. In `--demo` the tool serves a deterministic
+synthetic mini-graph marked `demo: true` and never reads `INNOVA_GRAPH_DB`.
 
 ## Incident memory
 
@@ -320,6 +353,19 @@ and truthy `INNOVA_INCIDENT_MEMORY_WRITE`; missing opt-in returns
 writes return `status: "ok"`, `demo: false`, the new revision and the
 precedent warning. SQLite and OS failures map to redacted
 `status: "source_error"` without leaking paths or exception details.
+
+## Knowledge graph
+
+The derived Innova Knowledge Graph core lives in `innova_reader/kg_model.py`
+(pure frozen dataclasses, allowlists, diacritic-folded search text, S9-compatible
+`kg:<node_id>` evidence references and fail-closed text validation) and
+`innova_reader/kg_sqlite.py` (immutable SQLite snapshot writes with
+`journal_mode=DELETE`, `synchronous=FULL`, integrity checks and zero-sidecar
+atomic publication plus a plain `current.json` manifest). `innova_graph_status`
+opens existing snapshots read-only per call (`?mode=ro` for direct files and
+`?mode=ro&immutable=1` for manifest generations), verifies the required tables,
+the single snapshot row invariant and stored counts, and returns only structural
+metadata, counts, pillars, `fts5_available` and staleness warnings.
 
 ## Operational plant lookups
 
@@ -848,12 +894,18 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-20-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
+21-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Incident
 memory coverage includes environment gating, zero-create read-only lookups,
 strict request validation before disk access, deterministic demo precedent and
 write refusal, configured live pending-confirmed-rejected round-trips, history
 preservation, corrupted-database error redaction, and stdio calls in demo and
-unconfigured modes. SAP
+unconfigured modes. Knowledge Graph coverage includes model allowlists, Spanish
+diacritic folding, S9 `kg:<node_id>` reference compatibility, fail-closed deny
+patterns, canonical 2,048-byte attributes, path validation, clean DELETE-journal
+writes, direct and manifest read-only status reads on Windows paths with spaces
+and `#`, zero-create missing-file semantics, schema/count/drift corruption
+errors, symlink/manifest traversal rejection, full-file sentinel scans, demo
+determinism and redacted server/stdio states. SAP
 packing coverage includes strict half-open `-03:00` window and limit
 validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
 reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
@@ -889,7 +941,8 @@ error mapping without raw details, unconfigured `source_unavailable` without
 demo fallback, synthetic demo evidence, and stdio inventory-to-status
 round-trips plus unknown-device handling.
 
-The tests never open a database connection.
+The tests never open a live SQL Server connection; Knowledge Graph tests use
+isolated temporary SQLite files only.
 
 ## Layout
 
@@ -900,6 +953,8 @@ innova_reader/report_engine.py pure generic report analysis, equivalence and gra
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
 innova_reader/incident_memory.py append-only local SQLite incident memory, validation and gating
+innova_reader/kg_model.py       pure Knowledge Graph domain, allowlists, redaction and metadata
+innova_reader/kg_sqlite.py      immutable SQLite + FTS5 publishing and read-only graph status
 innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
 innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure

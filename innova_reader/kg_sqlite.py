@@ -1,0 +1,527 @@
+"""SQLite + FTS5 transport for derived Innova Knowledge Graph snapshots.
+
+Writing uses immutable generation files and a plain JSON pointer manifest with
+Windows-safe same-directory atomic replacement. Reading is strictly read-only
+per call through SQLite URIs and never creates, modifies or migrates a file.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import time
+from collections.abc import Sequence
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from .kg_model import (
+    GraphEdge,
+    GraphNode,
+    GraphSnapshot,
+    KnowledgeGraphError,
+    KnowledgeGraphSchemaError,
+    KnowledgeGraphValidationError,
+    SCHEMA_VERSION,
+    canonical_json,
+)
+
+_SCHEMA_SQL = """
+CREATE TABLE kg_snapshots (
+    snapshot_id INTEGER PRIMARY KEY CHECK (snapshot_id = 1),
+    schema_version TEXT NOT NULL,
+    builder_version TEXT NOT NULL,
+    built_at TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    demo INTEGER NOT NULL CHECK (demo IN (0, 1)),
+    node_count INTEGER NOT NULL CHECK (node_count >= 0),
+    edge_count INTEGER NOT NULL CHECK (edge_count >= 0),
+    pillars_json TEXT NOT NULL CHECK (json_valid(pillars_json)),
+    counts_by_kind_json TEXT NOT NULL CHECK (json_valid(counts_by_kind_json)),
+    counts_by_subsystem_json TEXT NOT NULL CHECK (json_valid(counts_by_subsystem_json))
+);
+CREATE TABLE kg_nodes (
+    node_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT UNIQUE NOT NULL,
+    kind TEXT NOT NULL,
+    subsystem TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('core', 'layout', 'column')),
+    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+    code TEXT,
+    name TEXT NOT NULL,
+    search_text TEXT NOT NULL,
+    attributes_json TEXT NOT NULL CHECK (
+        json_valid(attributes_json)
+        AND length(CAST(attributes_json AS BLOB)) <= 2048
+    ),
+    source_table TEXT NOT NULL
+);
+CREATE TABLE kg_edges (
+    edge_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_id TEXT NOT NULL REFERENCES kg_nodes(node_id),
+    dst_id TEXT NOT NULL REFERENCES kg_nodes(node_id),
+    rel_type TEXT NOT NULL,
+    confidence TEXT NOT NULL CHECK (
+        confidence IN ('explicit_fk', 'config_join', 'static_parse')
+    ),
+    edge_class TEXT NOT NULL CHECK (
+        edge_class IN ('hierarchy', 'membership', 'dependency', 'reference', 'data_flow')
+    ),
+    impact_reverse INTEGER NOT NULL CHECK (impact_reverse IN (0, 1)),
+    impact_forward INTEGER NOT NULL CHECK (impact_forward IN (0, 1)),
+    path_allowed INTEGER NOT NULL CHECK (path_allowed IN (0, 1)),
+    evidence_ref TEXT NOT NULL,
+    UNIQUE(src_id, dst_id, rel_type, evidence_ref)
+);
+CREATE INDEX idx_kg_edges_src ON kg_edges(src_id, rel_type);
+CREATE INDEX idx_kg_edges_dst ON kg_edges(dst_id, rel_type);
+CREATE INDEX idx_kg_nodes_kind ON kg_nodes(kind, subsystem, tier);
+CREATE INDEX idx_kg_nodes_code ON kg_nodes(code);
+"""
+
+_FTS_SQL = (
+    "CREATE VIRTUAL TABLE kg_nodes_fts USING fts5("
+    "node_id, code, name, kind, subsystem, search_text, "
+    "content='kg_nodes', content_rowid='node_pk', "
+    "tokenize='unicode61 remove_diacritics 2')"
+)
+
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_REPLACE_ATTEMPTS = 5
+
+
+@lru_cache(maxsize=1)
+def fts5_supported() -> bool:
+    """Return whether this SQLite build can create FTS5 virtual tables."""
+    try:
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute(
+                "CREATE VIRTUAL TABLE kg_fts_probe USING fts5(value)"
+            )
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def _validate_local_path(path: object) -> Path:
+    if not isinstance(path, (str, os.PathLike)):
+        raise KnowledgeGraphValidationError(
+            "graph path must be an explicit local path"
+        )
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise KnowledgeGraphValidationError(
+            "graph path must be an explicit local path"
+        )
+    if not raw.strip():
+        raise KnowledgeGraphValidationError(
+            "graph path must be an explicit local path"
+        )
+    if raw != raw.strip():
+        raw = raw.strip()
+    if any(ord(character) < 32 or ord(character) == 127 for character in raw):
+        raise KnowledgeGraphValidationError(
+            "graph path contains control characters"
+        )
+    lowered = raw.lower()
+    if lowered == ":memory:" or lowered.startswith("file:"):
+        raise KnowledgeGraphValidationError(
+            "graph path must be an explicit local file path"
+        )
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        raise KnowledgeGraphValidationError("graph path must not be a UNC path")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise KnowledgeGraphValidationError(
+            "graph path must be an absolute local path"
+        )
+    return path
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    return bool(is_junction(path)) if callable(is_junction) else False
+
+
+def _validate_plain_filename(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise KnowledgeGraphError("file name must be a plain basename")
+    if value in {".", ".."} or ".." in value:
+        raise KnowledgeGraphError("file name must be a plain basename")
+    if any(separator in value for separator in ("/", "\\", ":")):
+        raise KnowledgeGraphError("file name must be a plain basename")
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise KnowledgeGraphError("file name must be a plain basename")
+    return value
+
+
+def _remove_sidecars(path: Path) -> None:
+    for suffix in _SIDECAR_SUFFIXES:
+        sidecar = Path(str(path) + suffix)
+        try:
+            sidecar.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def _cleanup_temp(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    _remove_sidecars(path)
+
+
+def _atomic_replace(temp_path: Path, target_path: Path) -> None:
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(str(temp_path), str(target_path))
+            return
+        except PermissionError as exc:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise KnowledgeGraphError(
+                    "failed to replace graph file atomically"
+                ) from exc
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _fsync_file(path: Path) -> None:
+    with open(path, "rb+") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_snapshot(
+    target_path: Path,
+    snapshot: GraphSnapshot,
+    nodes: Sequence[GraphNode],
+    edges: Sequence[GraphEdge],
+) -> Path:
+    target = _validate_local_path(target_path)
+    if not isinstance(snapshot, GraphSnapshot):
+        raise KnowledgeGraphValidationError("snapshot must be a GraphSnapshot")
+    node_tuple = tuple(nodes)
+    edge_tuple = tuple(edges)
+    if (
+        len(node_tuple) != snapshot.node_count
+        or len(edge_tuple) != snapshot.edge_count
+    ):
+        raise KnowledgeGraphValidationError(
+            "snapshot metadata counts do not match the supplied nodes or edges"
+        )
+    if _is_link_or_junction(target):
+        raise KnowledgeGraphError("graph target must not be a symlink")
+    if target.exists() and not target.is_file():
+        raise KnowledgeGraphError("graph target must be a regular file")
+    parent = target.parent
+    if not parent.is_dir():
+        raise KnowledgeGraphValidationError("graph directory does not exist")
+
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(parent)
+    )
+    os.close(descriptor)
+    temp_path = Path(temp_name)
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(str(temp_path))
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA journal_mode = DELETE")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.executescript(_SCHEMA_SQL)
+        fts_enabled = fts5_supported()
+        if fts_enabled:
+            connection.execute(_FTS_SQL)
+        pillars = list(snapshot.pillars)
+        counts_by_kind = dict(snapshot.counts_by_kind or {})
+        counts_by_subsystem = dict(snapshot.counts_by_subsystem or {})
+        with connection:
+            connection.execute(
+                "INSERT INTO kg_snapshots ("
+                "snapshot_id, schema_version, builder_version, built_at, "
+                "source_hash, demo, node_count, edge_count, pillars_json, "
+                "counts_by_kind_json, counts_by_subsystem_json"
+                ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    snapshot.schema_version,
+                    snapshot.builder_version,
+                    snapshot.built_at,
+                    snapshot.source_hash,
+                    1 if snapshot.demo else 0,
+                    snapshot.node_count,
+                    snapshot.edge_count,
+                    canonical_json(pillars),
+                    canonical_json(counts_by_kind),
+                    canonical_json(counts_by_subsystem),
+                ),
+            )
+            connection.executemany(
+                "INSERT INTO kg_nodes ("
+                "node_id, kind, subsystem, tier, active, code, name, "
+                "search_text, attributes_json, source_table"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        node.node_id,
+                        node.kind,
+                        node.subsystem,
+                        node.tier,
+                        1 if node.active else 0,
+                        node.code,
+                        node.name,
+                        node.search_text,
+                        node.attributes_json,
+                        node.source_table,
+                    )
+                    for node in node_tuple
+                ],
+            )
+            connection.executemany(
+                "INSERT INTO kg_edges ("
+                "src_id, dst_id, rel_type, confidence, edge_class, "
+                "impact_reverse, impact_forward, path_allowed, evidence_ref"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        edge.src_id,
+                        edge.dst_id,
+                        edge.rel_type,
+                        edge.confidence,
+                        edge.edge_class,
+                        1 if edge.impact_reverse else 0,
+                        1 if edge.impact_forward else 0,
+                        1 if edge.path_allowed else 0,
+                        edge.evidence_ref,
+                    )
+                    for edge in edge_tuple
+                ],
+            )
+            if fts_enabled:
+                connection.execute(
+                    "INSERT INTO kg_nodes_fts(kg_nodes_fts) VALUES('rebuild')"
+                )
+        quick_check = connection.execute("PRAGMA quick_check").fetchone()
+        if quick_check is None or quick_check[0] != "ok":
+            raise KnowledgeGraphError("graph database integrity check failed")
+        foreign_key_rows = connection.execute(
+            "PRAGMA foreign_key_check"
+        ).fetchall()
+        if foreign_key_rows:
+            raise KnowledgeGraphError("graph database foreign key check failed")
+        connection.close()
+        connection = None
+        _fsync_file(temp_path)
+        for suffix in _SIDECAR_SUFFIXES:
+            if Path(str(temp_path) + suffix).exists():
+                raise KnowledgeGraphError(
+                    "graph database left an unexpected sidecar file"
+                )
+        _atomic_replace(temp_path, target)
+        return target
+    except sqlite3.Error as exc:
+        raise KnowledgeGraphError("failed to write graph snapshot") from exc
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+        if temp_path.exists() or any(
+            Path(str(temp_path) + suffix).exists()
+            for suffix in _SIDECAR_SUFFIXES
+        ):
+            _cleanup_temp(temp_path)
+
+
+def publish_generation(
+    directory: Path,
+    snapshot: GraphSnapshot,
+    nodes: Sequence[GraphNode],
+    edges: Sequence[GraphEdge],
+    *,
+    pointer_name: str = "current.json",
+) -> tuple[Path, Path]:
+    target_directory = _validate_local_path(directory)
+    if _is_link_or_junction(target_directory):
+        raise KnowledgeGraphError("graph directory must not be a symlink")
+    if not target_directory.is_dir():
+        raise KnowledgeGraphError("graph directory does not exist")
+    validated_pointer_name = _validate_plain_filename(pointer_name)
+    if not isinstance(snapshot, GraphSnapshot):
+        raise KnowledgeGraphValidationError("snapshot must be a GraphSnapshot")
+    generation_path = target_directory / (
+        f"innova_graph-{snapshot.schema_version}-"
+        f"{snapshot.source_hash[:16]}.sqlite"
+    )
+    write_snapshot(generation_path, snapshot, nodes, edges)
+    pointer_path = target_directory / validated_pointer_name
+    payload = canonical_json(
+        {
+            "schema_version": snapshot.schema_version,
+            "builder_version": snapshot.builder_version,
+            "source_hash": snapshot.source_hash,
+            "built_at": snapshot.built_at,
+            "file": generation_path.name,
+        }
+    ).encode("utf-8")
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix=f".{validated_pointer_name}.",
+        suffix=".tmp",
+        dir=str(target_directory),
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _atomic_replace(temp_path, pointer_path)
+    except BaseException:
+        _cleanup_temp(temp_path)
+        raise
+    return generation_path, pointer_path
+
+
+def _resolve_manifest(path: Path) -> tuple[Path, str]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise KnowledgeGraphError("invalid graph manifest") from exc
+    if not isinstance(payload, dict):
+        raise KnowledgeGraphError("invalid graph manifest")
+    try:
+        file_name = _validate_plain_filename(payload.get("file"))
+    except KnowledgeGraphError as exc:
+        raise KnowledgeGraphError("invalid graph manifest") from exc
+    candidate = path.parent / file_name
+    if _is_link_or_junction(candidate):
+        raise KnowledgeGraphError("graph generation must not be a symlink")
+    if not candidate.exists() or not candidate.is_file():
+        raise KnowledgeGraphError("graph generation is missing")
+    uri = candidate.resolve().as_uri() + "?mode=ro&immutable=1"
+    return candidate, uri
+
+
+def _read_status_from_connection(
+    connection: sqlite3.Connection,
+) -> dict[str, Any]:
+    table_rows = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    tables = {row[0] for row in table_rows}
+    if not {"kg_snapshots", "kg_nodes", "kg_edges"} <= tables:
+        raise KnowledgeGraphError("graph schema tables are missing")
+    snapshot_count = connection.execute(
+        "SELECT COUNT(*) FROM kg_snapshots"
+    ).fetchone()[0]
+    if snapshot_count != 1:
+        raise KnowledgeGraphError("graph snapshot row invariant failed")
+    row = connection.execute(
+        "SELECT snapshot_id, schema_version, builder_version, built_at, "
+        "source_hash, demo, node_count, edge_count, pillars_json, "
+        "counts_by_kind_json, counts_by_subsystem_json FROM kg_snapshots"
+    ).fetchone()
+    if row is None:
+        raise KnowledgeGraphError("graph snapshot row is missing")
+    if row["snapshot_id"] != 1:
+        raise KnowledgeGraphError("graph snapshot id invariant failed")
+    if row["schema_version"] != SCHEMA_VERSION:
+        raise KnowledgeGraphSchemaError("graph schema version is incompatible")
+    stored_node_count = row["node_count"]
+    stored_edge_count = row["edge_count"]
+    if (
+        isinstance(stored_node_count, bool)
+        or not isinstance(stored_node_count, int)
+        or stored_node_count < 0
+        or isinstance(stored_edge_count, bool)
+        or not isinstance(stored_edge_count, int)
+        or stored_edge_count < 0
+    ):
+        raise KnowledgeGraphError("graph snapshot counts are invalid")
+    actual_node_count = connection.execute(
+        "SELECT COUNT(*) FROM kg_nodes"
+    ).fetchone()[0]
+    actual_edge_count = connection.execute(
+        "SELECT COUNT(*) FROM kg_edges"
+    ).fetchone()[0]
+    if (
+        actual_node_count != stored_node_count
+        or actual_edge_count != stored_edge_count
+    ):
+        raise KnowledgeGraphError("graph snapshot counts do not match stored rows")
+    try:
+        pillars = json.loads(row["pillars_json"])
+        counts_by_kind = json.loads(row["counts_by_kind_json"])
+        counts_by_subsystem = json.loads(row["counts_by_subsystem_json"])
+    except (TypeError, ValueError) as exc:
+        raise KnowledgeGraphError("graph snapshot metadata is invalid") from exc
+    if not isinstance(pillars, list) or not all(
+        isinstance(pillar, str) for pillar in pillars
+    ):
+        raise KnowledgeGraphError("graph snapshot metadata is invalid")
+    for counts in (counts_by_kind, counts_by_subsystem):
+        if not isinstance(counts, dict):
+            raise KnowledgeGraphError("graph snapshot metadata is invalid")
+        for key, value in counts.items():
+            if (
+                not isinstance(key, str)
+                or isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                raise KnowledgeGraphError("graph snapshot metadata is invalid")
+    return {
+        "snapshot_id": 1,
+        "schema_version": row["schema_version"],
+        "builder_version": row["builder_version"],
+        "built_at": row["built_at"],
+        "source_hash": row["source_hash"],
+        "demo": bool(row["demo"]),
+        "node_count": actual_node_count,
+        "edge_count": actual_edge_count,
+        "counts_by_kind": counts_by_kind,
+        "counts_by_subsystem": counts_by_subsystem,
+        "pillars": pillars,
+        "fts5_available": "kg_nodes_fts" in tables,
+    }
+
+
+def read_graph_status(configured_path: Path) -> dict[str, Any] | None:
+    path = _validate_local_path(configured_path)
+    if _is_link_or_junction(path):
+        raise KnowledgeGraphError("graph path must not be a symlink")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise KnowledgeGraphError("graph path must be a regular file")
+    if path.suffix.lower() == ".json":
+        _, uri = _resolve_manifest(path)
+    else:
+        uri = path.resolve().as_uri() + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        raise KnowledgeGraphError("graph source is unavailable") from exc
+    try:
+        connection.row_factory = sqlite3.Row
+        return _read_status_from_connection(connection)
+    except KnowledgeGraphError:
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise KnowledgeGraphError("graph source is unreadable") from exc
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass

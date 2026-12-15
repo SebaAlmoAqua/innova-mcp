@@ -14,6 +14,8 @@ from innova_reader import (
     catalog,
     cosecha,
     incident_memory,
+    kg_model,
+    kg_sqlite,
     plant_lookups,
     sap_packing,
     scale_correlation,
@@ -85,7 +87,13 @@ def test_lists_only_the_catalog_tools():
         "sap_packing_incidents",
         "incident_memory_search",
         "incident_memory_record",
+        "innova_graph_status",
     }
+    assert set(tools["innova_graph_status"].input_schema["properties"]) == set()
+    assert (
+        set(tools["innova_graph_status"].input_schema.get("required", []))
+        == set()
+    )
     assert set(tools["incident_memory_search"].input_schema["properties"]) == {
         "case_id",
         "component",
@@ -3646,3 +3654,254 @@ def test_incident_memory_search_returns_redacted_source_error_on_directory_path(
         "warning": incident_memory.INCIDENT_MEMORY_WARNING,
     }
     assert str(tmp_path) not in json.dumps(search)
+
+
+def _server_graph():
+    nodes = (
+        kg_model.GraphNode(
+            "form:285",
+            "form",
+            "cosecha",
+            "Guías de Despacho",
+            "dbo.base_guiitems",
+            attributes={
+                "incident_hints": {
+                    "component": "scale_terminal",
+                    "operation": "record_unit",
+                    "error_code": "sql_datetime_conversion",
+                }
+            },
+        ),
+        kg_model.GraphNode(
+            "table:dbo.proc_packs",
+            "table",
+            "sap_packing",
+            "dbo.proc_packs",
+            "sys.tables",
+        ),
+        kg_model.GraphNode(
+            "script:21",
+            "script",
+            "cosecha",
+            "Script 21",
+            "dbo.base_guiitems",
+            attributes={"script_kind": "ironpython_unitop"},
+        ),
+        kg_model.GraphNode(
+            "layout:412",
+            "layout",
+            "cosecha",
+            "Diseño 412",
+            "dbo.base_guiitems",
+            tier="layout",
+        ),
+    )
+    edges = (
+        kg_model.GraphEdge(
+            "form:285",
+            "table:dbo.proc_packs",
+            "reads",
+            "config_join",
+            "reference",
+            "demo_form_packs",
+        ),
+        kg_model.GraphEdge(
+            "form:285",
+            "layout:412",
+            "uses_layout",
+            "explicit_fk",
+            "membership",
+            "demo_form_layout",
+            impact_reverse=True,
+        ),
+        kg_model.GraphEdge(
+            "script:21",
+            "form:285",
+            "analyzes",
+            "static_parse",
+            "dependency",
+            "demo_script_form",
+            impact_forward=True,
+            path_allowed=False,
+        ),
+    )
+    source_hash = kg_model.compute_source_hash(
+        {
+            "pillars": ["cosecha"],
+            "nodes": [node.node_id for node in nodes],
+            "edges": [edge.evidence_ref for edge in edges],
+        }
+    )
+    snapshot = kg_model.build_snapshot_metadata(
+        nodes,
+        edges,
+        built_at="2026-12-15T12:00:00+00:00",
+        source_hash=source_hash,
+        pillars=("cosecha",),
+        demo=False,
+    )
+    return snapshot, nodes, edges
+
+
+def test_innova_graph_status_demo_is_deterministic_and_ignores_env(
+    tmp_path, monkeypatch
+):
+    from innova_reader.demo import demo_graph_data
+
+    snapshot, _, _ = demo_graph_data()
+    missing = tmp_path / "missing.sqlite"
+    for env_value in (str(missing), ":memory:"):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", env_value)
+        first = call("innova_graph_status", {})
+        second = call("innova_graph_status", {})
+        assert first == second
+        assert first["status"] == "ok"
+        assert first["demo"] is True
+        assert first["snapshot_id"] == 1
+        assert first["schema_version"] == kg_model.SCHEMA_VERSION
+        assert first["node_count"] == snapshot.node_count
+        assert first["edge_count"] == snapshot.edge_count
+        assert first["counts_by_kind"] == snapshot.counts_by_kind
+        assert first["counts_by_subsystem"] == snapshot.counts_by_subsystem
+        assert first["pillars"] == list(snapshot.pillars)
+        assert first["warning"] == kg_model.GRAPH_WARNING
+        assert first["stale_warning"] == kg_model.GRAPH_STALE_WARNING
+        assert isinstance(first["fts5_available"], bool)
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_status_live_unavailable_paths(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    expected = {
+        "status": "source_unavailable",
+        "demo": False,
+        "warning": kg_model.GRAPH_WARNING,
+    }
+    monkeypatch.delenv("INNOVA_GRAPH_DB", raising=False)
+    assert counting_call(source, "innova_graph_status", {}) == expected
+    for invalid in (
+        "",
+        "   ",
+        ":memory:",
+        "file:graph.sqlite",
+        "relative/graph.sqlite",
+        "\\\\server\\share\\graph.sqlite",
+        "//server/share/graph.sqlite",
+    ):
+        monkeypatch.setenv("INNOVA_GRAPH_DB", invalid)
+        assert counting_call(source, "innova_graph_status", {}) == expected
+
+    missing = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(missing))
+    assert counting_call(source, "innova_graph_status", {}) == expected
+    assert not missing.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_innova_graph_status_live_source_errors_are_redacted(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    expected = {
+        "status": "source_error",
+        "demo": False,
+        "warning": kg_model.GRAPH_WARNING,
+    }
+
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(directory))
+    payload = counting_call(source, "innova_graph_status", {})
+    assert payload == expected
+    assert str(directory) not in json.dumps(payload)
+
+    corrupt = tmp_path / "corrupt.sqlite"
+    corrupt.write_bytes(b"not a sqlite database secret detail")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(corrupt))
+    payload = counting_call(source, "innova_graph_status", {})
+    assert payload == expected
+    assert str(corrupt) not in json.dumps(payload)
+    assert "not a sqlite database" not in json.dumps(payload)
+
+    malformed = tmp_path / "current.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(malformed))
+    payload = counting_call(source, "innova_graph_status", {})
+    assert payload == expected
+    assert str(malformed) not in json.dumps(payload)
+
+
+def test_innova_graph_status_reports_schema_incompatible(tmp_path, monkeypatch):
+    import sqlite3
+
+    from innova_reader.server import _Unconfigured
+
+    snapshot, nodes, edges = _server_graph()
+    target = tmp_path / "graph.sqlite"
+    kg_sqlite.write_snapshot(target, snapshot, nodes, edges)
+    connection = sqlite3.connect(str(target))
+    try:
+        connection.execute(
+            "UPDATE kg_snapshots SET schema_version = '9.9.9' WHERE snapshot_id = 1"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(target))
+    payload = counting_call(_Unconfigured(), "innova_graph_status", {})
+    assert payload == {
+        "status": "schema_incompatible",
+        "demo": False,
+        "warning": kg_model.GRAPH_WARNING,
+    }
+    assert str(target) not in json.dumps(payload)
+
+
+def test_innova_graph_status_reads_direct_sqlite_and_manifest(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    snapshot, nodes, edges = _server_graph()
+    source = _Unconfigured()
+    expected_common = {
+        "status": "ok",
+        "demo": False,
+        "snapshot_id": 1,
+        "schema_version": snapshot.schema_version,
+        "builder_version": snapshot.builder_version,
+        "built_at": snapshot.built_at,
+        "source_hash": snapshot.source_hash,
+        "node_count": 4,
+        "edge_count": 3,
+        "counts_by_kind": snapshot.counts_by_kind,
+        "counts_by_subsystem": snapshot.counts_by_subsystem,
+        "pillars": ["cosecha"],
+        "fts5_available": kg_sqlite.fts5_supported(),
+        "stale_warning": kg_model.GRAPH_STALE_WARNING,
+        "warning": kg_model.GRAPH_WARNING,
+    }
+
+    direct = tmp_path / "direct.sqlite"
+    kg_sqlite.write_snapshot(direct, snapshot, nodes, edges)
+    before = direct.read_bytes()
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(direct))
+    direct_payload = counting_call(source, "innova_graph_status", {})
+    assert direct_payload == expected_common
+    assert str(direct) not in json.dumps(direct_payload)
+    assert direct.read_bytes() == before
+
+    directory = tmp_path / "graph dir #1"
+    directory.mkdir()
+    generation, pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(pointer))
+    manifest_payload = counting_call(source, "innova_graph_status", {})
+    assert manifest_payload == expected_common
+    assert str(directory) not in json.dumps(manifest_payload)
+    assert generation.name not in json.dumps(manifest_payload)
