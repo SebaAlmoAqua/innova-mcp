@@ -210,6 +210,42 @@ SCALE_INCIDENT_CONTEXT_UNAVAILABLE = {
         "arguments": {"event_ref": "1042", "lookback_hours": 24},
     },
 }
+SAP_PACKING_INCIDENTS = {
+    "jsonrpc": "2.0",
+    "id": 24,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+SAP_PACKING_INCIDENTS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 25,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+SAP_PACKING_INCIDENTS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -305,6 +341,7 @@ def test_stdio_server_serves_the_demo_catalog():
     env.pop("INNOVA_COSECHA_REVEAL_SQL", None)
     env.pop("INNOVA_DEVICES", None)
     env.pop("INNOVA_DEVICE_ADDRESSES", None)
+    env.pop("INNOVA_SAP_PACKING", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -341,6 +378,7 @@ def test_stdio_server_serves_the_demo_catalog():
             "scale_incident_context",
             "device_inventory",
             "device_status",
+            "sap_packing_incidents",
         }
 
         _send(process, SEARCH)
@@ -488,6 +526,27 @@ def test_stdio_server_serves_the_demo_catalog():
         assert unknown["status"] == "not_found"
         assert unknown["demo"] is True
         assert unknown["device"] is None
+
+        _send(process, SAP_PACKING_INCIDENTS)
+        sap = json.loads(_reply(process, 24)["result"]["content"][0]["text"])
+        assert sap["status"] == "ok"
+        assert sap["demo"] is True
+        assert sap["classification"] == "sap_service_degradation"
+        assert sap["start"] == "2026-12-15T10:30:00-03:00"
+        assert sap["end"] == "2026-12-15T10:50:00-03:00"
+        assert sap["max_rows"] == 500
+        assert sap["total_packs"] > 0
+        assert sap["rejected_count"] > 0
+        assert sap["affected_lots"] == ["SYN-LOT-901"]
+        assert "Historical replica packing integration evidence only" in sap["warning"]
+        assert "Error de programa o inconsistencia" not in json.dumps(sap)
+
+        _send(process, SAP_PACKING_INCIDENTS_INVALID)
+        invalid_sap = json.loads(
+            _reply(process, 25)["result"]["content"][0]["text"]
+        )
+        assert invalid_sap["error"] == "invalid_window"
+        assert set(invalid_sap) == {"error", "detail"}
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -497,6 +556,7 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_DEVICES", None)
+    env.pop("INNOVA_SAP_PACKING", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -549,6 +609,16 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
         assert context["correlation"] is None
         assert "indirect" in context["warning"].lower()
         assert "demo-scale-001" not in json.dumps(context)
+
+        _send(process, SAP_PACKING_INCIDENTS_UNAVAILABLE)
+        sap = json.loads(
+            _reply(process, 26)["result"]["content"][0]["text"]
+        )
+        assert sap["status"] == "source_unavailable"
+        assert sap["demo"] is False
+        assert sap["classification"] == "unavailable"
+        assert sap["total_packs"] == 0
+        assert "SYN-LOT-901" not in json.dumps(sap)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

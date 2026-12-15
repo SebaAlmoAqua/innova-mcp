@@ -5,7 +5,14 @@ from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter, device_status, devices, plant_lookups, sql_catalog
+from innova_reader import (
+    adapter,
+    device_status,
+    devices,
+    plant_lookups,
+    sap_packing,
+    sql_catalog,
+)
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
@@ -57,17 +64,18 @@ class FakeConnection:
 
 
 def install_fake_pyodbc(
-    monkeypatch, rows=(), error=None, description=None, pages=None
+    monkeypatch, rows=(), error=None, description=None, pages=None, error_type=None
 ):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
+    module.OperationalError = type("OperationalError", (module.Error,), {})
     connection = FakeConnection(rows, description, pages=pages)
     calls = []
 
     def connect(connection_string, **kwargs):
         calls.append((connection_string, kwargs))
         if error is not None:
-            raise module.Error(error)
+            raise (error_type or module.Error)(error)
         connection.kwargs = kwargs
         return connection
 
@@ -1960,3 +1968,156 @@ def test_device_status_failure_is_redacted(monkeypatch):
     assert "SELECT" not in message
     assert "base_devices" not in message
     assert "innova-sql" not in message
+
+
+SAP_START = datetime(2026, 12, 15, 10, 30, tzinfo=PLANT_TZ)
+SAP_END = datetime(2026, 12, 15, 10, 56, tzinfo=PLANT_TZ)
+
+
+def test_sap_packing_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv(sap_packing.SAP_PACKING_ENV, raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.sap_packing_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.sap_packing_records(SAP_START, SAP_END, 500)
+
+    assert "INNOVA_SAP_PACKING" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_sap_packing_reads_fixed_parameterized_proc_packs_query(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    rows = [
+        (
+            1,
+            datetime(2026, 12, 15, 10, 35),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            1,
+            2,
+            "ok",
+        ),
+        (
+            2,
+            datetime(2026, 12, 15, 10, 36),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            3,
+            5,
+            "sap_program_or_inconsistency",
+        ),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.sap_packing_available() is True
+    records, truncated = catalog.sap_packing_records(SAP_START, SAP_END, 500)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?)")
+    assert "FROM dbo.proc_packs AS p" in statement
+    assert "WHERE p.regtime >= ? AND p.regtime < ?" in statement
+    assert "ORDER BY p.regtime, p.id" in statement
+    assert "itgr_wsstaging" not in statement.lower()
+    assert "proc_unitoplog" not in statement.lower()
+    assert "cus_sapbarcode" not in statement.lower()
+    assert params == [
+        501,
+        datetime(2026, 12, 15, 10, 30),
+        datetime(2026, 12, 15, 10, 56),
+    ]
+    assert connection.cursor_instance.fetchmany_limits == [501]
+    assert truncated is False
+    assert len(records) == 2
+    assert records[0].pack_id == 1
+    assert records[0].regtime == datetime(2026, 12, 15, 10, 35, tzinfo=PLANT_TZ)
+    assert records[0].station_id == 201
+    assert records[0].lot_code == "SYN-LOT-901"
+    assert records[0].material_code == "SYN-MAT-A"
+    assert records[0].reason_code == "ok"
+    assert records[1].reason_code == "sap_program_or_inconsistency"
+
+
+def test_sap_packing_timeout_maps_to_timeout_error(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    module.OperationalError = type("OperationalError", (module.Error,), {})
+
+    def connect(connection_string, **kwargs):
+        raise module.OperationalError("[HYT00] Query timeout expired innova-sql")
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+
+    with pytest.raises(TimeoutError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").sap_packing_records(
+            SAP_START, SAP_END, 10
+        )
+
+    assert "innova-sql" not in str(caught.value)
+    assert "HYT00" not in str(caught.value)
+
+
+def test_sap_packing_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT dbo.proc_packs server innova-sql login failed secret",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").sap_packing_records(
+            SAP_START, SAP_END, 10
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "proc_packs" not in message
+    assert "innova-sql" not in message
+    assert "secret" not in message
+
+
+@pytest.mark.parametrize(
+    "start, end, max_rows, code",
+    [
+        (SAP_START, SAP_END, True, "invalid_limit"),
+        (SAP_START, SAP_END, 0, "invalid_limit"),
+        (SAP_START, SAP_END, 2001, "invalid_limit"),
+        (SAP_START, SAP_START, 10, "invalid_window"),
+        (
+            SAP_START,
+            datetime(2026, 12, 15, 16, 30, 1, tzinfo=PLANT_TZ),
+            10,
+            "invalid_window",
+        ),
+    ],
+)
+def test_sap_packing_validates_before_read(monkeypatch, start, end, max_rows, code):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(sap_packing.SapPackingError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").sap_packing_records(
+            start, end, max_rows
+        )
+
+    assert caught.value.code == code
+    assert calls == []
+    assert connection.cursor_instance.executed == []

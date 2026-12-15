@@ -1,14 +1,15 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Seventeen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Eighteen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
 plant lookups for materials, orders and lots, bounded scale incident
 evidence search with opt-in historical log reads, bounded single-event scale
 historical context with opt-in log and device reads, bounded passive device
-inventory with opt-in historical configuration reads, and passive device
-status evidence with opt-in historical reads.
+inventory with opt-in historical configuration reads, passive device status
+evidence with opt-in historical reads, and bounded SAP packing integration
+rejection diagnostics with opt-in historical reads.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import datetime
 from typing import Annotated, Any, Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
@@ -30,6 +32,7 @@ from . import (
     incidents,
     plant_lookups,
     report_engine,
+    sap_packing,
     scale_correlation,
     sql_catalog,
 )
@@ -102,7 +105,14 @@ INSTRUCTIONS = (
     "device_id with INNOVA_DEVICES opt-in and otherwise returns unavailable "
     "with source_unavailable without demo fallback; printer categories are "
     "untimestamped snapshots, event codes are never diagnosed, and no result "
-    "proves live connectivity."
+    "proves live connectivity. "
+    "sap_packing_incidents detects, summarizes minute-by-minute, and classifies "
+    "SAP packing integration rejections from dbo.proc_packs in a bounded "
+    "plant-local half-open window (at most 6 hours); historical reads require "
+    "INNOVA_SAP_PACKING opt-in and otherwise return source_unavailable with "
+    "demo=false without demo fallback. Reason codes are allowlisted and raw "
+    "status text, SOAP XML, barcodes or usernames are never returned; no "
+    "result proves a hardware or cable fault."
 )
 
 
@@ -222,6 +232,14 @@ class _Unconfigured:
     def orders_by_source_lots(
         self, lot_ids: Sequence[int]
     ) -> list[dict[str, Any]]:
+        raise CatalogUnavailable(self._detail)
+
+    def sap_packing_available(self) -> bool:
+        return False
+
+    def sap_packing_records(
+        self, start: datetime, end: datetime, max_rows: int
+    ) -> tuple[tuple[sap_packing.PackingIntegrationRecord, ...], bool]:
         raise CatalogUnavailable(self._detail)
 
 
@@ -1002,6 +1020,70 @@ def build_server(source: Source) -> MCPServer:
         except DeviceStatusError as exc:
             return {"error": exc.code, "detail": str(exc)}
         result["demo"] = bool(getattr(source, "is_demo", False))
+        return result
+
+    @server.tool(
+        description=(
+            "Detect, summarize minute-by-minute, and classify SAP packing "
+            "integration rejections from dbo.proc_packs in a bounded "
+            "plant-local half-open ISO-8601 window with explicit -03:00 "
+            "offset (start < end, at most 6 hours). max_rows is 1-2000, "
+            "default 500. Summarizes OK, rejected and other packs by reason, "
+            "station and minute without exposing raw status text, SOAP XML, "
+            "barcodes or usernames. Historical reads require INNOVA_SAP_PACKING "
+            "opt-in; otherwise returns source_unavailable with demo=false and "
+            "never falls back to demo. Does not prove a hardware or cable "
+            "fault."
+        )
+    )
+    def sap_packing_incidents(
+        start: str,
+        end: str,
+        max_rows: _ToolInt = sap_packing.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        try:
+            request = sap_packing.parse_sap_packing_request(
+                start=start, end=end, max_rows=max_rows
+            )
+        except sap_packing.SapPackingError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        demo = bool(getattr(source, "is_demo", False))
+
+        def failure(status: str, demo_value: bool) -> dict:
+            return {
+                "status": status,
+                "demo": demo_value,
+                "classification": "unavailable",
+                "total_packs": 0,
+                "warning": sap_packing.SAP_PACKING_WARNING,
+            }
+
+        records_callable = getattr(source, "sap_packing_records", None)
+        if not callable(records_callable):
+            return failure("source_unavailable", False)
+        if not demo:
+            availability = getattr(source, "sap_packing_available", None)
+            if not callable(availability):
+                return failure("source_unavailable", False)
+            try:
+                allowed = bool(availability())
+            except Exception:
+                return failure("source_unavailable", False)
+            if not allowed:
+                return failure("source_unavailable", False)
+        try:
+            records, truncated = records_callable(
+                request.start, request.end, request.max_rows
+            )
+            result = sap_packing.analyze_sap_packing(
+                records, request=request, truncated=truncated
+            )
+        except TimeoutError:
+            return failure("source_timeout", demo)
+        except Exception:
+            return failure("source_error", demo)
+        result["demo"] = demo
         return result
 
     return server

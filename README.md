@@ -25,6 +25,7 @@ flowchart TD
     B --> AC["scale_incident_search: bounded scale script-error evidence"]
     B --> AG["scale_incident_context: bounded single-event historical context"]
     B --> AE["device_inventory: bounded passive device configuration"]
+    B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -59,6 +60,10 @@ flowchart TD
     AFE -->|"--demo"| H
     AFE -->|"INNOVA_DEVICES=1 historical adapter"| I
     AFE -->|"not opted in or no source"| AF
+    AI --> AJ["SAP packing domain: typed window, allowlisted reasons, station/minute summaries"]
+    AJ -->|"--demo"| H
+    AJ -->|"INNOVA_SAP_PACKING=1 historical adapter"| I
+    AJ -->|"not opted in or no source"| AF
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -154,6 +159,16 @@ root, select the virtual environment's Python executable and pass
     nonnumeric search event refs are rejected. Results are indirect historical
     evidence only and never assert a specific box, successful print, cable
     fault or root cause.
+18. Call `sap_packing_incidents` with
+    `{"start":"2026-12-15T10:30:00-03:00","end":"2026-12-15T10:50:00-03:00"}`
+    to detect, summarize minute-by-minute and classify SAP packing integration
+    rejections from `dbo.proc_packs`. Historical reads require local
+    `INNOVA_SAP_PACKING=1`; otherwise the tool returns
+    `status: "source_unavailable"` with `demo: false` and never falls back to
+    demo data. In `--demo` it returns a synthetic multi-station
+    `sap_service_degradation` episode marked `demo: true`. Raw status text,
+    SOAP XML, barcodes and usernames are never returned, and no result proves
+    a hardware or cable fault.
 
 ## Safety boundaries
 
@@ -207,6 +222,17 @@ placeholders and escape `LIKE` wildcards with `ESCAPE '\'`. Validation failures
 map to `invalid_filter` or `invalid_pagination` before any source read;
 connection and query failures map to `catalog_unavailable` with redacted
 details.
+
+`sap_packing_incidents` is opt-in only (`INNOVA_SAP_PACKING=1`) and runs one
+fixed, parameterized, index-backed `dbo.proc_packs` read. It never touches
+`dbo.itgr_wsstaging` or `dbo.proc_unitoplog` and never selects
+`cus_SAPBarcode`, raw `custom_itgrstatusinfo`, XML, usernames or IP addresses.
+A SQL `CASE` allowlists reason codes and Python normalizes unknown text to
+`other_sap_rejection`, so raw status text, SOAP XML, barcodes and usernames
+never leave the adapter. Responses are bounded historical replica evidence
+only and never prove a hardware or cable fault; outside `--demo` a disabled or
+unconfigured source returns `source_unavailable` with `demo: false` and no
+demo fallback.
 
 ## Operational plant lookups
 
@@ -430,6 +456,93 @@ connectivity or fault-diagnosis claims.
   printer with an allowlisted `ok` category, an inactive device and a device
   with no status evidence; responses are marked `demo: true`.
 
+## SAP packing incidents
+
+`sap_packing_incidents(start, end, max_rows=500)` detects, summarizes
+minute-by-minute, and classifies SAP packing integration rejections through
+the pure `innova_reader/sap_packing.py` domain and the fixed parameterized
+`innova_reader/sap_packing_sql.py` reader.
+
+- `start` and `end` are required strict ISO-8601 datetimes with an explicit
+  plant offset of `-03:00`. Naive timestamps, `Z`, UTC or other offsets fail
+  with `error: "invalid_window"`. The window is half-open `[start, end)`,
+  `start` must be earlier than `end`, and it may not exceed 6 hours.
+- `max_rows` is a strict integer from 1 to 2000, default 500; booleans and
+  out-of-range values fail with `error: "invalid_limit"`. Validation runs
+  before any source read and returns only `error` and a safe `detail`.
+- The server calls optional
+  `source.sap_packing_records(start, end, max_rows)` only when the configured
+  source exposes that callable and, outside `--demo`, its
+  `sap_packing_available()` gate returns truthy. Historical reads require the
+  explicit local `INNOVA_SAP_PACKING=1` opt-in; opt-out, missing
+  `INNOVA_SERVER`, unconfigured sources or a disabled gate return
+  `status: "source_unavailable"` with `demo: false`, `classification:
+  "unavailable"`, `total_packs: 0` and no demo fallback. Source timeouts map to
+  `source_timeout` and other failures to `source_error` without echoing raw
+  exception details.
+- The adapter runs one fixed, parameterized, index-backed statement against
+  `dbo.proc_packs` joined left to `dbo.proc_stations`, `dbo.proc_lots` and
+  `dbo.proc_materials`, selecting only `p.id`, `p.regtime`, `p.station`,
+  `s.name`, `p.lot`, `l.code`, `p.material`, `m.code`, `p.rtype`,
+  `p.custom_itgrstatus` and a SQL `CASE` allowlist over
+  `p.custom_itgrstatusinfo`. It never touches `dbo.itgr_wsstaging` or
+  `dbo.proc_unitoplog` and never selects `cus_SAPBarcode`, raw
+  `custom_itgrstatusinfo`, XML, usernames or IP addresses. The query uses
+  `SELECT TOP (?)` with `max_rows + 1`, the half-open
+  `p.regtime >= ? AND p.regtime < ?` predicate, `ORDER BY p.regtime, p.id`,
+  naive plant-local parameter datetimes and a bounded `fetchmany` read. A
+  timeout `pyodbc.OperationalError` with `HYT00`/timeout maps to `TimeoutError`;
+  other `pyodbc.Error` failures map to redacted `CatalogUnavailable`.
+- Allowlisted reason codes are `empty`, `ok`, `sap_program_or_inconsistency`,
+  `weight_out_of_range`, `units_mismatch` and `other_sap_rejection`. Raw
+  status text matching the known Spanish program/weight/unit messages maps to
+  the canonical code; any other non-empty text becomes `other_sap_rejection`
+  and is never echoed. Rejected records with `empty` or `ok` reasons are
+  normalized to `other_sap_rejection`.
+- Response fields are `status`, `start`, `end`, `half_open`, `max_rows`,
+  `truncated`, `classification`, `total_packs`, `ok_count`, `rejected_count`,
+  `other_count`, `rejection_rate`, `by_reason` (sorted by count descending
+  then code ascending), `by_station` (`station_id`, `station_name`,
+  `ok_count`, `rejected_count`, `pending_count`, `first_rejection`,
+  `last_rejection`; sorted by rejected count descending then station id
+  ascending with `null` last; includes stations with OK-only activity),
+  `by_minute` (`minute` in `YYYY-MM-DDTHH:MM-03:00`, `ok`, `rejected`,
+  `other`; chronological, only minutes with activity), `affected_lots` (sorted
+  unique non-empty rejected lot codes capped at 50 with
+  `affected_lots_truncated`), `affected_materials_count`,
+  `overlapping_ok_and_rejected_pairs`, `warning` and `demo`. `status` is
+  `ok`, `no_matching_evidence`, `truncated` or a safe source failure status.
+- Classification is `no_activity` when `total_packs` is zero, `healthy` when
+  no pack was rejected, `sap_service_degradation` when a
+  `sap_program_or_inconsistency` rejection exists and either at least two
+  stations rejected packs or at least one `(lot_id, material_id)` pair inside
+  the window has both an OK and a rejected pack,
+  `business_validation_rejection` when all rejection reasons are
+  `weight_out_of_range`/`units_mismatch`, and `isolated_sap_rejection`
+  otherwise.
+- Reviewers read only historical replica data. Results never expose raw SOAP
+  XML, raw status text, barcodes or usernames and never prove a hardware or
+  cable fault.
+- In `--demo` mode a deterministic synthetic episode on lot `SYN-LOT-901`
+  with synthetic materials `SYN-MAT-A`/`SYN-MAT-B` and synthetic stations
+  `Empaque Demo 1`/`Empaque Demo 2` shows prior OK packs at
+  `2026-12-15T10:35:00-03:00`..`10:36:30-03:00` followed by multi-station
+  `sap_program_or_inconsistency` rejections through `10:45:00-03:00`, which
+  classifies as `sap_service_degradation` with `demo: true`.
+
+Example MCP arguments for the demo window:
+
+```json
+{
+  "name": "sap_packing_incidents",
+  "arguments": {
+    "start": "2026-12-15T10:30:00-03:00",
+    "end": "2026-12-15T10:50:00-03:00",
+    "max_rows": 500
+  }
+}
+```
+
 ## SQL Server catalog metadata
 
 - `sql_tables(query?, schema?, page=1, page_size=25)` pages non-system tables
@@ -648,7 +761,14 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-17-tool discovery and `report_analyze`/`lot_cross_report` round-trips. Scale
+18-tool discovery and `report_analyze`/`lot_cross_report` round-trips. SAP
+packing coverage includes strict half-open `-03:00` window and limit
+validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
+reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
+classifications, minute/station aggregation and lot capping, the fixed
+parameterized `dbo.proc_packs` query excluding staging, unit-oplog and barcode
+tables, timeout/error redaction, and demo plus unconfigured stdio round-trips.
+Scale
 incident coverage includes the MCP tool contract, deterministic demo Spanish
 script-error evidence marked `demo: true`, no-source `source_unavailable`
 without demo fallback, typed invalid-window/limit validation before source
@@ -692,6 +812,8 @@ innova_reader/scale_correlation.py pure historical scale correlation domain
 innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure
 innova_reader/device_status.py pure passive device status view, freshness and safe codes
 innova_reader/device_status_sql.py fixed parameterized device status evidence reader
+innova_reader/sap_packing.py   pure SAP packing rejection validation, redaction and summaries
+innova_reader/sap_packing_sql.py fixed parameterized SAP packing evidence reader
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -713,7 +835,11 @@ specific box, successful print, cable fault or root cause. Passive device invent
 opt-in configuration evidence only (`INNOVA_DEVICES=1`, optional validated
 IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`) plus opt-in passive historical
 device status evidence (`device_status`, same `INNOVA_DEVICES=1` gate); it
-never contacts devices, probes connectivity or reports live status. This tool is a catalog reader
+never contacts devices, probes connectivity or reports live status. SAP
+packing integration rejection diagnostics are opt-in historical replica
+evidence only (`INNOVA_SAP_PACKING=1`), summarized from indexed `dbo.proc_packs`
+rows without exposing raw status text, SOAP XML, barcodes or usernames and
+without proving a hardware or cable fault. This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
 bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
 Innova client or a general SQL console.

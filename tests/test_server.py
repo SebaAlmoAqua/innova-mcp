@@ -14,6 +14,7 @@ from innova_reader import (
     catalog,
     cosecha,
     plant_lookups,
+    sap_packing,
     scale_correlation,
     sql_catalog,
 )
@@ -80,6 +81,16 @@ def test_lists_only_the_catalog_tools():
         "scale_incident_context",
         "device_inventory",
         "device_status",
+        "sap_packing_incidents",
+    }
+    assert set(tools["sap_packing_incidents"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "max_rows",
+    }
+    assert set(tools["sap_packing_incidents"].input_schema["required"]) == {
+        "start",
+        "end",
     }
     assert set(tools["scale_incident_context"].input_schema["properties"]) == {
         "event_ref",
@@ -2815,3 +2826,413 @@ def test_scale_incident_context_rejects_non_mapping_source_payload(
     assert payload["correlation"] is None
     assert calls == []
     assert "RAW_MAPPING_SENTINEL_7319" not in json.dumps(payload)
+
+
+SAP_PACKING_START = "2026-12-15T10:30:00-03:00"
+SAP_PACKING_END = "2026-12-15T10:50:00-03:00"
+
+
+class SapPackingSource:
+    """Source exposing only the optional sap_packing seam."""
+
+    def __init__(
+        self,
+        records=(),
+        truncated=False,
+        error=None,
+        *,
+        is_demo=False,
+        available=True,
+    ):
+        self.records = tuple(records)
+        self.truncated = truncated
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def sap_packing_available(self):
+        return self.available
+
+    def sap_packing_records(self, start, end, max_rows):
+        self.calls.append((start, end, max_rows))
+        if self.error is not None:
+            raise self.error
+        return self.records, self.truncated
+
+
+class SapPackingNoGateSource:
+    """Demo-like source exposing only sap_packing_records."""
+
+    def __init__(self, records=(), *, is_demo=False):
+        self.records = tuple(records)
+        self.calls = []
+        self.is_demo = is_demo
+
+    def sap_packing_records(self, start, end, max_rows):
+        self.calls.append((start, end, max_rows))
+        return self.records, False
+
+
+def _sap_record(
+    pack_id,
+    minute,
+    *,
+    station_id=201,
+    station_name="Empaque Demo 1",
+    lot_id=9901,
+    lot_code="SYN-LOT-901",
+    material_id=9901,
+    material_code="SYN-MAT-A",
+    rtype=1,
+    itgr_status=2,
+    reason_code="ok",
+):
+    plant = timezone(timedelta(hours=-3))
+    return sap_packing.PackingIntegrationRecord(
+        pack_id=pack_id,
+        regtime=datetime(2026, 12, 15, 10, minute, tzinfo=plant),
+        station_id=station_id,
+        station_name=station_name,
+        lot_id=lot_id,
+        lot_code=lot_code,
+        material_id=material_id,
+        material_code=material_code,
+        rtype=rtype,
+        itgr_status=itgr_status,
+        reason_code=reason_code,
+    )
+
+
+def test_sap_packing_incidents_tool_returns_deterministic_demo_degradation():
+    payload = call(
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["start"] == SAP_PACKING_START
+    assert payload["end"] == SAP_PACKING_END
+    assert payload["half_open"] is True
+    assert payload["max_rows"] == 500
+    assert payload["truncated"] is False
+    assert payload["total_packs"] > 0
+    assert payload["ok_count"] > 0
+    assert payload["rejected_count"] > 0
+    assert payload["by_reason"]["sap_program_or_inconsistency"] == payload[
+        "rejected_count"
+    ]
+    assert payload["affected_lots"] == ["SYN-LOT-901"]
+    assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+    stations = payload["by_station"]
+    assert [station["station_name"] for station in stations] == [
+        "Empaque Demo 1",
+        "Empaque Demo 2",
+    ]
+    assert all(station["rejected_count"] > 0 for station in stations)
+    assert payload["by_minute"]
+    assert "Error de programa o inconsistencia" not in json.dumps(payload)
+
+
+def test_sap_packing_incidents_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (
+        _Unconfigured(),
+        BrokenCatalog(),
+        SapPackingSource(available=False),
+        SapPackingNoGateSource(records=(_sap_record(1, 35),)),
+    ):
+        payload = counting_call(
+            source,
+            "sap_packing_incidents",
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["classification"] == "unavailable"
+        assert payload["total_packs"] == 0
+        assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+        assert set(payload) == {
+            "status",
+            "demo",
+            "classification",
+            "total_packs",
+            "warning",
+        }
+        assert "SYN-LOT-901" not in json.dumps(payload)
+    disabled_source = SapPackingSource(available=False)
+    counting_call(
+        disabled_source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+    assert disabled_source.calls == []
+
+
+def test_sap_packing_incidents_tool_uses_optional_source_and_gate():
+    plant = timezone(timedelta(hours=-3))
+    source = SapPackingSource(
+        records=(
+            _sap_record(1, 35),
+            _sap_record(
+                2,
+                36,
+                rtype=3,
+                itgr_status=5,
+                reason_code="sap_program_or_inconsistency",
+            ),
+            _sap_record(
+                3,
+                37,
+                station_id=202,
+                station_name="Empaque Demo 2",
+                lot_id=9902,
+                lot_code="SYN-LOT-902",
+                material_id=9902,
+                material_code="SYN-MAT-B",
+                rtype=3,
+                itgr_status=5,
+                reason_code="sap_program_or_inconsistency",
+            ),
+        ),
+        truncated=True,
+    )
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {
+            "start": SAP_PACKING_START,
+            "end": SAP_PACKING_END,
+            "max_rows": 7,
+        },
+    )
+
+    assert source.calls == [
+        (
+            datetime(2026, 12, 15, 10, 30, tzinfo=plant),
+            datetime(2026, 12, 15, 10, 50, tzinfo=plant),
+            7,
+        )
+    ]
+    assert payload["status"] == "truncated"
+    assert payload["demo"] is False
+    assert payload["truncated"] is True
+    assert payload["max_rows"] == 7
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["total_packs"] == 3
+    assert payload["ok_count"] == 1
+    assert payload["rejected_count"] == 2
+
+
+def test_sap_packing_incidents_tool_bypasses_gate_only_for_demo_sources():
+    source = SapPackingNoGateSource(
+        records=(_sap_record(1, 35),), is_demo=True
+    )
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["classification"] == "healthy"
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        (
+            {"start": "2026-12-15T10:30:00", "end": SAP_PACKING_END},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": "2026-12-15T10:50:00Z"},
+            "invalid_window",
+        ),
+        (
+            {"start": "2026-12-15T10:30:00+00:00", "end": SAP_PACKING_END},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_END, "end": SAP_PACKING_START},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_START},
+            "invalid_window",
+        ),
+        (
+            {
+                "start": "2026-12-15T10:00:00-03:00",
+                "end": "2026-12-15T16:00:01-03:00",
+            },
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_END, "max_rows": 0},
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": SAP_PACKING_START,
+                "end": SAP_PACKING_END,
+                "max_rows": 2001,
+            },
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": SAP_PACKING_START,
+                "end": SAP_PACKING_END,
+                "max_rows": True,
+            },
+            "invalid_limit",
+        ),
+    ],
+)
+def test_sap_packing_incidents_validates_before_reading_source(arguments, code):
+    source = SapPackingSource(records=(_sap_record(1, 35),))
+
+    payload = counting_call(source, "sap_packing_incidents", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_sap_packing_incidents_maps_source_failures_without_leaking_detail(
+    error, status
+):
+    source = SapPackingSource(error=error)
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == status
+    assert payload["demo"] is False
+    assert payload["classification"] == "unavailable"
+    assert payload["total_packs"] == 0
+    assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+    assert "secret host" not in json.dumps(payload)
+
+
+def test_sap_packing_incidents_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SAP_PACKING", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["classification"] == "unavailable"
+    assert payload["total_packs"] == 0
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_sap_packing_incidents_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SAP_PACKING", "1")
+    sentinel = "RAW_SOAP_SENTINEL_4821"
+    rows = [
+        (
+            1,
+            datetime(2026, 12, 15, 10, 35),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            1,
+            2,
+            "ok",
+        ),
+        (
+            2,
+            datetime(2026, 12, 15, 10, 36),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            3,
+            5,
+            "sap_program_or_inconsistency",
+        ),
+        (
+            3,
+            datetime(2026, 12, 15, 10, 37),
+            202,
+            "Empaque Demo 2",
+            9902,
+            "SYN-LOT-902",
+            9902,
+            "SYN-MAT-B",
+            3,
+            5,
+            sentinel,
+        ),
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["total_packs"] == 3
+    assert payload["ok_count"] == 1
+    assert payload["rejected_count"] == 2
+    assert payload["by_reason"] == {
+        "sap_program_or_inconsistency": 1,
+        "other_sap_rejection": 1,
+    }
+    assert payload["affected_lots"] == ["SYN-LOT-901", "SYN-LOT-902"]
+    assert sentinel not in json.dumps(payload)
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (?)")
+    assert "FROM dbo.proc_packs AS p" in statement
+    assert params == [
+        501,
+        datetime(2026, 12, 15, 10, 30),
+        datetime(2026, 12, 15, 10, 50),
+    ]
+    assert fetchmany_limits == [501]
+    assert "itgr_wsstaging" not in statement.lower()
+    assert "proc_unitoplog" not in statement.lower()
+    assert "cus_sapbarcode" not in statement.lower()

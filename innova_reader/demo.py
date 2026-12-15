@@ -25,6 +25,7 @@ from .devices import (
     validated_ipv4,
 )
 from .incidents import PLANT_TIMEZONE, ScaleEvent
+from .sap_packing import PackingIntegrationRecord
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -168,6 +169,165 @@ _DEMO_DEVICE_STATUSES: dict[int, dict[str, Any]] = {
         "events": [],
     },
 }
+
+def _demo_sap_packing_record(
+    pack_id: int,
+    minute: int,
+    *,
+    station_id: int,
+    station_name: str,
+    material_id: int,
+    material_code: str,
+    rtype: int,
+    itgr_status: int,
+    reason_code: str,
+    second: int = 0,
+) -> PackingIntegrationRecord:
+    return PackingIntegrationRecord(
+        pack_id=pack_id,
+        regtime=datetime(
+            2026, 12, 15, 10, minute, second, tzinfo=PLANT_TIMEZONE
+        ),
+        station_id=station_id,
+        station_name=station_name,
+        lot_id=9901,
+        lot_code="SYN-LOT-901",
+        material_id=material_id,
+        material_code=material_code,
+        rtype=rtype,
+        itgr_status=itgr_status,
+        reason_code=reason_code,
+    )
+
+
+_DEMO_SAP_PACKING_RECORDS: tuple[PackingIntegrationRecord, ...] = (
+    _demo_sap_packing_record(
+        1,
+        35,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        2,
+        35,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        3,
+        36,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        4,
+        36,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        5,
+        37,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        6,
+        37,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        7,
+        38,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        8,
+        38,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        9,
+        39,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        10,
+        39,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        11,
+        45,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+)
 
 _DEMO_SQL_TABLES: tuple[SqlTable, ...] = (
     SqlTable("dbo", "base_guiitems"),
@@ -1095,6 +1255,19 @@ class DemoCatalog:
 
     def device_status(self, device_id: int) -> dict[str, Any] | None:
         return _DEMO_DEVICE_STATUSES.get(device_id)
+
+    def sap_packing_available(self) -> bool:
+        return True
+
+    def sap_packing_records(
+        self, start: datetime, end: datetime, max_rows: int
+    ) -> tuple[tuple[PackingIntegrationRecord, ...], bool]:
+        matches = [
+            record
+            for record in _DEMO_SAP_PACKING_RECORDS
+            if start <= record.regtime < end
+        ]
+        return tuple(matches[:max_rows]), len(matches) > max_rows
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

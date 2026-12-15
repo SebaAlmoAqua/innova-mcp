@@ -33,6 +33,11 @@ from .incidents import (
     SourceUnavailable,
 )
 from .scale_context_sql import read_scale_context, validate_scale_context
+from .sap_packing import PackingIntegrationRecord, sap_packing_allowed
+from .sap_packing_sql import (
+    read_sap_packing_records,
+    validate_sap_packing_read,
+)
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -981,6 +986,58 @@ class SqlCatalog:
         return self._read(
             lambda cursor: read_device_status(cursor, device_id)
         )
+
+    def sap_packing_available(self) -> bool:
+        """True only when historical SAP packing reads are opted in."""
+        return sap_packing_allowed()
+
+    def sap_packing_records(
+        self,
+        start: datetime,
+        end: datetime,
+        max_rows: int,
+    ) -> tuple[tuple[PackingIntegrationRecord, ...], bool]:
+        """Read bounded indexed SAP packing integration evidence."""
+        if not sap_packing_allowed():
+            raise CatalogUnavailable(
+                "SAP packing integration reads require INNOVA_SAP_PACKING opt-in"
+            )
+        validate_sap_packing_read(start, end, max_rows)
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                return read_sap_packing_records(
+                    cursor, start, end, max_rows
+                )
+        except pyodbc.Error as exc:
+            operational = getattr(pyodbc, "OperationalError", None)
+            detail = " ".join(
+                str(arg) for arg in getattr(exc, "args", ())
+            ).lower()
+            if (
+                operational is not None
+                and isinstance(exc, operational)
+                and (
+                    "hyt00" in detail
+                    or "timeout" in detail
+                    or "timed out" in detail
+                )
+            ):
+                raise TimeoutError(
+                    "SAP packing integration read timed out"
+                ) from None
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
 
     def scale_events_available(self) -> bool:
         """True only when historical scale log reads are locally opted in."""
