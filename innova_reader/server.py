@@ -1,23 +1,41 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Thirteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Eighteen tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
-Server table, column and approximate row-count metadata, and bounded read-only
-plant lookups for materials, orders and lots.
+Server table, column and approximate row-count metadata, bounded read-only
+plant lookups for materials, orders and lots, bounded scale incident
+evidence search with opt-in historical log reads, bounded single-event scale
+historical context with opt-in log and device reads, bounded passive device
+inventory with opt-in historical configuration reads, passive device status
+evidence with opt-in historical reads, and bounded SAP packing integration
+rejection diagnostics with opt-in historical reads.
 Run with ``--demo`` for the synthetic catalog.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import datetime
 from typing import Annotated, Any, Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import BeforeValidator
 
-from . import __version__, catalog, cosecha, plant_lookups, report_engine, sql_catalog
+from . import (
+    __version__,
+    catalog,
+    cosecha,
+    devices,
+    incidents,
+    plant_lookups,
+    report_engine,
+    sap_packing,
+    scale_correlation,
+    sql_catalog,
+)
 from .adapter import (
     MAX_ORDER_LINE_ROWS,
     CatalogUnavailable,
@@ -27,12 +45,18 @@ from .adapter import (
 )
 from .catalog import Node, XmlLoader
 from .demo import DemoCatalog
+from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 CROSS_REPORT_WARNING = (
     "Read-only historical NOLOCK query against the replica; not a transactional "
     "snapshot, UI parity is pending, and verify live Innova before operational "
     "changes."
+)
+MAX_SCALE_CONTEXT_LOOKBACK_HOURS = 24
+SCALE_CONTEXT_WARNING = (
+    "Indirect historical correlation only; never proves a specific box, a "
+    "successful print, live connectivity or root cause."
 )
 
 INSTRUCTIONS = (
@@ -58,7 +82,37 @@ INSTRUCTIONS = (
     "cosecha_definition with local env opt-in plus an explicit request. "
     "Use material_lookup, order_lookup and lot_lookup for bounded, "
     "parameterized read-only plant lookups against the historical replica; "
-    "verify live Innova before operational changes."
+    "verify live Innova before operational changes. "
+    "scale_incident_search finds bounded plant-local script-error evidence; "
+    "historical reads require INNOVA_SCALE_LOGS opt-in and otherwise return "
+    "source_unavailable instead of falling back to demo data. In --demo it "
+    "returns synthetic deterministic events marked demo=true. Raw log "
+    "messages are never echoed. "
+    "scale_incident_context correlates one numeric event_ref from "
+    "scale_incident_search with bounded historical station and device "
+    "evidence up to 24 hours before the event; outside --demo it requires both "
+    "INNOVA_SCALE_LOGS and INNOVA_DEVICES opt-ins and otherwise returns "
+    "source_unavailable. It returns indirect historical evidence only, never "
+    "raw source mapping, raw messages, a specific box, a successful print or "
+    "root cause. "
+    "device_inventory pages passive historical device configuration from "
+    "dbo.base_devices with keyset pagination; historical reads require "
+    "INNOVA_DEVICES opt-in and otherwise return source_unavailable without "
+    "demo fallback. active is configuration, not connectivity; no device is "
+    "contacted. Device addresses are omitted unless INNOVA_DEVICE_ADDRESSES "
+    "opt-in is set, and only validated IPv4 values are ever exposed. "
+    "device_status reads passive historical evidence for one positive "
+    "device_id with INNOVA_DEVICES opt-in and otherwise returns unavailable "
+    "with source_unavailable without demo fallback; printer categories are "
+    "untimestamped snapshots, event codes are never diagnosed, and no result "
+    "proves live connectivity. "
+    "sap_packing_incidents detects, summarizes minute-by-minute, and classifies "
+    "SAP packing integration rejections from dbo.proc_packs in a bounded "
+    "plant-local half-open window (at most 6 hours); historical reads require "
+    "INNOVA_SAP_PACKING opt-in and otherwise return source_unavailable with "
+    "demo=false without demo fallback. Reason codes are allowlisted and raw "
+    "status text, SOAP XML, barcodes or usernames are never returned; no "
+    "result proves a hardware or cable fault."
 )
 
 
@@ -178,6 +232,14 @@ class _Unconfigured:
     def orders_by_source_lots(
         self, lot_ids: Sequence[int]
     ) -> list[dict[str, Any]]:
+        raise CatalogUnavailable(self._detail)
+
+    def sap_packing_available(self) -> bool:
+        return False
+
+    def sap_packing_records(
+        self, start: datetime, end: datetime, max_rows: int
+    ) -> tuple[tuple[sap_packing.PackingIntegrationRecord, ...], bool]:
         raise CatalogUnavailable(self._detail)
 
 
@@ -750,6 +812,279 @@ def build_server(source: Source) -> MCPServer:
             }
 
         return safe(execute)
+
+    @server.tool(
+        description=(
+            "Search bounded plant-local scale script-error evidence in a "
+            "half-open ISO-8601 window with explicit -03:00 offset (start < "
+            "end, at most 6 hours). max_rows is 1-100, default 50. Historical "
+            "base_log reads require INNOVA_SCALE_LOGS opt-in; otherwise "
+            "returns source_unavailable and never falls back to demo. In "
+            "--demo returns deterministic synthetic Spanish script-error "
+            "evidence marked demo=true. Raw messages and SQL are never "
+            "returned."
+        )
+    )
+    def scale_incident_search(
+        start: str,
+        end: str,
+        max_rows: _ToolInt = incidents.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        scale_events = getattr(source, "scale_events", None)
+        source_callable = scale_events if callable(scale_events) else None
+        if source_callable is not None:
+            availability = getattr(source, "scale_events_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
+        try:
+            result = incidents.search_incidents(
+                source_callable, start, end, max_rows
+            )
+        except incidents.IncidentQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        result["demo"] = bool(getattr(source, "is_demo", False))
+        return result
+
+    @server.tool(
+        description=(
+            "Correlate one scale script-error event_ref (canonical positive "
+            "SQL integer string from scale_incident_search) with bounded "
+            "historical station initialization and device evidence up to "
+            "lookback_hours (integer 1-24) before the event. Outside --demo it "
+            "requires both scale log and device historical opt-ins and "
+            "otherwise returns status source_unavailable without demo "
+            "fallback. Returns the domain correlation under a separate key as "
+            "indirect historical evidence only; never returns the raw source "
+            "mapping, raw messages, a specific box, a successful print, live "
+            "connectivity or root cause. In --demo links the explicit "
+            "synthetic numeric event example 1042."
+        )
+    )
+    def scale_incident_context(
+        event_ref: str,
+        lookback_hours: _ToolInt,
+    ) -> dict:
+        if (
+            not isinstance(event_ref, str)
+            or not event_ref
+            or len(event_ref) > 10
+            or not event_ref.isascii()
+            or not event_ref.isdigit()
+            or event_ref[0] == "0"
+        ):
+            return {
+                "error": "invalid_event_ref",
+                "detail": (
+                    "event_ref must be a canonical positive SQL integer string"
+                ),
+            }
+        event_ref_number = int(event_ref)
+        if not 1 <= event_ref_number <= SQL_INT_MAX:
+            return {
+                "error": "invalid_event_ref",
+                "detail": (
+                    "event_ref must be a canonical positive SQL integer string"
+                ),
+            }
+        if (
+            isinstance(lookback_hours, bool)
+            or not isinstance(lookback_hours, int)
+            or not 1 <= lookback_hours <= MAX_SCALE_CONTEXT_LOOKBACK_HOURS
+        ):
+            return {
+                "error": "invalid_lookback_hours",
+                "detail": (
+                    "lookback_hours must be an integer between 1 and "
+                    f"{MAX_SCALE_CONTEXT_LOOKBACK_HOURS}"
+                ),
+            }
+        demo = bool(getattr(source, "is_demo", False))
+
+        def result(
+            status: str, correlation: dict | None = None
+        ) -> dict:
+            return {
+                "status": status,
+                "demo": demo,
+                "event_ref": event_ref,
+                "lookback_hours": lookback_hours,
+                "correlation": correlation,
+                "warning": SCALE_CONTEXT_WARNING,
+            }
+
+        context_callable = getattr(source, "scale_context", None)
+        if not callable(context_callable):
+            return result("source_unavailable")
+        if not demo:
+            for gate_name in (
+                "scale_events_available",
+                "device_status_available",
+            ):
+                gate = getattr(source, gate_name, None)
+                if not callable(gate):
+                    return result("source_unavailable")
+                try:
+                    allowed = bool(gate())
+                except Exception:
+                    return result("source_unavailable")
+                if not allowed:
+                    return result("source_unavailable")
+        try:
+            mapping = context_callable(
+                event_ref_number, lookback_hours
+            )
+        except TimeoutError:
+            return result("source_timeout")
+        except Exception:
+            return result("source_error")
+        if mapping is None:
+            return result("not_found")
+        if not isinstance(mapping, Mapping):
+            return result("source_error")
+        try:
+            correlation = scale_correlation.correlate_scale(**mapping)
+            if not isinstance(correlation, Mapping):
+                return result("source_error")
+            normalized = dict(correlation)
+        except TimeoutError:
+            return result("source_timeout")
+        except Exception:
+            return result("source_error")
+        return result("ok", normalized)
+
+    @server.tool(
+        description=(
+            "List passive historical device configuration from dbo.base_devices "
+            "with optional name fragment (query), exact positive device_id, "
+            "include_inactive (default false), keyset after_id (default 0) and "
+            "max_rows 1-100 (default 25). Historical reads require "
+            "INNOVA_DEVICES opt-in; otherwise returns source_unavailable and "
+            "never falls back to demo. active is configuration, not "
+            "connectivity; no device is contacted. Addresses are omitted "
+            "unless INNOVA_DEVICE_ADDRESSES opt-in is set, and only validated "
+            "IPv4 values are ever exposed."
+        )
+    )
+    def device_inventory(
+        query: str | None = None,
+        device_id: _ToolInt | None = None,
+        include_inactive: bool = False,
+        after_id: _ToolInt = 0,
+        max_rows: _ToolInt = devices.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        source_callable = getattr(source, "device_inventory", None)
+        if callable(source_callable):
+            availability = getattr(source, "device_inventory_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
+        else:
+            source_callable = None
+        try:
+            return devices.device_inventory(
+                source_callable,
+                query=query,
+                device_id=device_id,
+                include_inactive=include_inactive,
+                after_id=after_id,
+                max_rows=max_rows,
+                expose_addresses=devices.device_addresses_allowed(),
+                demo=bool(getattr(source, "is_demo", False)),
+            )
+        except devices.DeviceInventoryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+    @server.tool(
+        description=(
+            "Read passive historical evidence for one device_id (positive SQL "
+            "integer) from the replica: device master row, allowlisted "
+            "untimestamped printer snapshot category and latest event log "
+            "entry. Historical reads require INNOVA_DEVICES opt-in; otherwise "
+            "returns status unavailable with error code source_unavailable and "
+            "never falls back to demo. Unknown devices return not_found; no "
+            "device is contacted and no result proves live connectivity or "
+            "diagnoses fault codes. In --demo returns synthetic evidence "
+            "marked demo=true. Raw printer text, event info and addresses are "
+            "never returned."
+        )
+    )
+    def device_status(device_id: _ToolInt) -> dict:
+        source_callable = getattr(source, "device_status", None)
+        if callable(source_callable):
+            availability = getattr(source, "device_status_available", None)
+            if callable(availability) and not availability():
+                source_callable = None
+        else:
+            source_callable = None
+        try:
+            result = get_device_status(source_callable, device_id)
+        except DeviceStatusError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        result["demo"] = bool(getattr(source, "is_demo", False))
+        return result
+
+    @server.tool(
+        description=(
+            "Detect, summarize minute-by-minute, and classify SAP packing "
+            "integration rejections from dbo.proc_packs in a bounded "
+            "plant-local half-open ISO-8601 window with explicit -03:00 "
+            "offset (start < end, at most 6 hours). max_rows is 1-2000, "
+            "default 500. Summarizes OK, rejected and other packs by reason, "
+            "station and minute without exposing raw status text, SOAP XML, "
+            "barcodes or usernames. Historical reads require INNOVA_SAP_PACKING "
+            "opt-in; otherwise returns source_unavailable with demo=false and "
+            "never falls back to demo. Does not prove a hardware or cable "
+            "fault."
+        )
+    )
+    def sap_packing_incidents(
+        start: str,
+        end: str,
+        max_rows: _ToolInt = sap_packing.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        try:
+            request = sap_packing.parse_sap_packing_request(
+                start=start, end=end, max_rows=max_rows
+            )
+        except sap_packing.SapPackingError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        demo = bool(getattr(source, "is_demo", False))
+
+        def failure(status: str, demo_value: bool) -> dict:
+            return {
+                "status": status,
+                "demo": demo_value,
+                "classification": "unavailable",
+                "total_packs": 0,
+                "warning": sap_packing.SAP_PACKING_WARNING,
+            }
+
+        records_callable = getattr(source, "sap_packing_records", None)
+        if not callable(records_callable):
+            return failure("source_unavailable", False)
+        if not demo:
+            availability = getattr(source, "sap_packing_available", None)
+            if not callable(availability):
+                return failure("source_unavailable", False)
+            try:
+                allowed = bool(availability())
+            except Exception:
+                return failure("source_unavailable", False)
+            if not allowed:
+                return failure("source_unavailable", False)
+        try:
+            records, truncated = records_callable(
+                request.start, request.end, request.max_rows
+            )
+            result = sap_packing.analyze_sap_packing(
+                records, request=request, truncated=truncated
+            )
+        except TimeoutError:
+            return failure("source_timeout", demo)
+        except Exception:
+            return failure("source_error", demo)
+        result["demo"] = demo
+        return result
 
     return server
 

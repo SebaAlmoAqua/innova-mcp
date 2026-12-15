@@ -2,11 +2,22 @@ import asyncio
 import hashlib
 import html
 import json
+import sys
+import types
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from innova_reader import adapter, catalog, cosecha, plant_lookups, sql_catalog
+from innova_reader import (
+    adapter,
+    catalog,
+    cosecha,
+    plant_lookups,
+    sap_packing,
+    scale_correlation,
+    sql_catalog,
+)
 from innova_reader.adapter import CatalogUnavailable, QueryResult
 from innova_reader.catalog import Node
 from innova_reader.demo import DemoCatalog, demo_nodes
@@ -66,6 +77,53 @@ def test_lists_only_the_catalog_tools():
         "lot_lookup",
         "report_analyze",
         "lot_cross_report",
+        "scale_incident_search",
+        "scale_incident_context",
+        "device_inventory",
+        "device_status",
+        "sap_packing_incidents",
+    }
+    assert set(tools["sap_packing_incidents"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "max_rows",
+    }
+    assert set(tools["sap_packing_incidents"].input_schema["required"]) == {
+        "start",
+        "end",
+    }
+    assert set(tools["scale_incident_context"].input_schema["properties"]) == {
+        "event_ref",
+        "lookback_hours",
+    }
+    assert set(tools["scale_incident_context"].input_schema["required"]) == {
+        "event_ref",
+        "lookback_hours",
+    }
+    assert set(tools["device_inventory"].input_schema["properties"]) == {
+        "query",
+        "device_id",
+        "include_inactive",
+        "after_id",
+        "max_rows",
+    }
+    assert (
+        set(tools["device_inventory"].input_schema.get("required", [])) == set()
+    )
+    assert set(tools["device_status"].input_schema["properties"]) == {
+        "device_id",
+    }
+    assert set(tools["device_status"].input_schema["required"]) == {
+        "device_id",
+    }
+    assert set(tools["scale_incident_search"].input_schema["properties"]) == {
+        "start",
+        "end",
+        "max_rows",
+    }
+    assert set(tools["scale_incident_search"].input_schema["required"]) == {
+        "start",
+        "end",
     }
     assert set(tools["cosecha_definition"].input_schema["properties"]) == {
         "include_sql"
@@ -1604,3 +1662,1577 @@ def test_unconfigured_source_exposes_report_tools_as_catalog_unavailable(
     cross = counting_call(source, "lot_cross_report", {"lot": 77})
     assert cross["error"] == "catalog_unavailable"
     assert "INNOVA_SERVER" in cross["detail"]
+
+
+SCALE_START = "2026-12-14T12:30:00-03:00"
+SCALE_END = "2026-12-14T16:35:00-03:00"
+
+
+class ScaleEventSource:
+    """Source exposing only the optional scale_events seam."""
+
+    def __init__(self, events=None, error=None):
+        self.events = [] if events is None else events
+        self.error = error
+        self.calls = []
+
+    def scale_events(self, start, end, limit):
+        self.calls.append((start, end, limit))
+        if self.error is not None:
+            raise self.error
+        return self.events[:limit]
+
+
+def test_scale_incident_search_tool_returns_deterministic_demo_spanish_error():
+    first = call(
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+    second = call(
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert first == second
+    assert first["status"] == "ok"
+    assert first["demo"] is True
+    assert first["start"] == SCALE_START
+    assert first["end"] == SCALE_END
+    assert first["max_rows"] == 50
+    assert first["half_open"] is True
+    assert first["evidence_count"] == 1
+    assert first["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "demo-scale-001",
+            "asset_code": "BAL-DEMO-01",
+            "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
+        }
+    ]
+    assert first["truncated"] is False
+    assert first["multiple_devices"] is False
+    assert first["asset_codes"] == ["BAL-DEMO-01"]
+    assert first["unknown_asset_events"] == 0
+    assert "Error al ejecutar el script" not in json.dumps(first)
+
+
+def test_scale_incident_search_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(
+            source,
+            "scale_incident_search",
+            {"start": SCALE_START, "end": SCALE_END},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["events"] == []
+        assert payload["evidence_count"] == 0
+        assert "demo-scale-001" not in json.dumps(payload)
+
+
+def test_scale_incident_search_tool_uses_optional_scale_events_source():
+    sentinel = "RAW_SECRET_MESSAGE_SENTINEL_9371"
+    source = ScaleEventSource(
+        events=[
+            {
+                "time": "2026-12-14T12:31:00-03:00",
+                "event_ref": "evt-1",
+                "message": f"Error de script: {sentinel}",
+                "asset_code": "BAL-09",
+            }
+        ]
+    )
+
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END, "max_rows": 7},
+    )
+
+    plant = timezone(timedelta(hours=-3))
+    assert source.calls == [
+        (
+            datetime(2026, 12, 14, 12, 30, tzinfo=plant),
+            datetime(2026, 12, 14, 16, 35, tzinfo=plant),
+            8,
+        )
+    ]
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["max_rows"] == 7
+    assert payload["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "evt-1",
+            "asset_code": "BAL-09",
+            "classification": "script_error",
+            "evidence_code": None,
+            "cause": "unknown",
+        }
+    ]
+    assert sentinel not in json.dumps(payload)
+
+
+def install_fake_scale_pyodbc(monkeypatch, rows):
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    executed = []
+    fetchmany_limits = []
+
+    class Cursor:
+        description = None
+
+        def execute(self, statement, params=None):
+            executed.append((statement, params))
+
+        def fetchmany(self, size):
+            fetchmany_limits.append(size)
+            return rows[:size]
+
+    class Connection:
+        timeout = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    calls = []
+
+    def connect(connection_string, **kwargs):
+        calls.append((connection_string, kwargs))
+        return Connection()
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+    return executed, fetchmany_limits, calls
+
+
+def test_scale_incident_search_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["events"] == []
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_scale_incident_search_historical_adapter_returns_safe_typed_evidence(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    rows = [
+        (
+            1042,
+            datetime(2026, 12, 14, 12, 31),
+            "sql_datetime_conversion",
+        )
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END, "max_rows": 7},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["events"] == [
+        {
+            "time": "2026-12-14T12:31:00-03:00",
+            "event_ref": "1042",
+            "asset_code": None,
+            "classification": "script_error",
+            "evidence_code": "sql_datetime_conversion",
+            "cause": "unknown",
+        }
+    ]
+    assert payload["evidence_count"] == 1
+    assert payload["unknown_asset_events"] == 1
+    assert payload["asset_codes"] == []
+    statement, params = executed[0]
+    assert "TOP (?)" in statement
+    assert params == [
+        8,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+    assert fetchmany_limits == [8]
+    assert "M2200TerminalController" not in json.dumps(payload)
+
+
+def test_scale_incident_search_tool_maps_source_timeout_without_leaking_detail():
+    source = ScaleEventSource(error=TimeoutError("secret host RAW detail"))
+    payload = counting_call(
+        source,
+        "scale_incident_search",
+        {"start": SCALE_START, "end": SCALE_END},
+    )
+
+    assert payload["status"] == "source_timeout"
+    assert payload["demo"] is False
+    assert payload["events"] == []
+    assert "secret host" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"start": "2026-12-14T12:30:00", "end": SCALE_END}, "invalid_datetime"),
+        ({"start": SCALE_START, "end": "2026-12-14T16:35:00Z"}, "invalid_datetime"),
+        ({"start": SCALE_END, "end": SCALE_START}, "invalid_range"),
+        ({"start": SCALE_START, "end": SCALE_START}, "invalid_range"),
+        (
+            {
+                "start": "2026-12-14T10:00:00-03:00",
+                "end": "2026-12-14T16:00:01-03:00",
+            },
+            "invalid_range",
+        ),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": 0}, "invalid_limit"),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": 101}, "invalid_limit"),
+        ({"start": SCALE_START, "end": SCALE_END, "max_rows": True}, "invalid_limit"),
+    ],
+)
+def test_scale_incident_search_validates_before_reading_source(arguments, code):
+    source = ScaleEventSource()
+
+    payload = counting_call(source, "scale_incident_search", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+class DeviceInventorySource:
+    """Source exposing only the optional device_inventory seam."""
+
+    def __init__(
+        self,
+        records=(),
+        has_more=False,
+        error=None,
+        *,
+        is_demo=False,
+        available=True,
+    ):
+        self.records = list(records)
+        self.has_more = has_more
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def device_inventory_available(self):
+        return self.available
+
+    def device_inventory(self, request):
+        self.calls.append(request)
+        if self.error is not None:
+            raise self.error
+        return list(self.records), self.has_more
+
+
+def test_device_inventory_tool_demo_filters_and_never_claims_connectivity(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+
+    payload = call("device_inventory", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert [item["device_id"] for item in payload["items"]] == [101, 102, 104]
+    assert all(item["address"] is None for item in payload["items"])
+    assert payload["returned"] == 3
+    assert payload["max_rows"] == 25
+    assert payload["has_more"] is False
+    assert payload["next_after_id"] == 104
+    assert payload["filters"] == {
+        "query": None,
+        "device_id": None,
+        "include_inactive": False,
+        "after_id": 0,
+    }
+    warning = payload["warning"].lower()
+    assert "not connectivity" in warning
+    assert "no device was contacted" in warning
+    assert "impresora-demo.local" not in json.dumps(payload)
+
+    inactive = call("device_inventory", {"include_inactive": True})
+    assert [item["device_id"] for item in inactive["items"]] == [101, 102, 103, 104]
+    disabled = [
+        item for item in inactive["items"] if item["device_id"] == 103
+    ][0]
+    assert disabled["active"] is False
+
+    queried = call("device_inventory", {"query": "balanza"})
+    assert [item["device_id"] for item in queried["items"]] == [101]
+
+    exact = call("device_inventory", {"device_id": 102})
+    assert [item["device_id"] for item in exact["items"]] == [102]
+
+    first_page = call("device_inventory", {"max_rows": 2})
+    assert [item["device_id"] for item in first_page["items"]] == [101, 102]
+    assert first_page["has_more"] is True
+    assert first_page["next_after_id"] == 102
+
+    second_page = call(
+        "device_inventory", {"max_rows": 2, "after_id": 102}
+    )
+    assert [item["device_id"] for item in second_page["items"]] == [104]
+    assert second_page["has_more"] is False
+    assert second_page["next_after_id"] == 104
+
+
+def test_device_inventory_tool_exposes_only_validated_ipv4_when_opted_in(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICE_ADDRESSES", "1")
+
+    payload = call("device_inventory", {})
+
+    by_id = {item["device_id"]: item for item in payload["items"]}
+    assert by_id[101]["address"] == "10.20.0.11"
+    assert by_id[102]["address"] is None
+    assert by_id[104]["address"] == "10.20.0.14"
+    assert "impresora-demo.local" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(source, "device_inventory", {})
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["items"] == []
+        assert payload["returned"] == 0
+        assert payload["has_more"] is False
+        assert payload["next_after_id"] is None
+        assert "impresora-demo.local" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_uses_optional_device_inventory_source(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+    source = DeviceInventorySource(
+        records=[
+            {
+                "device_id": 501,
+                "name": "Synthetic Scale",
+                "active": True,
+                "devicetype": 1,
+                "address": "10.9.8.7",
+            }
+        ]
+    )
+
+    payload = counting_call(
+        source,
+        "device_inventory",
+        {
+            "query": "Scale",
+            "device_id": 501,
+            "include_inactive": False,
+            "after_id": 10,
+            "max_rows": 7,
+        },
+    )
+
+    assert len(source.calls) == 1
+    request = source.calls[0]
+    assert request.query == "Scale"
+    assert request.device_id == 501
+    assert request.include_inactive is False
+    assert request.after_id == 10
+    assert request.max_rows == 7
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["items"] == [
+        {
+            "device_id": 501,
+            "name": "Synthetic Scale",
+            "active": True,
+            "devicetype": 1,
+            "address": None,
+        }
+    ]
+    assert "10.9.8.7" not in json.dumps(payload)
+
+
+def test_device_inventory_tool_never_returns_raw_host_or_invalid_address(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICE_ADDRESSES", "1")
+    sentinel = "RAW_HOST_SENTINEL_8841"
+    records = [
+        {
+            "device_id": 601,
+            "name": "Synthetic Host",
+            "active": True,
+            "devicetype": 1,
+            "address": sentinel,
+        },
+        {
+            "device_id": 602,
+            "name": "Synthetic Valid",
+            "active": True,
+            "devicetype": 1,
+            "address": "10.0.0.5",
+        },
+        {
+            "device_id": 603,
+            "name": "Synthetic Invalid",
+            "active": True,
+            "devicetype": 1,
+            "address": "999.1.1.1",
+        },
+    ]
+    source = DeviceInventorySource(records=records)
+
+    payload = counting_call(source, "device_inventory", {})
+
+    by_id = {item["device_id"]: item for item in payload["items"]}
+    assert by_id[601]["address"] is None
+    assert by_id[602]["address"] == "10.0.0.5"
+    assert by_id[603]["address"] is None
+    assert sentinel not in json.dumps(payload)
+
+
+def test_device_inventory_tool_maps_source_timeout_without_leaking_detail():
+    source = DeviceInventorySource(
+        error=TimeoutError("secret host RAW detail")
+    )
+    payload = counting_call(source, "device_inventory", {})
+
+    assert payload["status"] == "source_timeout"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert "secret host" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        ({"query": "bad\x00name"}, "invalid_filter"),
+        ({"query": "x" * 129}, "invalid_filter"),
+        ({"device_id": 0}, "invalid_filter"),
+        ({"device_id": True}, "invalid_filter"),
+        ({"after_id": -1}, "invalid_pagination"),
+        ({"after_id": True}, "invalid_pagination"),
+        ({"max_rows": 0}, "invalid_pagination"),
+        ({"max_rows": 101}, "invalid_pagination"),
+        ({"max_rows": True}, "invalid_pagination"),
+    ],
+)
+def test_device_inventory_validates_before_reading_source(arguments, code):
+    source = DeviceInventorySource(records=[])
+
+    payload = counting_call(source, "device_inventory", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_device_inventory_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(source, "device_inventory", {})
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["items"] == []
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_device_inventory_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    monkeypatch.delenv("INNOVA_DEVICE_ADDRESSES", raising=False)
+    rows = [
+        (201, "Synthetic Balanza", True, 4, "10.1.2.3"),
+        (202, "Synthetic Host", True, 2, "host.local"),
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "device_inventory",
+        {"query": "Synthetic", "max_rows": 1},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert [item["device_id"] for item in payload["items"]] == [201]
+    assert payload["items"][0]["address"] is None
+    assert payload["has_more"] is True
+    assert payload["next_after_id"] == 201
+    assert "host.local" not in json.dumps(payload)
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (?) d.device")
+    assert "FROM dbo.base_devices AS d" in statement
+    assert "d.device > ?" in statement
+    assert "d.active = 1" in statement
+    assert "CHARINDEX(?, d.name) > 0" in statement
+    assert "ORDER BY d.device" in statement
+    assert params == [2, 0, "Synthetic"]
+    assert fetchmany_limits == [2]
+
+
+class DeviceStatusSource:
+    """Source exposing only the optional device_status seam."""
+
+    def __init__(
+        self, payload=None, error=None, *, is_demo=False, available=True
+    ):
+        self.payload = payload
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def device_status_available(self):
+        return self.available
+
+    def device_status(self, device_id):
+        self.calls.append(device_id)
+        if self.error is not None:
+            raise self.error
+        return self.payload
+
+
+def synthetic_status_payload(device_id=501):
+    return {
+        "device": {
+            "device": device_id,
+            "code": "SYN-DEV-501",
+            "name": "Synthetic status device",
+            "shname": "Status device",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": None,
+        "events": [],
+    }
+
+
+def test_device_status_tool_demo_evidence_has_no_live_claims():
+    payload = call("device_status", {"device_id": 102})
+
+    assert payload["status"] == "found"
+    assert payload["demo"] is True
+    assert payload["device"]["device"] == 102
+    assert payload["printer"]["category"] == "ok"
+    assert payload["printer"]["timestamp_available"] is False
+    assert payload["latest_event"]["status_code"] == 3
+    assert payload["latest_event"]["status_meaning"] == "unknown"
+    assert payload["monitor_linkage"]["available"] is False
+    assert payload["error"] is None
+    warning = " ".join(payload["warnings"]).lower()
+    assert "does not prove live connectivity" in warning
+    assert "verify live innova" in warning
+    text = json.dumps(payload)
+    assert "impresora-demo.local" not in text
+    assert "10.20.0.11" not in text
+
+    no_status = call("device_status", {"device_id": 104})
+    assert no_status["status"] == "found"
+    assert no_status["demo"] is True
+    assert no_status["printer"] is None
+    assert no_status["events"] == []
+    assert no_status["latest_event"] is None
+
+    unknown = call("device_status", {"device_id": 999})
+    assert unknown["status"] == "not_found"
+    assert unknown["demo"] is True
+    assert unknown["device"] is None
+    assert unknown["error"] is None
+
+
+def test_device_status_tool_uses_optional_device_status_source():
+    source = DeviceStatusSource(payload=synthetic_status_payload(501))
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert source.calls == [501]
+    assert payload["status"] == "found"
+    assert payload["demo"] is False
+    assert payload["device"]["device"] == 501
+    assert payload["latest_event"] is None
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_device_status_maps_source_failures_without_leaking_detail(
+    error, code
+):
+    source = DeviceStatusSource(error=error)
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"]["code"] == code
+    assert payload["device"] is None
+    assert "secret host" not in json.dumps(payload)
+
+
+def test_device_status_maps_typed_source_error_without_raw_message():
+    from innova_reader.device_status import DeviceStatusError
+
+    source = DeviceStatusSource(
+        error=DeviceStatusError("source_unavailable", "raw secret detail")
+    )
+
+    payload = counting_call(source, "device_status", {"device_id": 501})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"] == {
+        "code": "source_unavailable",
+        "message": "Device evidence source is not configured.",
+    }
+    assert "raw secret detail" not in json.dumps(payload)
+
+
+def test_device_status_unconfigured_source_is_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (_Unconfigured(), BrokenCatalog()):
+        payload = counting_call(source, "device_status", {"device_id": 101})
+
+        assert payload["status"] == "unavailable"
+        assert payload["error"]["code"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["device"] is None
+        assert payload["events"] == []
+
+
+@pytest.mark.parametrize(
+    "device_id",
+    [0, -1, True, 2147483648],
+)
+def test_device_status_validates_before_reading_source(device_id):
+    source = DeviceStatusSource(payload=synthetic_status_payload(501))
+
+    payload = counting_call(
+        source, "device_status", {"device_id": device_id}
+    )
+
+    assert payload["error"] == "invalid_device_id"
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+def test_device_status_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(source, "device_status", {"device_id": 101})
+
+    assert payload["status"] == "unavailable"
+    assert payload["error"]["code"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_device_status_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    event_time = datetime(2026, 1, 15, 12, 0)
+    rows = [
+        (
+            201,
+            "SYN-DEV-201",
+            "Synthetic printer",
+            "Printer",
+            None,
+            True,
+            True,
+            "OK",
+            88,
+            event_time,
+            3,
+        )
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "device_status",
+        {"device_id": 201},
+    )
+
+    assert payload["status"] == "found"
+    assert payload["demo"] is False
+    assert payload["device"]["device"] == 201
+    assert payload["printer"]["category"] == "ok"
+    assert payload["latest_event"]["status_code"] == 3
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (2)")
+    assert "FROM dbo.base_devices d" in statement
+    assert "WHERE d.device = ?" in statement
+    assert params == [201]
+    assert fetchmany_limits == [2]
+
+
+SCALE_CONTEXT_RAW_SENTINEL = "RAW_DEVICE_NAME_SENTINEL_5521"
+SCALE_CONTEXT_EVENT_TIME = datetime(
+    2026, 12, 14, 12, 31, tzinfo=timezone(timedelta(hours=-3))
+)
+
+
+def scale_context_mapping():
+    return {
+        "controller_id": 105,
+        "event_time": SCALE_CONTEXT_EVENT_TIME,
+        "initializations": [
+            {
+                "controller_id": 105,
+                "time": SCALE_CONTEXT_EVENT_TIME - timedelta(minutes=10),
+                "station_number": 1,
+                "event_ref": 1001,
+            }
+        ],
+        "devices": [
+            {
+                "device": 42,
+                "name": f"M2200 Empaque 1 {SCALE_CONTEXT_RAW_SENTINEL}",
+                "active": True,
+                "devicetype": 177,
+            }
+        ],
+        "truncated": False,
+    }
+
+
+def synthetic_correlation():
+    return {
+        "status": "indirect",
+        "reason": "matched_indirectly",
+        "controller_id": 105,
+        "candidate_scale_ids": [42],
+        "candidate_printer_ids": [],
+        "box": "unknown",
+        "print": "unknown",
+        "root_cause": "unknown",
+        "warnings": ["Indirect historical only."],
+    }
+
+
+class ScaleContextSource:
+    """Source exposing only the optional scale_context seam and gates."""
+
+    def __init__(
+        self,
+        mapping=None,
+        error=None,
+        *,
+        is_demo=False,
+        scale_available=True,
+        device_available=True,
+        include_scale_gate=True,
+        include_device_gate=True,
+    ):
+        self.mapping = mapping
+        self.error = error
+        self.is_demo = is_demo
+        self.calls = []
+        if include_scale_gate:
+            self.scale_events_available = lambda: scale_available
+        if include_device_gate:
+            self.device_status_available = lambda: device_available
+
+    def scale_context(self, event_ref, lookback_hours):
+        self.calls.append((event_ref, lookback_hours))
+        if self.error is not None:
+            raise self.error
+        return self.mapping
+
+
+def install_correlation_stub(monkeypatch, result=None, error=None):
+    calls = []
+
+    def fake_correlate(**kwargs):
+        calls.append(kwargs)
+        if error is not None:
+            raise error
+        return synthetic_correlation() if result is None else result
+
+    monkeypatch.setattr(scale_correlation, "correlate_scale", fake_correlate)
+    return calls
+
+
+def test_scale_incident_context_returns_correlation_under_separate_key(monkeypatch):
+    mapping = scale_context_mapping()
+    source = ScaleContextSource(mapping=mapping)
+    result = synthetic_correlation()
+    calls = install_correlation_stub(monkeypatch, result=result)
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 6},
+    )
+
+    assert source.calls == [(1042, 6)]
+    assert calls == [mapping]
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["event_ref"] == "1042"
+    assert payload["lookback_hours"] == 6
+    assert payload["correlation"] == result
+    assert set(payload) == {
+        "status",
+        "demo",
+        "event_ref",
+        "lookback_hours",
+        "correlation",
+        "warning",
+    }
+    warning = payload["warning"].lower()
+    assert "indirect" in warning
+    assert "historical" in warning
+    assert "only" in warning
+    assert "mapping" not in payload
+    assert SCALE_CONTEXT_RAW_SENTINEL not in json.dumps(payload)
+
+
+def test_scale_incident_context_demo_links_synthetic_numeric_event(monkeypatch):
+    calls = install_correlation_stub(monkeypatch)
+
+    payload = call(
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 24},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["event_ref"] == "1042"
+    assert payload["lookback_hours"] == 24
+    assert "indirect" in payload["warning"].lower()
+    assert len(calls) == 1
+    kwargs = calls[0]
+    assert kwargs["controller_id"] == 105
+    assert kwargs["event_time"] == SCALE_CONTEXT_EVENT_TIME
+    assert kwargs["event_time"].tzinfo is not None
+    assert kwargs["truncated"] is False
+    assert kwargs["initializations"] == [
+        {
+            "controller_id": 105,
+            "time": SCALE_CONTEXT_EVENT_TIME - timedelta(minutes=30),
+            "station_number": 1,
+            "event_ref": 1001,
+        }
+    ]
+    devices = {item["device"]: item for item in kwargs["devices"]}
+    assert devices[101] == {
+        "device": 101,
+        "name": "M2200 Empaque 1",
+        "active": True,
+        "devicetype": 177,
+    }
+    assert devices[102] == {
+        "device": 102,
+        "name": "Impresora Empaque 1",
+        "active": True,
+        "devicetype": 156,
+    }
+
+    unknown = call(
+        "scale_incident_context",
+        {"event_ref": "999999", "lookback_hours": 1},
+    )
+    assert unknown["status"] == "not_found"
+    assert unknown["demo"] is True
+    assert unknown["correlation"] is None
+    assert len(calls) == 1
+
+    invalid_demo = call(
+        "scale_incident_context",
+        {"event_ref": "demo-scale-001", "lookback_hours": 24},
+    )
+    assert invalid_demo["error"] == "invalid_event_ref"
+    assert set(invalid_demo) == {"error", "detail"}
+
+
+def test_scale_incident_context_demo_correlates_through_real_domain():
+    payload = call(
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 24},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert "mapping" not in payload
+    correlation = payload["correlation"]
+    assert correlation["status"] == "indirect"
+    assert correlation["reason"] == "matched_indirectly"
+    assert correlation["controller_id"] == 105
+    assert correlation["event_time"] == "2026-12-14T12:31:00-03:00"
+    assert correlation["station_number"] == 1
+    assert correlation["evidence_event_refs"] == [1001]
+    assert correlation["candidate_scale_ids"] == [101]
+    assert correlation["candidate_printer_ids"] == [102]
+    assert correlation["box"] == "unknown"
+    assert correlation["print"] == "unknown"
+    assert correlation["root_cause"] == "unknown"
+    assert "Empaque" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "event_ref",
+    [
+        "",
+        "0",
+        "01",
+        "+1",
+        "-1",
+        " 1",
+        "1 ",
+        "1042\n",
+        "demo-scale-001",
+        "2147483648",
+        "abc",
+        "1.0",
+        "\u0661\u0662\u0663",
+    ],
+)
+def test_scale_incident_context_validates_event_ref_before_source(
+    monkeypatch, event_ref
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(mapping=scale_context_mapping())
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": event_ref, "lookback_hours": 4},
+    )
+
+    assert payload["error"] == "invalid_event_ref"
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("lookback_hours", [0, 25, -1, 100, True])
+def test_scale_incident_context_validates_lookback_hours_before_source(
+    monkeypatch, lookback_hours
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(mapping=scale_context_mapping())
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": lookback_hours},
+    )
+
+    assert payload["error"] == "invalid_lookback_hours"
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"scale_available": False},
+        {"device_available": False},
+        {"include_scale_gate": False},
+        {"include_device_gate": False},
+    ],
+)
+def test_scale_incident_context_requires_both_gates_for_non_demo(
+    monkeypatch, options
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(
+        mapping=scale_context_mapping(), **options
+    )
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 4},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["correlation"] is None
+    assert "indirect" in payload["warning"].lower()
+    assert source.calls == []
+    assert calls == []
+
+
+def test_scale_incident_context_unconfigured_source_is_unavailable(
+    monkeypatch,
+):
+    from innova_reader.server import _Unconfigured
+
+    calls = install_correlation_stub(monkeypatch)
+    for source in (_Unconfigured(), BrokenCatalog(), object()):
+        payload = counting_call(
+            source,
+            "scale_incident_context",
+            {"event_ref": "1042", "lookback_hours": 4},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["correlation"] is None
+        assert "indirect" in payload["warning"].lower()
+    assert calls == []
+
+
+def test_scale_incident_context_reports_not_found_without_domain_call(
+    monkeypatch,
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(mapping=None)
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 5},
+    )
+
+    assert source.calls == [(1042, 5)]
+    assert payload["status"] == "not_found"
+    assert payload["demo"] is False
+    assert payload["event_ref"] == "1042"
+    assert payload["lookback_hours"] == 5
+    assert payload["correlation"] is None
+    assert "indirect" in payload["warning"].lower()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_scale_incident_context_redacts_source_failures(
+    monkeypatch, error, status
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(error=error)
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 4},
+    )
+
+    assert payload["status"] == status
+    assert payload["correlation"] is None
+    assert "secret host" not in json.dumps(payload)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        scale_correlation.ScaleCorrelationError(
+            "invalid_initialization", "secret domain detail"
+        ),
+        RuntimeError("secret domain detail"),
+    ],
+)
+def test_scale_incident_context_redacts_domain_failures(monkeypatch, error):
+    calls = install_correlation_stub(monkeypatch, error=error)
+    source = ScaleContextSource(mapping=scale_context_mapping())
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 4},
+    )
+
+    assert payload["status"] == "source_error"
+    assert payload["correlation"] is None
+    assert len(calls) == 1
+    assert "secret domain" not in json.dumps(payload)
+
+
+def test_scale_incident_context_rejects_non_mapping_source_payload(
+    monkeypatch,
+):
+    calls = install_correlation_stub(monkeypatch)
+    source = ScaleContextSource(mapping="RAW_MAPPING_SENTINEL_7319")
+
+    payload = counting_call(
+        source,
+        "scale_incident_context",
+        {"event_ref": "1042", "lookback_hours": 4},
+    )
+
+    assert payload["status"] == "source_error"
+    assert payload["correlation"] is None
+    assert calls == []
+    assert "RAW_MAPPING_SENTINEL_7319" not in json.dumps(payload)
+
+
+SAP_PACKING_START = "2026-12-15T10:30:00-03:00"
+SAP_PACKING_END = "2026-12-15T10:50:00-03:00"
+
+
+class SapPackingSource:
+    """Source exposing only the optional sap_packing seam."""
+
+    def __init__(
+        self,
+        records=(),
+        truncated=False,
+        error=None,
+        *,
+        is_demo=False,
+        available=True,
+    ):
+        self.records = tuple(records)
+        self.truncated = truncated
+        self.error = error
+        self.calls = []
+        self.is_demo = is_demo
+        self.available = available
+
+    def sap_packing_available(self):
+        return self.available
+
+    def sap_packing_records(self, start, end, max_rows):
+        self.calls.append((start, end, max_rows))
+        if self.error is not None:
+            raise self.error
+        return self.records, self.truncated
+
+
+class SapPackingNoGateSource:
+    """Demo-like source exposing only sap_packing_records."""
+
+    def __init__(self, records=(), *, is_demo=False):
+        self.records = tuple(records)
+        self.calls = []
+        self.is_demo = is_demo
+
+    def sap_packing_records(self, start, end, max_rows):
+        self.calls.append((start, end, max_rows))
+        return self.records, False
+
+
+def _sap_record(
+    pack_id,
+    minute,
+    *,
+    station_id=201,
+    station_name="Empaque Demo 1",
+    lot_id=9901,
+    lot_code="SYN-LOT-901",
+    material_id=9901,
+    material_code="SYN-MAT-A",
+    rtype=1,
+    itgr_status=2,
+    reason_code="ok",
+):
+    plant = timezone(timedelta(hours=-3))
+    return sap_packing.PackingIntegrationRecord(
+        pack_id=pack_id,
+        regtime=datetime(2026, 12, 15, 10, minute, tzinfo=plant),
+        station_id=station_id,
+        station_name=station_name,
+        lot_id=lot_id,
+        lot_code=lot_code,
+        material_id=material_id,
+        material_code=material_code,
+        rtype=rtype,
+        itgr_status=itgr_status,
+        reason_code=reason_code,
+    )
+
+
+def test_sap_packing_incidents_tool_returns_deterministic_demo_degradation():
+    payload = call(
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["start"] == SAP_PACKING_START
+    assert payload["end"] == SAP_PACKING_END
+    assert payload["half_open"] is True
+    assert payload["max_rows"] == 500
+    assert payload["truncated"] is False
+    assert payload["total_packs"] > 0
+    assert payload["ok_count"] > 0
+    assert payload["rejected_count"] > 0
+    assert payload["by_reason"]["sap_program_or_inconsistency"] == payload[
+        "rejected_count"
+    ]
+    assert payload["affected_lots"] == ["SYN-LOT-901"]
+    assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+    stations = payload["by_station"]
+    assert [station["station_name"] for station in stations] == [
+        "Empaque Demo 1",
+        "Empaque Demo 2",
+    ]
+    assert all(station["rejected_count"] > 0 for station in stations)
+    assert payload["by_minute"]
+    assert "Error de programa o inconsistencia" not in json.dumps(payload)
+
+
+def test_sap_packing_incidents_tool_reports_source_unavailable_without_demo_fallback():
+    from innova_reader.server import _Unconfigured
+
+    for source in (
+        _Unconfigured(),
+        BrokenCatalog(),
+        SapPackingSource(available=False),
+        SapPackingNoGateSource(records=(_sap_record(1, 35),)),
+    ):
+        payload = counting_call(
+            source,
+            "sap_packing_incidents",
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+        )
+
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["classification"] == "unavailable"
+        assert payload["total_packs"] == 0
+        assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+        assert set(payload) == {
+            "status",
+            "demo",
+            "classification",
+            "total_packs",
+            "warning",
+        }
+        assert "SYN-LOT-901" not in json.dumps(payload)
+    disabled_source = SapPackingSource(available=False)
+    counting_call(
+        disabled_source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+    assert disabled_source.calls == []
+
+
+def test_sap_packing_incidents_tool_uses_optional_source_and_gate():
+    plant = timezone(timedelta(hours=-3))
+    source = SapPackingSource(
+        records=(
+            _sap_record(1, 35),
+            _sap_record(
+                2,
+                36,
+                rtype=3,
+                itgr_status=5,
+                reason_code="sap_program_or_inconsistency",
+            ),
+            _sap_record(
+                3,
+                37,
+                station_id=202,
+                station_name="Empaque Demo 2",
+                lot_id=9902,
+                lot_code="SYN-LOT-902",
+                material_id=9902,
+                material_code="SYN-MAT-B",
+                rtype=3,
+                itgr_status=5,
+                reason_code="sap_program_or_inconsistency",
+            ),
+        ),
+        truncated=True,
+    )
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {
+            "start": SAP_PACKING_START,
+            "end": SAP_PACKING_END,
+            "max_rows": 7,
+        },
+    )
+
+    assert source.calls == [
+        (
+            datetime(2026, 12, 15, 10, 30, tzinfo=plant),
+            datetime(2026, 12, 15, 10, 50, tzinfo=plant),
+            7,
+        )
+    ]
+    assert payload["status"] == "truncated"
+    assert payload["demo"] is False
+    assert payload["truncated"] is True
+    assert payload["max_rows"] == 7
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["total_packs"] == 3
+    assert payload["ok_count"] == 1
+    assert payload["rejected_count"] == 2
+
+
+def test_sap_packing_incidents_tool_bypasses_gate_only_for_demo_sources():
+    source = SapPackingNoGateSource(
+        records=(_sap_record(1, 35),), is_demo=True
+    )
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["classification"] == "healthy"
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "arguments, code",
+    [
+        (
+            {"start": "2026-12-15T10:30:00", "end": SAP_PACKING_END},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": "2026-12-15T10:50:00Z"},
+            "invalid_window",
+        ),
+        (
+            {"start": "2026-12-15T10:30:00+00:00", "end": SAP_PACKING_END},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_END, "end": SAP_PACKING_START},
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_START},
+            "invalid_window",
+        ),
+        (
+            {
+                "start": "2026-12-15T10:00:00-03:00",
+                "end": "2026-12-15T16:00:01-03:00",
+            },
+            "invalid_window",
+        ),
+        (
+            {"start": SAP_PACKING_START, "end": SAP_PACKING_END, "max_rows": 0},
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": SAP_PACKING_START,
+                "end": SAP_PACKING_END,
+                "max_rows": 2001,
+            },
+            "invalid_limit",
+        ),
+        (
+            {
+                "start": SAP_PACKING_START,
+                "end": SAP_PACKING_END,
+                "max_rows": True,
+            },
+            "invalid_limit",
+        ),
+    ],
+)
+def test_sap_packing_incidents_validates_before_reading_source(arguments, code):
+    source = SapPackingSource(records=(_sap_record(1, 35),))
+
+    payload = counting_call(source, "sap_packing_incidents", arguments)
+
+    assert payload["error"] == code
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_sap_packing_incidents_maps_source_failures_without_leaking_detail(
+    error, status
+):
+    source = SapPackingSource(error=error)
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == status
+    assert payload["demo"] is False
+    assert payload["classification"] == "unavailable"
+    assert payload["total_packs"] == 0
+    assert payload["warning"] == sap_packing.SAP_PACKING_WARNING
+    assert "secret host" not in json.dumps(payload)
+
+
+def test_sap_packing_incidents_historical_source_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SAP_PACKING", raising=False)
+    executed, fetchmany_limits, calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=[]
+    )
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(
+        source,
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["classification"] == "unavailable"
+    assert payload["total_packs"] == 0
+    assert calls == []
+    assert executed == []
+    assert fetchmany_limits == []
+
+
+def test_sap_packing_incidents_historical_adapter_is_gated_and_parameterized(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SAP_PACKING", "1")
+    sentinel = "RAW_SOAP_SENTINEL_4821"
+    rows = [
+        (
+            1,
+            datetime(2026, 12, 15, 10, 35),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            1,
+            2,
+            "ok",
+        ),
+        (
+            2,
+            datetime(2026, 12, 15, 10, 36),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            3,
+            5,
+            "sap_program_or_inconsistency",
+        ),
+        (
+            3,
+            datetime(2026, 12, 15, 10, 37),
+            202,
+            "Empaque Demo 2",
+            9902,
+            "SYN-LOT-902",
+            9902,
+            "SYN-MAT-B",
+            3,
+            5,
+            sentinel,
+        ),
+    ]
+    executed, fetchmany_limits, _calls = install_fake_scale_pyodbc(
+        monkeypatch, rows=rows
+    )
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"),
+        "sap_packing_incidents",
+        {"start": SAP_PACKING_START, "end": SAP_PACKING_END},
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["classification"] == "sap_service_degradation"
+    assert payload["total_packs"] == 3
+    assert payload["ok_count"] == 1
+    assert payload["rejected_count"] == 2
+    assert payload["by_reason"] == {
+        "sap_program_or_inconsistency": 1,
+        "other_sap_rejection": 1,
+    }
+    assert payload["affected_lots"] == ["SYN-LOT-901", "SYN-LOT-902"]
+    assert sentinel not in json.dumps(payload)
+    statement, params = executed[0]
+    assert statement.startswith("SELECT TOP (?)")
+    assert "FROM dbo.proc_packs AS p" in statement
+    assert params == [
+        501,
+        datetime(2026, 12, 15, 10, 30),
+        datetime(2026, 12, 15, 10, 50),
+    ]
+    assert fetchmany_limits == [501]
+    assert "itgr_wsstaging" not in statement.lower()
+    assert "proc_unitoplog" not in statement.lower()
+    assert "cus_sapbarcode" not in statement.lower()

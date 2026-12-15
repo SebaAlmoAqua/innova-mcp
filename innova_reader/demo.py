@@ -13,10 +13,19 @@ from __future__ import annotations
 
 import html
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Sequence
 
 from .adapter import CatalogUnavailable, QueryResult
 from .catalog import MENU_GUI, Node, parse_layout
+from .devices import (
+    DeviceInventoryRequest,
+    DeviceRecord,
+    parse_device_request,
+    validated_ipv4,
+)
+from .incidents import PLANT_TIMEZONE, ScaleEvent
+from .sap_packing import PackingIntegrationRecord
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -34,6 +43,290 @@ from .sql_catalog import (
     SqlTable,
     parse_table_target,
     parse_tables_request,
+)
+
+_DEMO_SCALE_EVENTS: tuple[ScaleEvent, ...] = (
+    ScaleEvent(
+        datetime(2026, 12, 14, 12, 31, 0, tzinfo=PLANT_TIMEZONE),
+        "demo-scale-001",
+        "Error al ejecutar el script de tara",
+        "BAL-DEMO-01",
+    ),
+    ScaleEvent(
+        datetime(2026, 12, 14, 12, 32, 0, tzinfo=PLANT_TIMEZONE),
+        "demo-scale-002",
+        "Pesaje completado sin novedad",
+        "BAL-DEMO-01",
+    ),
+)
+
+_DEMO_SCALE_CONTEXT: dict[int, dict[str, Any]] = {
+    1042: {
+        "controller_id": 105,
+        "event_time": datetime(2026, 12, 14, 12, 31, tzinfo=PLANT_TIMEZONE),
+        "initializations": (
+            {
+                "controller_id": 105,
+                "time": datetime(
+                    2026, 12, 14, 12, 1, tzinfo=PLANT_TIMEZONE
+                ),
+                "station_number": 1,
+                "event_ref": 1001,
+            },
+        ),
+        "devices": (
+            {
+                "device": 101,
+                "name": "M2200 Empaque 1",
+                "active": True,
+                "devicetype": 177,
+            },
+            {
+                "device": 102,
+                "name": "Impresora Empaque 1",
+                "active": True,
+                "devicetype": 156,
+            },
+        ),
+        "truncated": False,
+    },
+}
+
+_DEMO_DEVICES: tuple[DeviceRecord, ...] = (
+    DeviceRecord(
+        101, "Balanza Demo Recepción", True, 1, "10.20.0.11"
+    ),
+    DeviceRecord(
+        102, "Impresora Demo Etiquetas", True, 2, "impresora-demo.local"
+    ),
+    DeviceRecord(
+        103, "Balanza Demo Histórica", False, 1, "10.20.0.13"
+    ),
+    DeviceRecord(
+        104, "Terminal Demo Planta", True, 3, "10.20.0.14"
+    ),
+)
+
+_DEMO_DEVICE_STATUSES: dict[int, dict[str, Any]] = {
+    101: {
+        "device": {
+            "device": 101,
+            "code": "SYN-DEV-101",
+            "name": "Balanza Demo Recepción",
+            "shname": "Balanza demo recepción",
+            "extcode": "SYN-EXT-101",
+            "active": True,
+        },
+        "printer": None,
+        "events": [
+            {
+                "id": 101001,
+                "status": 1,
+                "regtime": datetime(2026, 12, 14, 12, 31),
+            }
+        ],
+    },
+    102: {
+        "device": {
+            "device": 102,
+            "code": "SYN-DEV-102",
+            "name": "Impresora Demo Etiquetas",
+            "shname": "Impresora demo",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": {"statusok": True, "statustext": "OK"},
+        "events": [
+            {
+                "id": 102001,
+                "status": 3,
+                "regtime": datetime(2026, 12, 14, 12, 32),
+            }
+        ],
+    },
+    103: {
+        "device": {
+            "device": 103,
+            "code": "SYN-DEV-103",
+            "name": "Balanza Demo Histórica",
+            "shname": "Balanza demo histórica",
+            "extcode": None,
+            "active": False,
+        },
+        "printer": None,
+        "events": [],
+    },
+    104: {
+        "device": {
+            "device": 104,
+            "code": "SYN-DEV-104",
+            "name": "Terminal Demo Planta",
+            "shname": "Terminal demo",
+            "extcode": None,
+            "active": True,
+        },
+        "printer": None,
+        "events": [],
+    },
+}
+
+def _demo_sap_packing_record(
+    pack_id: int,
+    minute: int,
+    *,
+    station_id: int,
+    station_name: str,
+    material_id: int,
+    material_code: str,
+    rtype: int,
+    itgr_status: int,
+    reason_code: str,
+    second: int = 0,
+) -> PackingIntegrationRecord:
+    return PackingIntegrationRecord(
+        pack_id=pack_id,
+        regtime=datetime(
+            2026, 12, 15, 10, minute, second, tzinfo=PLANT_TIMEZONE
+        ),
+        station_id=station_id,
+        station_name=station_name,
+        lot_id=9901,
+        lot_code="SYN-LOT-901",
+        material_id=material_id,
+        material_code=material_code,
+        rtype=rtype,
+        itgr_status=itgr_status,
+        reason_code=reason_code,
+    )
+
+
+_DEMO_SAP_PACKING_RECORDS: tuple[PackingIntegrationRecord, ...] = (
+    _demo_sap_packing_record(
+        1,
+        35,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        2,
+        35,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        3,
+        36,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        4,
+        36,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=1,
+        itgr_status=2,
+        reason_code="ok",
+    ),
+    _demo_sap_packing_record(
+        5,
+        37,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        6,
+        37,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        7,
+        38,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        8,
+        38,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        9,
+        39,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        10,
+        39,
+        second=30,
+        station_id=202,
+        station_name="Empaque Demo 2",
+        material_id=9902,
+        material_code="SYN-MAT-B",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
+    _demo_sap_packing_record(
+        11,
+        45,
+        station_id=201,
+        station_name="Empaque Demo 1",
+        material_id=9901,
+        material_code="SYN-MAT-A",
+        rtype=3,
+        itgr_status=5,
+        reason_code="sap_program_or_inconsistency",
+    ),
 )
 
 _DEMO_SQL_TABLES: tuple[SqlTable, ...] = (
@@ -622,6 +915,8 @@ def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
 class DemoCatalog:
     """In-memory catalog with the same seam as the read-only adapter."""
 
+    is_demo = True
+
     def __init__(self, nodes: tuple[Node, ...] | None = None) -> None:
         self._nodes = demo_nodes() if nodes is None else nodes
 
@@ -870,6 +1165,109 @@ class DemoCatalog:
         return SqlRowCount(
             schema=matched.schema, table=matched.table, approx_rows=approx_rows
         )
+
+    def scale_events_available(self) -> bool:
+        return True
+
+    def scale_events(
+        self, start: datetime, end: datetime, limit: int
+    ) -> tuple[ScaleEvent, ...]:
+        matches = [
+            event
+            for event in _DEMO_SCALE_EVENTS
+            if start <= event.time < end
+        ]
+        return tuple(matches[:limit])
+
+    def scale_context(
+        self, event_ref: int, lookback_hours: int
+    ) -> dict[str, Any] | None:
+        if (
+            isinstance(event_ref, bool)
+            or not isinstance(event_ref, int)
+            or event_ref < 1
+        ):
+            raise ValueError("event_ref must be a positive integer")
+        if (
+            isinstance(lookback_hours, bool)
+            or not isinstance(lookback_hours, int)
+            or not 1 <= lookback_hours <= 24
+        ):
+            raise ValueError(
+                "lookback_hours must be an integer between 1 and 24"
+            )
+        template = _DEMO_SCALE_CONTEXT.get(event_ref)
+        if template is None:
+            return None
+        return {
+            "controller_id": template["controller_id"],
+            "event_time": template["event_time"],
+            "initializations": [
+                dict(item) for item in template["initializations"]
+            ],
+            "devices": [dict(item) for item in template["devices"]],
+            "truncated": template["truncated"],
+        }
+
+    def device_inventory(
+        self, request: DeviceInventoryRequest
+    ) -> tuple[list[DeviceRecord], bool]:
+        if not isinstance(request, DeviceInventoryRequest):
+            raise ValueError("request must be a DeviceInventoryRequest")
+        request = parse_device_request(
+            query=request.query,
+            device_id=request.device_id,
+            include_inactive=request.include_inactive,
+            after_id=request.after_id,
+            max_rows=request.max_rows,
+        )
+        matches = list(_DEMO_DEVICES)
+        if not request.include_inactive:
+            matches = [device for device in matches if device.active]
+        if request.device_id is not None:
+            matches = [
+                device
+                for device in matches
+                if device.device_id == request.device_id
+            ]
+        if request.query is not None:
+            needle = request.query.lower()
+            matches = [
+                device
+                for device in matches
+                if isinstance(device.name, str)
+                and needle in device.name.lower()
+            ]
+        matches = [
+            device for device in matches if device.device_id > request.after_id
+        ]
+        matches.sort(key=lambda device: device.device_id)
+        window = matches[: request.max_rows + 1]
+        has_more = len(window) > request.max_rows
+        records = [
+            replace(device, address=validated_ipv4(device.address))
+            for device in window[: request.max_rows]
+        ]
+        return records, has_more
+
+    def device_status_available(self) -> bool:
+        return True
+
+    def device_status(self, device_id: int) -> dict[str, Any] | None:
+        return _DEMO_DEVICE_STATUSES.get(device_id)
+
+    def sap_packing_available(self) -> bool:
+        return True
+
+    def sap_packing_records(
+        self, start: datetime, end: datetime, max_rows: int
+    ) -> tuple[tuple[PackingIntegrationRecord, ...], bool]:
+        matches = [
+            record
+            for record in _DEMO_SAP_PACKING_RECORDS
+            if start <= record.regtime < end
+        ]
+        return tuple(matches[:max_rows]), len(matches) > max_rows
 
     def execute_readonly(
         self, statement: str, params=(), *, max_rows: int = 100

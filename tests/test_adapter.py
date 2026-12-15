@@ -1,12 +1,20 @@
 import sys
 import types
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 
-from innova_reader import adapter, plant_lookups, sql_catalog
+from innova_reader import (
+    adapter,
+    device_status,
+    devices,
+    plant_lookups,
+    sap_packing,
+    sql_catalog,
+)
 from innova_reader.demo import DemoCatalog
+from innova_reader.incidents import search_incidents
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
@@ -56,17 +64,18 @@ class FakeConnection:
 
 
 def install_fake_pyodbc(
-    monkeypatch, rows=(), error=None, description=None, pages=None
+    monkeypatch, rows=(), error=None, description=None, pages=None, error_type=None
 ):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
+    module.OperationalError = type("OperationalError", (module.Error,), {})
     connection = FakeConnection(rows, description, pages=pages)
     calls = []
 
     def connect(connection_string, **kwargs):
         calls.append((connection_string, kwargs))
         if error is not None:
-            raise module.Error(error)
+            raise (error_type or module.Error)(error)
         connection.kwargs = kwargs
         return connection
 
@@ -1291,6 +1300,157 @@ def test_lots_by_ids_parameterizes_deduplicated_positive_ids(monkeypatch):
     assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
 
 
+PLANT_TZ = timezone(timedelta(hours=-3))
+SCALE_START = datetime(2026, 12, 14, 12, 30, tzinfo=PLANT_TZ)
+SCALE_END = datetime(2026, 12, 14, 16, 35, tzinfo=PLANT_TZ)
+
+
+def test_scale_events_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.scale_events_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.scale_events(SCALE_START, SCALE_END, 11)
+
+    assert "INNOVA_SCALE_LOGS" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_scale_events_opt_out_through_search_reports_unavailable_without_read(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SCALE_LOGS", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    result = search_incidents(
+        catalog.scale_events,
+        "2026-12-14T12:30:00-03:00",
+        "2026-12-14T16:35:00-03:00",
+    )
+
+    assert result["status"] == "source_unavailable"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    rows = [
+        (1042, datetime(2026, 12, 14, 12, 31, 5), "sql_datetime_conversion"),
+        (1043, datetime(2026, 12, 14, 12, 32), None),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.scale_events_available() is True
+    events = catalog.scale_events(SCALE_START, SCALE_END, 11)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?) b.id, b.regtime")
+    assert (
+        "CASE WHEN b.info LIKE"
+        " '%Conversion failed when converting date and/or time"
+        " from character string%'"
+        " THEN 'sql_datetime_conversion' ELSE NULL END"
+    ) in statement
+    assert "FROM dbo.base_log AS b" in statement
+    assert "b.regtime >= ? AND b.regtime < ?" in statement
+    assert "b.obj LIKE '%M2200TerminalController.%'" in statement
+    assert "b.message LIKE '%ScriptingError%'" in statement
+    assert "ORDER BY b.regtime, b.id" in statement
+    assert params == [
+        11,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+    assert all(param.tzinfo is None for param in params[1:])
+    assert connection.cursor_instance.fetchmany_limits == [11]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert len(events) == 2
+    assert events[0].time == datetime(2026, 12, 14, 12, 31, 5, tzinfo=PLANT_TZ)
+    assert events[0].time.utcoffset() == timedelta(hours=-3)
+    assert events[0].event_ref == "1042"
+    assert events[0].asset_code is None
+    assert events[0].message == (
+        "Failed executing operation set, result is ScriptingError"
+    )
+    assert events[0].evidence_code == "sql_datetime_conversion"
+    assert events[1].evidence_code is None
+
+
+def test_scale_events_converts_window_to_naive_plant_time(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    utc = timezone.utc
+
+    adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+        datetime(2026, 12, 14, 15, 30, tzinfo=utc),
+        datetime(2026, 12, 14, 19, 35, tzinfo=utc),
+        6,
+    )
+
+    _statement, params = connection.cursor_instance.executed[0]
+    assert params == [
+        6,
+        datetime(2026, 12, 14, 12, 30),
+        datetime(2026, 12, 14, 16, 35),
+    ]
+
+
+def test_scale_events_ignores_unrecognized_evidence_text(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    sentinel = "RAW_INFO_SENTINEL_42"
+    rows = [(1042, datetime(2026, 12, 14, 12, 31), sentinel)]
+    install_fake_pyodbc(monkeypatch, rows=rows)
+
+    events = adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+        SCALE_START, SCALE_END, 5
+    )
+
+    assert events[0].evidence_code is None
+    assert sentinel not in repr(events)
+
+
+def test_scale_events_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT TOP (?) b.id FROM dbo.base_log server innova-sql login failed",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").scale_events(
+            SCALE_START, SCALE_END, 5
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "base_log" not in message
+    assert "innova-sql" not in message
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "3", 1.5, 102])
+def test_scale_events_rejects_invalid_limit_before_read(monkeypatch, value):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+            SCALE_START, SCALE_END, value
+        )
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
 def test_lots_by_ids_rejects_non_integer_identifiers(monkeypatch):
     connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
 
@@ -1554,3 +1714,410 @@ def test_demo_catalog_serves_lots_by_ids_and_orders_by_source_lot():
     assert all(row["sourcelot"] == 8801 for row in orders)
     assert all(row["order_code"].startswith("SYN-ORD-") for row in orders)
     assert demo.orders_by_source_lots([]) == []
+
+
+def test_device_inventory_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = devices.parse_device_request()
+
+    assert catalog.device_inventory_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.device_inventory(request)
+
+    assert "INNOVA_DEVICES" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_inventory_rejects_invalid_request_before_read(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    request = devices.DeviceInventoryRequest(
+        query=None,
+        device_id=None,
+        include_inactive=False,
+        after_id=0,
+        max_rows=101,
+    )
+
+    with pytest.raises(ValueError):
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").device_inventory(request)
+
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_inventory_reads_fixed_parameterized_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    rows = [
+        (101, "Synthetic Balanza Uno", True, 4, "10.1.2.3"),
+        (102, "Synthetic Balanza Dos", True, 4, "device-host.local"),
+        (103, "Synthetic Balanza Tres", True, 4, "10.1.2.5"),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = devices.parse_device_request(
+        query="Balanza",
+        after_id=100,
+        max_rows=2,
+    )
+
+    assert catalog.device_inventory_available() is True
+    records, has_more = catalog.device_inventory(request)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?) d.device, d.name, d.active,")
+    assert "FROM dbo.base_devices AS d" in statement
+    assert "d.device > ?" in statement
+    assert "d.active = 1" in statement
+    assert "CHARINDEX(?, d.name) > 0" in statement
+    assert "ORDER BY d.device" in statement
+    assert params == [3, 100, "Balanza"]
+    assert connection.cursor_instance.fetchmany_limits == [3]
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert has_more is True
+    assert [record.device_id for record in records] == [101, 102]
+    assert records[0].name == "Synthetic Balanza Uno"
+    assert records[0].active is True
+    assert records[0].devicetype == 4
+    assert records[0].address == "10.1.2.3"
+    assert records[1].address is None
+    assert "device-host.local" not in repr(records)
+
+
+def test_device_inventory_include_inactive_and_exact_device_filters(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    rows = [(7, "Synthetic Device", False, 2, "10.0.0.7")]
+    connection, _calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    request = devices.parse_device_request(
+        device_id=7,
+        include_inactive=True,
+        max_rows=1,
+    )
+
+    records, has_more = adapter.SqlCatalog(
+        "DRIVER={x};SERVER=s"
+    ).device_inventory(request)
+
+    statement, params = connection.cursor_instance.executed[0]
+    assert "d.active = 1" not in statement
+    assert "d.device = ?" in statement
+    assert "CHARINDEX(?, d.name)" not in statement
+    assert params == [2, 0, 7]
+    assert connection.cursor_instance.fetchmany_limits == [2]
+    assert has_more is False
+    assert records == [
+        devices.DeviceRecord(
+            device_id=7,
+            name="Synthetic Device",
+            active=False,
+            devicetype=2,
+            address="10.0.0.7",
+        )
+    ]
+
+
+def test_device_inventory_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error=(
+            "SELECT TOP (?) d.device FROM dbo.base_devices server innova-sql"
+            " login failed"
+        ),
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").device_inventory(
+            devices.parse_device_request()
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "base_devices" not in message
+    assert "innova-sql" not in message
+
+
+def test_device_status_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv("INNOVA_DEVICES", raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.device_status_available() is False
+    with pytest.raises(device_status.DeviceStatusError) as caught:
+        catalog.device_status(1001)
+
+    assert caught.value.code == "source_unavailable"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, 0, -1, 2147483648, "1001", 1001.0, None]
+)
+def test_device_status_rejects_invalid_id_before_read(monkeypatch, value):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(device_status.DeviceStatusError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").device_status(value)
+
+    assert caught.value.code == "invalid_device_id"
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_device_status_reads_fixed_parameterized_query(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    event_time = datetime(2026, 1, 15, 12, 0)
+    rows = [
+        (
+            1001,
+            "SYN-DEV-001",
+            "Synthetic label printer",
+            "Label printer",
+            "EXT-DEV-001",
+            True,
+            True,
+            "Online printer not responding",
+            77,
+            event_time,
+            3,
+        )
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.device_status_available() is True
+    result = catalog.device_status(1001)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (2)")
+    assert "FROM dbo.base_devices d" in statement
+    assert "LEFT JOIN dbo.proc_printerstatus p ON p.device = d.device" in statement
+    assert "WHERE d.device = ?" in statement
+    assert params == [1001]
+    assert connection.cursor_instance.fetchmany_limits == [2]
+    assert result == {
+        "device": {
+            "device": 1001,
+            "code": "SYN-DEV-001",
+            "name": "Synthetic label printer",
+            "shname": "Label printer",
+            "extcode": "EXT-DEV-001",
+            "active": True,
+        },
+        "printer": {
+            "statusok": True,
+            "statustext": "Online printer not responding",
+        },
+        "events": [{"id": 77, "regtime": event_time, "status": 3}],
+    }
+
+
+def test_device_status_masks_unknown_printer_text(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    sentinel = "SYN-RAW-PRINTER-SECRET"
+    rows = [
+        (
+            1001,
+            "SYN-DEV-001",
+            "Synthetic label printer",
+            "Label printer",
+            None,
+            True,
+            False,
+            sentinel,
+            None,
+            None,
+            None,
+        )
+    ]
+    install_fake_pyodbc(monkeypatch, rows=rows)
+
+    result = adapter.SqlCatalog("DRIVER={x};SERVER=s").device_status(1001)
+
+    assert result["printer"] == {"statusok": False, "statustext": None}
+    assert result["events"] == []
+    assert sentinel not in repr(result)
+
+
+def test_device_status_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv("INNOVA_DEVICES", "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error=(
+            "SELECT TOP (2) d.device FROM dbo.base_devices server innova-sql"
+            " login failed"
+        ),
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").device_status(1001)
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "SELECT" not in message
+    assert "base_devices" not in message
+    assert "innova-sql" not in message
+
+
+SAP_START = datetime(2026, 12, 15, 10, 30, tzinfo=PLANT_TZ)
+SAP_END = datetime(2026, 12, 15, 10, 56, tzinfo=PLANT_TZ)
+
+
+def test_sap_packing_requires_env_opt_in_without_reads(monkeypatch):
+    monkeypatch.delenv(sap_packing.SAP_PACKING_ENV, raising=False)
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.sap_packing_available() is False
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        catalog.sap_packing_records(SAP_START, SAP_END, 500)
+
+    assert "INNOVA_SAP_PACKING" in str(caught.value)
+    assert calls == []
+    assert connection.cursor_instance.executed == []
+
+
+def test_sap_packing_reads_fixed_parameterized_proc_packs_query(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    rows = [
+        (
+            1,
+            datetime(2026, 12, 15, 10, 35),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            1,
+            2,
+            "ok",
+        ),
+        (
+            2,
+            datetime(2026, 12, 15, 10, 36),
+            201,
+            "Empaque Demo 1",
+            9901,
+            "SYN-LOT-901",
+            9901,
+            "SYN-MAT-A",
+            3,
+            5,
+            "sap_program_or_inconsistency",
+        ),
+    ]
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    assert catalog.sap_packing_available() is True
+    records, truncated = catalog.sap_packing_records(SAP_START, SAP_END, 500)
+
+    assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
+    assert connection.timeout == adapter.QUERY_TIMEOUT
+    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    statement, params = connection.cursor_instance.executed[0]
+    assert statement.startswith("SELECT TOP (?)")
+    assert "FROM dbo.proc_packs AS p" in statement
+    assert "WHERE p.regtime >= ? AND p.regtime < ?" in statement
+    assert "ORDER BY p.regtime, p.id" in statement
+    assert "itgr_wsstaging" not in statement.lower()
+    assert "proc_unitoplog" not in statement.lower()
+    assert "cus_sapbarcode" not in statement.lower()
+    assert params == [
+        501,
+        datetime(2026, 12, 15, 10, 30),
+        datetime(2026, 12, 15, 10, 56),
+    ]
+    assert connection.cursor_instance.fetchmany_limits == [501]
+    assert truncated is False
+    assert len(records) == 2
+    assert records[0].pack_id == 1
+    assert records[0].regtime == datetime(2026, 12, 15, 10, 35, tzinfo=PLANT_TZ)
+    assert records[0].station_id == 201
+    assert records[0].lot_code == "SYN-LOT-901"
+    assert records[0].material_code == "SYN-MAT-A"
+    assert records[0].reason_code == "ok"
+    assert records[1].reason_code == "sap_program_or_inconsistency"
+
+
+def test_sap_packing_timeout_maps_to_timeout_error(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    module = types.ModuleType("pyodbc")
+    module.Error = type("Error", (Exception,), {})
+    module.OperationalError = type("OperationalError", (module.Error,), {})
+
+    def connect(connection_string, **kwargs):
+        raise module.OperationalError("[HYT00] Query timeout expired innova-sql")
+
+    module.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", module)
+
+    with pytest.raises(TimeoutError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").sap_packing_records(
+            SAP_START, SAP_END, 10
+        )
+
+    assert "innova-sql" not in str(caught.value)
+    assert "HYT00" not in str(caught.value)
+
+
+def test_sap_packing_failure_is_redacted(monkeypatch):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    install_fake_pyodbc(
+        monkeypatch,
+        error="SELECT dbo.proc_packs server innova-sql login failed secret",
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=innova-sql").sap_packing_records(
+            SAP_START, SAP_END, 10
+        )
+
+    message = str(caught.value)
+    assert "Innova catalog query failed" in message
+    assert "Error" in message
+    assert "SELECT" not in message
+    assert "proc_packs" not in message
+    assert "innova-sql" not in message
+    assert "secret" not in message
+
+
+@pytest.mark.parametrize(
+    "start, end, max_rows, code",
+    [
+        (SAP_START, SAP_END, True, "invalid_limit"),
+        (SAP_START, SAP_END, 0, "invalid_limit"),
+        (SAP_START, SAP_END, 2001, "invalid_limit"),
+        (SAP_START, SAP_START, 10, "invalid_window"),
+        (
+            SAP_START,
+            datetime(2026, 12, 15, 16, 30, 1, tzinfo=PLANT_TZ),
+            10,
+            "invalid_window",
+        ),
+    ],
+)
+def test_sap_packing_validates_before_read(monkeypatch, start, end, max_rows, code):
+    monkeypatch.setenv(sap_packing.SAP_PACKING_ENV, "1")
+    connection, calls = install_fake_pyodbc(monkeypatch, rows=[])
+
+    with pytest.raises(sap_packing.SapPackingError) as caught:
+        adapter.SqlCatalog("DRIVER={x};SERVER=s").sap_packing_records(
+            start, end, max_rows
+        )
+
+    assert caught.value.code == code
+    assert calls == []
+    assert connection.cursor_instance.executed == []

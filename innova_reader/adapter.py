@@ -11,9 +11,33 @@ import os
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .catalog import Node
+from .device_status import SQL_INT_MAX, DeviceStatusError
+from .device_status_sql import read_device_status
+from .devices import (
+    DEVICES_ENV,
+    DeviceInventoryRequest,
+    DeviceRecord,
+    SourceUnavailable as DeviceSourceUnavailable,
+    devices_allowed,
+    parse_device_request,
+    validated_ipv4,
+)
+from .incidents import (
+    PLANT_TIMEZONE,
+    SAFE_EVIDENCE_CODES,
+    SCRIPTING_ERROR_MESSAGE,
+    ScaleEvent,
+    SourceUnavailable,
+)
+from .scale_context_sql import read_scale_context, validate_scale_context
+from .sap_packing import PackingIntegrationRecord, sap_packing_allowed
+from .sap_packing_sql import (
+    read_sap_packing_records,
+    validate_sap_packing_read,
+)
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -38,6 +62,9 @@ DATABASE = "historico_magallanes"
 DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 CONNECTION_TIMEOUT = 15
 QUERY_TIMEOUT = 30
+SCALE_LOGS_ENV = "INNOVA_SCALE_LOGS"
+MAX_SCALE_EVENT_LIMIT = 101
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -163,9 +190,39 @@ def _source_lot_orders_select(limit: int) -> str:
 
 _SOURCE_LOT_ORDERS_ORDER = " ORDER BY ol.sourcelot, o.[order], ol.sequence"
 
+_SCALE_EVENTS_STATEMENT = (
+    "SELECT TOP (?) b.id, b.regtime,"
+    " CASE WHEN b.info LIKE"
+    " '%Conversion failed when converting date and/or time from character string%'"
+    " THEN 'sql_datetime_conversion' ELSE NULL END"
+    " FROM dbo.base_log AS b"
+    " WHERE b.regtime >= ? AND b.regtime < ?"
+    " AND b.obj LIKE '%M2200TerminalController.%'"
+    " AND b.message LIKE '%ScriptingError%'"
+    " ORDER BY b.regtime, b.id"
+)
+
+_DEVICES_SELECT = (
+    "SELECT TOP (?) d.device, d.name, d.active, d.devicetype, d.address"
+    " FROM dbo.base_devices AS d"
+)
+_DEVICES_ORDER = " ORDER BY d.device"
+
 
 class CatalogUnavailable(RuntimeError):
     """Raised when the read-only catalog cannot be reached or queried."""
+
+
+class ScaleLogsDisabled(CatalogUnavailable, SourceUnavailable):
+    """Raised when historical scale log reads were not opted in."""
+
+
+class DevicesDisabled(CatalogUnavailable, DeviceSourceUnavailable):
+    """Raised when historical device inventory reads were not opted in."""
+
+
+class ScaleContextDisabled(CatalogUnavailable, SourceUnavailable):
+    """Raised when historical scale context reads were not opted in."""
 
 
 class OrderLineLimitError(RuntimeError):
@@ -193,6 +250,26 @@ def connection_string() -> str | None:
         f"DRIVER={{{driver}}};SERVER={server};DATABASE={DATABASE};"
         "Trusted_Connection=yes;ApplicationIntent=ReadOnly"
     )
+
+
+def scale_logs_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    """True only when the local operator opted in to historical scale logs."""
+    source = os.environ if environ is None else environ
+    return (source.get(SCALE_LOGS_ENV) or "").strip().lower() in _TRUTHY
+
+
+def _plant_naive(value: datetime) -> datetime:
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        return value.astimezone(PLANT_TIMEZONE).replace(tzinfo=None)
+    return value
+
+
+def _plant_aware(value: Any) -> Any:
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=PLANT_TIMEZONE)
+    return value.astimezone(PLANT_TIMEZONE)
 
 
 def _node(row: Sequence[Any]) -> Node:
@@ -345,6 +422,16 @@ def _lot_record(row: Sequence[Any]) -> LotRecord:
         currentcount=_json_value(row[16]),
         cus_ncert=_json_value(row[17]),
         plot=_json_value(row[18]),
+    )
+
+
+def _device_record(row: Sequence[Any]) -> DeviceRecord:
+    return DeviceRecord(
+        device_id=int(row[0]),
+        name=_json_value(row[1]),
+        active=bool(row[2]),
+        devicetype=_json_value(row[3]),
+        address=validated_ipv4(row[4]),
     )
 
 
@@ -828,6 +915,210 @@ class SqlCatalog:
             return rows
 
         return self._read(action)
+
+    def device_inventory_available(self) -> bool:
+        """True only when historical device inventory reads are opted in."""
+        return devices_allowed()
+
+    def device_inventory(
+        self, request: DeviceInventoryRequest
+    ) -> tuple[list[DeviceRecord], bool]:
+        """Read one bounded keyset page of passive device configuration."""
+        if not isinstance(request, DeviceInventoryRequest):
+            raise ValueError("request must be a DeviceInventoryRequest")
+        request = parse_device_request(
+            query=request.query,
+            device_id=request.device_id,
+            include_inactive=request.include_inactive,
+            after_id=request.after_id,
+            max_rows=request.max_rows,
+        )
+        if not devices_allowed():
+            raise DevicesDisabled(
+                "Device inventory is disabled; set INNOVA_DEVICES=1 to "
+                "enable the bounded historical base_devices read."
+            )
+        clauses = ["d.device > ?"]
+        params: list[Any] = [request.after_id]
+        if request.device_id is not None:
+            clauses.append("d.device = ?")
+            params.append(request.device_id)
+        if not request.include_inactive:
+            clauses.append("d.active = 1")
+        if request.query is not None:
+            clauses.append("CHARINDEX(?, d.name) > 0")
+            params.append(request.query)
+        limit = request.max_rows + 1
+        params = [limit, *params]
+        statement = (
+            _DEVICES_SELECT + _where_clause(clauses) + _DEVICES_ORDER
+        )
+
+        def action(cursor: Any) -> tuple[list[DeviceRecord], bool]:
+            cursor.execute(statement, params)
+            rows = cursor.fetchmany(limit)
+            has_more = len(rows) > request.max_rows
+            selected = rows[: request.max_rows]
+            return [_device_record(row) for row in selected], has_more
+
+        return self._read(action)
+
+    def device_status_available(self) -> bool:
+        """True only when historical device evidence reads are opted in."""
+        return devices_allowed()
+
+    def device_status(self, device_id: int) -> dict[str, Any] | None:
+        """Read allowlisted historical evidence for one device id."""
+        if (
+            isinstance(device_id, bool)
+            or not isinstance(device_id, int)
+            or not 1 <= device_id <= SQL_INT_MAX
+        ):
+            raise DeviceStatusError(
+                "invalid_device_id", "device_id must be a positive SQL int"
+            )
+        if not devices_allowed():
+            raise DeviceStatusError(
+                "source_unavailable",
+                "Device status is disabled; set INNOVA_DEVICES=1 to enable "
+                "the bounded historical read.",
+            )
+        return self._read(
+            lambda cursor: read_device_status(cursor, device_id)
+        )
+
+    def sap_packing_available(self) -> bool:
+        """True only when historical SAP packing reads are opted in."""
+        return sap_packing_allowed()
+
+    def sap_packing_records(
+        self,
+        start: datetime,
+        end: datetime,
+        max_rows: int,
+    ) -> tuple[tuple[PackingIntegrationRecord, ...], bool]:
+        """Read bounded indexed SAP packing integration evidence."""
+        if not sap_packing_allowed():
+            raise CatalogUnavailable(
+                "SAP packing integration reads require INNOVA_SAP_PACKING opt-in"
+            )
+        validate_sap_packing_read(start, end, max_rows)
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
+            )
+            connection.timeout = QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                return read_sap_packing_records(
+                    cursor, start, end, max_rows
+                )
+        except pyodbc.Error as exc:
+            operational = getattr(pyodbc, "OperationalError", None)
+            detail = " ".join(
+                str(arg) for arg in getattr(exc, "args", ())
+            ).lower()
+            if (
+                operational is not None
+                and isinstance(exc, operational)
+                and (
+                    "hyt00" in detail
+                    or "timeout" in detail
+                    or "timed out" in detail
+                )
+            ):
+                raise TimeoutError(
+                    "SAP packing integration read timed out"
+                ) from None
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
+
+    def scale_events_available(self) -> bool:
+        """True only when historical scale log reads are locally opted in."""
+        return scale_logs_allowed()
+
+    def scale_events(
+        self,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> tuple[ScaleEvent, ...]:
+        """Read bounded historical scale script-error evidence.
+
+        Requires the explicit ``INNOVA_SCALE_LOGS`` opt-in. Returns only safe
+        typed evidence: ``event_ref`` from ``base_log.id``, plant-local time,
+        unknown asset, and an allowlisted evidence code. Raw message and info
+        text are never selected or returned.
+        """
+        if not scale_logs_allowed():
+            raise ScaleLogsDisabled(
+                "Scale logs are disabled; set INNOVA_SCALE_LOGS=1 to enable "
+                "the bounded historical base_log read."
+            )
+        if not isinstance(start, datetime) or not isinstance(end, datetime):
+            raise ValueError("start and end must be datetimes")
+        if start >= end:
+            raise ValueError("start must be earlier than end")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_SCALE_EVENT_LIMIT
+        ):
+            raise ValueError(
+                f"limit must be an integer between 1 and {MAX_SCALE_EVENT_LIMIT}"
+            )
+        params = (limit, _plant_naive(start), _plant_naive(end))
+
+        def action(cursor: Any) -> tuple[ScaleEvent, ...]:
+            cursor.execute(_SCALE_EVENTS_STATEMENT, list(params))
+            rows = cursor.fetchmany(limit)
+            events: list[ScaleEvent] = []
+            for row in rows:
+                raw_evidence = row[2] if len(row) > 2 else None
+                evidence_code = (
+                    raw_evidence
+                    if isinstance(raw_evidence, str)
+                    and raw_evidence in SAFE_EVIDENCE_CODES
+                    else None
+                )
+                events.append(
+                    ScaleEvent(
+                        time=_plant_aware(row[1]),
+                        event_ref="" if row[0] is None else str(row[0]),
+                        message=SCRIPTING_ERROR_MESSAGE,
+                        asset_code=None,
+                        evidence_code=evidence_code,
+                    )
+                )
+            return tuple(events)
+
+        return self._read(action)
+
+    def scale_context(
+        self, event_id: int, lookback_hours: int
+    ) -> dict[str, Any] | None:
+        """Read bounded historical context for one scale script error."""
+        event_id, lookback_hours = validate_scale_context(
+            event_id, lookback_hours
+        )
+        if not (
+            self.scale_events_available() and self.device_status_available()
+        ):
+            raise ScaleContextDisabled(
+                "Scale context is disabled; set INNOVA_SCALE_LOGS=1 and "
+                "INNOVA_DEVICES=1 to enable the bounded historical read."
+            )
+        return self._read(
+            lambda cursor: read_scale_context(
+                cursor, event_id, lookback_hours
+            )
+        )
 
     def execute_readonly(
         self,

@@ -22,6 +22,10 @@ flowchart TD
     B --> V["material_lookup: bounded materials and packaging"]
     B --> W["order_lookup: bounded orders and lines"]
     B --> X["lot_lookup: bounded lots"]
+    B --> AC["scale_incident_search: bounded scale script-error evidence"]
+    B --> AG["scale_incident_context: bounded single-event historical context"]
+    B --> AE["device_inventory: bounded passive device configuration"]
+    B --> AI["sap_packing_incidents: bounded SAP packing integration rejections"]
     C --> F["Catalog logic: hierarchy, shared IDs and report fields"]
     D --> F
     E --> F
@@ -36,6 +40,7 @@ flowchart TD
     V --> Y["Plant lookup validation: typed filters, LIKE escaping, bounded paging"]
     W --> Y
     X --> Y
+    AC --> AD["Scale incident domain: typed validation, half-open window, safe evidence"]
     F --> G{"Configured source"}
     N --> G
     AB --> G
@@ -44,6 +49,21 @@ flowchart TD
     G -->|"--demo"| H["Synthetic data in memory"]
     G -->|"INNOVA_SERVER set"| I["Fixed read-only queries via ODBC"]
     G -->|"Neither"| J["catalog_unavailable"]
+    AD -->|"--demo"| H
+    AD -->|"INNOVA_SCALE_LOGS=1 historical adapter"| I
+    AD -->|"not opted in or no source"| AF["source_unavailable"]
+    AG --> AH["Scale correlation domain: indirect historical evidence only"]
+    AH -->|"--demo"| H
+    AH -->|"INNOVA_SCALE_LOGS=1 and INNOVA_DEVICES=1 historical adapter"| I
+    AH -->|"not opted in or no source"| AF
+    AE --> AFE["Device inventory domain: validation, keyset paging, IPv4-only exposure"]
+    AFE -->|"--demo"| H
+    AFE -->|"INNOVA_DEVICES=1 historical adapter"| I
+    AFE -->|"not opted in or no source"| AF
+    AI --> AJ["SAP packing domain: typed window, allowlisted reasons, station/minute summaries"]
+    AJ -->|"--demo"| H
+    AJ -->|"INNOVA_SAP_PACKING=1 historical adapter"| I
+    AJ -->|"not opted in or no source"| AF
     I --> K[("Historical SQL Server catalog")]
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
@@ -106,6 +126,49 @@ root, select the virtual environment's Python executable and pass
     `INNOVA_COSECHA_RUN` truthy, it executes the verified item 285 template
     and joins Cosecha rows one-to-one by lot with lot master rows and
     pre-aggregated order lines.
+14. Call `scale_incident_search` with
+    `{"start":"2026-12-14T12:30:00-03:00","end":"2026-12-14T16:35:00-03:00"}`
+    to search bounded scale script-error evidence. Historical reads require
+    the explicit local `INNOVA_SCALE_LOGS=1` opt-in; by default outside
+    `--demo` it returns `source_unavailable` with no database read and never
+    falls back to demo data. In `--demo` it returns deterministic synthetic
+    Spanish script-error evidence marked `demo: true`.
+15. Call `device_inventory` with `{"query":"Balanza"}` or no arguments to page
+    deterministic synthetic device configuration. Historical reads require
+    local `INNOVA_DEVICES=1`; without it outside `--demo` the tool returns
+    `status: "source_unavailable"` and `demo: false`, never synthetic rows.
+    `active` is a configuration flag, not connectivity, and no device is
+    contacted. Device addresses stay `null` unless local
+    `INNOVA_DEVICE_ADDRESSES=1` is set; even then only validated IPv4 values
+    are exposed, never raw addresses or hostnames.
+16. Call `device_status` with `{"device_id":101}` to read passive historical
+    evidence for one device: device master row, allowlisted untimestamped
+    printer snapshot category and latest event log entry. Historical reads
+    require local `INNOVA_DEVICES=1`; otherwise the tool returns
+    `status: "unavailable"` with `error.code: "source_unavailable"` and
+    `demo: false`, never synthetic evidence. Results never prove live
+    connectivity, event codes are never diagnosed, and raw printer text,
+    event info and addresses are never returned.
+17. Call `scale_incident_context` with
+    `{"event_ref":"1042","lookback_hours":24}` to correlate one numeric scale
+    event with bounded historical station and device evidence. Outside
+    `--demo` it requires both `INNOVA_SCALE_LOGS=1` and `INNOVA_DEVICES=1`;
+    without both it returns `status: "source_unavailable"` and `demo: false`,
+    never synthetic rows. In `--demo` the explicit synthetic numeric event
+    example `1042` links deterministic synthetic evidence; the existing
+    nonnumeric search event refs are rejected. Results are indirect historical
+    evidence only and never assert a specific box, successful print, cable
+    fault or root cause.
+18. Call `sap_packing_incidents` with
+    `{"start":"2026-12-15T10:30:00-03:00","end":"2026-12-15T10:50:00-03:00"}`
+    to detect, summarize minute-by-minute and classify SAP packing integration
+    rejections from `dbo.proc_packs`. Historical reads require local
+    `INNOVA_SAP_PACKING=1`; otherwise the tool returns
+    `status: "source_unavailable"` with `demo: false` and never falls back to
+    demo data. In `--demo` it returns a synthetic multi-station
+    `sap_service_degradation` episode marked `demo: true`. Raw status text,
+    SOAP XML, barcodes and usernames are never returned, and no result proves
+    a hardware or cable fault.
 
 ## Safety boundaries
 
@@ -160,6 +223,17 @@ map to `invalid_filter` or `invalid_pagination` before any source read;
 connection and query failures map to `catalog_unavailable` with redacted
 details.
 
+`sap_packing_incidents` is opt-in only (`INNOVA_SAP_PACKING=1`) and runs one
+fixed, parameterized, index-backed `dbo.proc_packs` read. It never touches
+`dbo.itgr_wsstaging` or `dbo.proc_unitoplog` and never selects
+`cus_SAPBarcode`, raw `custom_itgrstatusinfo`, XML, usernames or IP addresses.
+A SQL `CASE` allowlists reason codes and Python normalizes unknown text to
+`other_sap_rejection`, so raw status text, SOAP XML, barcodes and usernames
+never leave the adapter. Responses are bounded historical replica evidence
+only and never prove a hardware or cable fault; outside `--demo` a disabled or
+unconfigured source returns `source_unavailable` with `demo: false` and no
+demo fallback.
+
 ## Operational plant lookups
 
 - `material_lookup(query?, code?, material?, active_only=true,
@@ -194,6 +268,280 @@ fetched with `page_size + 1` rows to compute `has_more`. Responses include
 replica warning. Demo mode serves deterministic synthetic materials, packaging
 lines, orders, order lines (including a truncated 105-line synthetic order) and
 lots; no production rows are embedded.
+
+## Scale incident search
+
+`scale_incident_search(start, end, max_rows=50)` finds bounded scale
+script-error evidence through the pure `innova_reader/incidents.py` domain.
+The server calls `source.scale_events` only when the configured source
+exposes a callable with that name and, when present, its availability gate
+allows it. The historical `SqlCatalog.scale_events` read is disabled by
+default: it requires the explicit local `INNOVA_SCALE_LOGS=1` opt-in and
+without it raises `CatalogUnavailable` without any database read, so the tool
+returns `status: "source_unavailable"` with empty events and `demo: false`.
+The unconfigured source and opt-out path never fall back to demo data. No
+device probes, raw log storage, memory writes or SQL text are involved, and
+this offline change makes no live-execution claim.
+
+When opted in, the adapter runs one fixed parameterized read against the
+verified `dbo.base_log(id, regtime, obj, message, info)` signature:
+`TOP (?)` rows in the half-open `regtime >= ?` / `regtime < ?` window, scoped
+to `obj LIKE '%M2200TerminalController.%'` and
+`message LIKE '%ScriptingError%'`, ordered by `regtime, id`. The window is
+converted to naive plant-local `-03:00` datetimes for `regtime`. A SQL `CASE`
+maps `info` containing
+`Conversion failed when converting date and/or time from character string` to
+the safe typed evidence code `sql_datetime_conversion`; raw `message` and
+`info` text are never selected or returned. `event_ref` is the stringified
+`base_log.id`, `asset_code` stays `null` (unknown; the controller name is not
+a guessed device), and `cause` is always `unknown`. Reads use the shared
+bounded `fetchmany(limit)` cap (limit 1-101), connection/query timeouts and
+redacted `CatalogUnavailable` failures.
+
+- `start` and `end` are required ISO-8601 datetimes with an explicit plant
+  offset of `-03:00` (for example `2026-12-14T12:30:00-03:00`). Naive
+  datetimes, `Z`, UTC or other offsets fail with `error: "invalid_datetime"`.
+- The window is half-open `[start, end)`, `start` must be earlier than `end`,
+  and it may not exceed 6 hours; violations fail with `error: "invalid_range"`.
+- `max_rows` is an integer from 1 to 100, default 50; booleans and out-of-range
+  values fail with `error: "invalid_limit"`.
+- Validation runs before any source read and returns only `error` plus a safe
+  `detail` string. Source failures map to `source_timeout` or `source_error`
+  without echoing exception details. The source receives aware `start`/`end`
+  datetimes and `max_rows + 1` as its limit; at most `max_rows` evidence events
+  are returned.
+- Successful responses include `status`, `start`, `end`, `max_rows`,
+  `half_open`, `events`, `evidence_count`, `truncated`, `multiple_devices`,
+  `asset_codes`, `unknown_asset_events` and `demo`. Status is `ok`,
+  `no_matching_evidence`, `truncated`, `source_unavailable`, `source_timeout`
+  or `source_error`. Events carry only `time`, `event_ref`, `asset_code`,
+  `classification` (`script_error`), `evidence_code` (`sql_datetime_conversion`
+  or `null`) and `cause` (`unknown`); raw English or Spanish messages are
+  matched in memory and never echoed. The matcher recognizes the historical
+  `Failed executing operation set, result is ScriptingError` phrase in
+  addition to English and Spanish script-error wording.
+- In `--demo` mode the synthetic deterministic source provides one Spanish
+  script-error event at `2026-12-14T12:31:00-03:00` on `BAL-DEMO-01` plus a
+  routine weighing event; demo responses are always marked `demo: true`.
+
+Example MCP arguments for the demo window:
+
+```json
+{
+  "name": "scale_incident_search",
+  "arguments": {
+    "start": "2026-12-14T12:30:00-03:00",
+    "end": "2026-12-14T16:35:00-03:00",
+    "max_rows": 50
+  }
+}
+```
+
+## Scale incident context
+
+`scale_incident_context(event_ref, lookback_hours)` correlates one scale
+script-error event with bounded historical station initialization and device
+evidence through the pure `innova_reader/scale_correlation.py` domain. Both
+arguments are required.
+
+- `event_ref` must be a canonical positive SQL integer string as returned by
+  `scale_incident_search` (`"1"` to `"2147483647"` with no sign, whitespace,
+  leading zero or non-ASCII digits). Other values fail with
+  `error: "invalid_event_ref"`.
+- `lookback_hours` must be a strict integer from 1 to 24; booleans and values
+  outside the range fail with `error: "invalid_lookback_hours"`. Validation
+  runs before any source read and returns only `error` and a safe `detail`.
+- The server calls optional `source.scale_context(int(event_ref),
+  lookback_hours)` only. Outside `--demo`, the source must also expose both
+  `scale_events_available` and `device_status_available` callables returning
+  truthy; missing, disabled or unconfigured sources return
+  `status: "source_unavailable"` with `correlation: null`, `demo: false` and
+  no demo fallback. No implicit window expansion, device probe, raw log
+  storage or memory write occurs.
+- A source returning `None` yields `status: "not_found"`. Otherwise the
+  returned kwargs mapping is passed to `correlate_scale(**mapping)` and never
+  returned itself: the response holds the domain correlation under a separate
+  `correlation` key together with `status`, `demo`, `event_ref`,
+  `lookback_hours` and an indirect-historical-only warning. Status is `ok`,
+  `not_found`, `source_unavailable`, `source_timeout` or `source_error`;
+  source and domain failures map to redacted `source_timeout`/`source_error`
+  without echoing exception details.
+- In `--demo` mode event_ref `"1042"` links a deterministic synthetic
+  initialization on station 1 from controller 105 and exact synthetic
+  `M2200 Empaque 1` (devicetype 177) and `Impresora Empaque 1` (devicetype
+  156) device rows at the synthetic `2026-12-14T12:31:00-03:00` event time.
+  The existing nonnumeric `demo-scale-001` search event ref is left unchanged
+  and is not accepted by this tool; use the explicit numeric example `1042`.
+  Unknown numeric refs return `not_found`, and demo responses are marked
+  `demo: true`.
+
+Example MCP arguments for the demo:
+
+```json
+{
+  "name": "scale_incident_context",
+  "arguments": {
+    "event_ref": "1042",
+    "lookback_hours": 24
+  }
+}
+```
+
+## Passive device inventory
+
+`device_inventory(query?, device_id?, include_inactive=false, after_id=0,
+max_rows=25)` reads bounded passive configuration rows from
+`dbo.base_devices` (`device`, `name`, `active`, `devicetype`, `address`)
+ordered by `d.device` with keyset pagination. It is read-only and makes no
+connectivity claims: `active` is a configuration flag, not live device
+status, and no probe or device is contacted.
+
+- `query` is an optional trimmed name fragment (no ASCII control characters,
+  at most 128 characters after trimming, blank maps to `None`). Matching uses
+  the literal `CHARINDEX(?, d.name) > 0` predicate, not wildcard `LIKE`.
+- `device_id` is an optional exact positive integer; booleans and values below
+  1 fail with `error: "invalid_filter"`.
+- `include_inactive` is a boolean (default `false`); non-boolean values fail
+  with `error: "invalid_filter"`.
+- `after_id` is a non-negative keyset cursor (default `0`) and `max_rows` is
+  an integer from 1 to 100 (default `25`); invalid values fail with
+  `error: "invalid_pagination"` before any source read.
+- The adapter runs one fixed parameterized statement with `SELECT TOP (?)`,
+  `d.device > ?`, optional `d.device = ?`, optional `d.active = 1`, optional
+  `CHARINDEX(?, d.name) > 0`, and `ORDER BY d.device`, fetching
+  `max_rows + 1` rows with `fetchmany` to compute `has_more`. Responses include
+  `status`, `demo`, echoed `filters`, `items`, `returned`, `max_rows`,
+  `has_more`, `next_after_id` and the configuration-only warning.
+- Historical reads require local `INNOVA_DEVICES=1` (or another truthy
+  opt-in). Outside `--demo`, opt-out, missing `INNOVA_SERVER` or an
+  unavailable source returns `status: "source_unavailable"` with `demo:
+  false`, empty `items` and no demo fallback. Adapter failures map to
+  `source_timeout` or `source_error` without echoing raw exception details.
+- Device addresses stay `null` unless local `INNOVA_DEVICE_ADDRESSES` is
+  truthy. Even when enabled, only plain validated IPv4 values are exposed;
+  hostnames, IPv6, ports, paths, malformed values and raw addresses are never
+  returned.
+- In `--demo` mode deterministic synthetic devices include an inactive entry
+  and a hostname entry that is never exposed; demo responses are marked
+  `demo: true`.
+
+## Passive device status
+
+`device_status(device_id)` reads passive historical evidence for one positive
+SQL integer id from `dbo.base_devices` with optional allowlisted
+`dbo.proc_printerstatus` snapshot text and the latest `dbo.base_devicelog`
+entry (`ORDER BY regtime DESC, id DESC`). It is read-only and makes no live
+connectivity or fault-diagnosis claims.
+
+- `device_id` must be a positive SQL integer; booleans, zero, negatives and
+  values above 2147483647 fail with `error: "invalid_device_id"` before any
+  source read. Unknown devices return `status: "not_found"`.
+- The adapter runs one fixed parameterized statement gated by local
+  `INNOVA_DEVICES=1`, fetching at most two rows with `fetchmany(2)` to reject
+  duplicate join output. Raw printer text, event `info`, addresses and XML are
+  never selected or returned; printer text collapses to allowlisted snapshot
+  categories (`ok`, `offline`, `online_printer_not_responding`, `unknown`).
+- Responses include `status`, `demo`, `device`, `printer`, `events`,
+  `latest_event`, `monitor_linkage` (`available: false`, linkage unverified),
+  `error` and `warnings`. Printer rows carry no timestamp
+  (`timestamp_available: false`); event timestamps are reported in replica
+  local time UTC-03:00 with `age` (`missing`, `future`, `recent` or `old`
+  after 24 hours). Event `status_meaning` is always `unknown`.
+- Outside `--demo`, opt-out, missing `INNOVA_SERVER`, unavailable sources and
+  duplicate/malformed payloads return `status: "unavailable"` with an
+  allowlisted safe error code and never fall back to demo data. Source
+  timeouts map to `source_timeout`; other failures map to `source_error`
+  without echoing raw exception details.
+- In `--demo` mode synthetic devices include an active scale with an event, a
+  printer with an allowlisted `ok` category, an inactive device and a device
+  with no status evidence; responses are marked `demo: true`.
+
+## SAP packing incidents
+
+`sap_packing_incidents(start, end, max_rows=500)` detects, summarizes
+minute-by-minute, and classifies SAP packing integration rejections through
+the pure `innova_reader/sap_packing.py` domain and the fixed parameterized
+`innova_reader/sap_packing_sql.py` reader.
+
+- `start` and `end` are required strict ISO-8601 datetimes with an explicit
+  plant offset of `-03:00`. Naive timestamps, `Z`, UTC or other offsets fail
+  with `error: "invalid_window"`. The window is half-open `[start, end)`,
+  `start` must be earlier than `end`, and it may not exceed 6 hours.
+- `max_rows` is a strict integer from 1 to 2000, default 500; booleans and
+  out-of-range values fail with `error: "invalid_limit"`. Validation runs
+  before any source read and returns only `error` and a safe `detail`.
+- The server calls optional
+  `source.sap_packing_records(start, end, max_rows)` only when the configured
+  source exposes that callable and, outside `--demo`, its
+  `sap_packing_available()` gate returns truthy. Historical reads require the
+  explicit local `INNOVA_SAP_PACKING=1` opt-in; opt-out, missing
+  `INNOVA_SERVER`, unconfigured sources or a disabled gate return
+  `status: "source_unavailable"` with `demo: false`, `classification:
+  "unavailable"`, `total_packs: 0` and no demo fallback. Source timeouts map to
+  `source_timeout` and other failures to `source_error` without echoing raw
+  exception details.
+- The adapter runs one fixed, parameterized, index-backed statement against
+  `dbo.proc_packs` joined left to `dbo.proc_stations`, `dbo.proc_lots` and
+  `dbo.proc_materials`, selecting only `p.id`, `p.regtime`, `p.station`,
+  `s.name`, `p.lot`, `l.code`, `p.material`, `m.code`, `p.rtype`,
+  `p.custom_itgrstatus` and a SQL `CASE` allowlist over
+  `p.custom_itgrstatusinfo`. It never touches `dbo.itgr_wsstaging` or
+  `dbo.proc_unitoplog` and never selects `cus_SAPBarcode`, raw
+  `custom_itgrstatusinfo`, XML, usernames or IP addresses. The query uses
+  `SELECT TOP (?)` with `max_rows + 1`, the half-open
+  `p.regtime >= ? AND p.regtime < ?` predicate, `ORDER BY p.regtime, p.id`,
+  naive plant-local parameter datetimes and a bounded `fetchmany` read. A
+  timeout `pyodbc.OperationalError` with `HYT00`/timeout maps to `TimeoutError`;
+  other `pyodbc.Error` failures map to redacted `CatalogUnavailable`.
+- Allowlisted reason codes are `empty`, `ok`, `sap_program_or_inconsistency`,
+  `weight_out_of_range`, `units_mismatch` and `other_sap_rejection`. Raw
+  status text matching the known Spanish program/weight/unit messages maps to
+  the canonical code; any other non-empty text becomes `other_sap_rejection`
+  and is never echoed. Rejected records with `empty` or `ok` reasons are
+  normalized to `other_sap_rejection`.
+- Response fields are `status`, `start`, `end`, `half_open`, `max_rows`,
+  `truncated`, `classification`, `total_packs`, `ok_count`, `rejected_count`,
+  `other_count`, `rejection_rate`, `by_reason` (sorted by count descending
+  then code ascending), `by_station` (`station_id`, `station_name`,
+  `ok_count`, `rejected_count`, `pending_count`, `first_rejection`,
+  `last_rejection`; sorted by rejected count descending then station id
+  ascending with `null` last; includes stations with OK-only activity),
+  `by_minute` (`minute` in `YYYY-MM-DDTHH:MM-03:00`, `ok`, `rejected`,
+  `other`; chronological, only minutes with activity), `affected_lots` (sorted
+  unique non-empty rejected lot codes capped at 50 with
+  `affected_lots_truncated`), `affected_materials_count`,
+  `overlapping_ok_and_rejected_pairs`, `warning` and `demo`. `status` is
+  `ok`, `no_matching_evidence`, `truncated` or a safe source failure status.
+- Classification is `no_activity` when `total_packs` is zero, `healthy` when
+  no pack was rejected, `sap_service_degradation` when a
+  `sap_program_or_inconsistency` rejection exists and either at least two
+  stations rejected packs or at least one `(lot_id, material_id)` pair inside
+  the window has both an OK and a rejected pack,
+  `business_validation_rejection` when all rejection reasons are
+  `weight_out_of_range`/`units_mismatch`, and `isolated_sap_rejection`
+  otherwise.
+- Reviewers read only historical replica data. Results never expose raw SOAP
+  XML, raw status text, barcodes or usernames and never prove a hardware or
+  cable fault.
+- In `--demo` mode a deterministic synthetic episode on lot `SYN-LOT-901`
+  with synthetic materials `SYN-MAT-A`/`SYN-MAT-B` and synthetic stations
+  `Empaque Demo 1`/`Empaque Demo 2` shows prior OK packs at
+  `2026-12-15T10:35:00-03:00`..`10:36:30-03:00` followed by multi-station
+  `sap_program_or_inconsistency` rejections through `10:45:00-03:00`, which
+  classifies as `sap_service_degradation` with `demo: true`.
+
+Example MCP arguments for the demo window:
+
+```json
+{
+  "name": "sap_packing_incidents",
+  "arguments": {
+    "start": "2026-12-15T10:30:00-03:00",
+    "end": "2026-12-15T10:50:00-03:00",
+    "max_rows": 500
+  }
+}
+```
 
 ## SQL Server catalog metadata
 
@@ -413,7 +761,41 @@ float tolerance, bool-versus-int strictness, duplicates, key/column mismatches
 and numeric totals, grain-safe `full`/`left`/`inner` joins with structural
 fan-out refusal, order-line pre-aggregation with code capping, bounded
 `lots_by_ids` and `orders_by_source_lots` reads with chunking and redaction,
-13-tool discovery and `report_analyze`/`lot_cross_report` round-trips.
+18-tool discovery and `report_analyze`/`lot_cross_report` round-trips. SAP
+packing coverage includes strict half-open `-03:00` window and limit
+validation before source reads, opt-in `INNOVA_SAP_PACKING=1` gating without
+reads, allowlist redaction of raw status/XML/barcode/username sentinels, all
+classifications, minute/station aggregation and lot capping, the fixed
+parameterized `dbo.proc_packs` query excluding staging, unit-oplog and barcode
+tables, timeout/error redaction, and demo plus unconfigured stdio round-trips.
+Scale
+incident coverage includes the MCP tool contract, deterministic demo Spanish
+script-error evidence marked `demo: true`, no-source `source_unavailable`
+without demo fallback, typed invalid-window/limit validation before source
+reads, optional `scale_events` invocation, timeout redaction, opt-in
+`INNOVA_SCALE_LOGS=1` gating without reads, the fixed parameterized
+`base_log` adapter query, plant-time window conversion, allowlisted evidence
+codes, redacted adapter failures, and end-to-end stdio calls in demo and
+unconfigured modes. Scale incident context coverage includes required
+arguments and canonical numeric event-ref validation, strict 1-24 hour
+validation before source reads, both-gate non-demo availability,
+`source_unavailable` without demo fallback, controlled domain-stub
+transport, separate `correlation` key with no raw mapping or raw device
+names, redacted source and domain timeout/error failures, deterministic
+demo linking for synthetic numeric event `1042`, `not_found` handling, and
+offline stdio discovery/invalid-input/unconfigured calls. Device inventory coverage includes typed filter and
+keyset validation before source reads, env opt-in gates without reads,
+fixed `TOP (?)`/`CHARINDEX` parameterized `base_devices` SQL, `fetchmany`
+`max_rows + 1` pagination, IPv4-only address validation with
+`INNOVA_DEVICE_ADDRESSES` gating, redacted source failures, deterministic
+demo fixtures, `source_unavailable` without demo fallback, and end-to-end
+stdio discovery and calls. Device status coverage includes strict id
+validation before source reads, `INNOVA_DEVICES` opt-in gating without reads,
+the fixed parameterized latest-event query with `fetchmany(2)` duplicate
+rejection, printer-text masking, redacted adapter failures, timeout and source
+error mapping without raw details, unconfigured `source_unavailable` without
+demo fallback, synthetic demo evidence, and stdio inventory-to-status
+round-trips plus unknown-device handling.
 
 The tests never open a database connection.
 
@@ -425,6 +807,13 @@ innova_reader/cosecha.py       pure verified Cosecha parser, preparation and opt
 innova_reader/report_engine.py pure generic report analysis, equivalence and grain-safe joins
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
+innova_reader/incidents.py     pure scale incident validation, matching and safe evidence
+innova_reader/scale_correlation.py pure historical scale correlation domain
+innova_reader/devices.py       pure passive device validation, keyset view and IPv4 exposure
+innova_reader/device_status.py pure passive device status view, freshness and safe codes
+innova_reader/device_status_sql.py fixed parameterized device status evidence reader
+innova_reader/sap_packing.py   pure SAP packing rejection validation, redaction and summaries
+innova_reader/sap_packing_sql.py fixed parameterized SAP packing evidence reader
 innova_reader/adapter.py       read-only pyodbc seam, fixed and bounded historical reads
 innova_reader/demo.py          synthetic catalog for --demo and tests
 innova_reader/server.py        MCP stdio server and tool contracts
@@ -436,10 +825,24 @@ tests/                         unit, adapter and stdio integration checks
 Arbitrary SQL, catch and weight reports, live device actions, writes, exports
 and schema changes are deferred until each is validated separately. Plant
 lookups are read-only, bounded previews of the historical replica and must be
-verified against live Innova before operational use. This tool is a catalog
-reader with read-only schema metadata tools, bounded plant lookups and one
-verified, bounded historical Cosecha query with an opt-in lot cross-report
-pilot, not an Innova client or a general SQL console.
+verified against live Innova before operational use. Historical scale log
+reads are opt-in only (`INNOVA_SCALE_LOGS=1`) and this offline pilot makes no
+live-query claim; `scale_incident_search` returns synthetic evidence in demo
+mode and `source_unavailable` when not opted in, and
+`scale_incident_context` is indirect historical evidence only, requiring both
+`INNOVA_SCALE_LOGS=1` and `INNOVA_DEVICES=1` outside demo and never proving a
+specific box, successful print, cable fault or root cause. Passive device inventory is
+opt-in configuration evidence only (`INNOVA_DEVICES=1`, optional validated
+IPv4 exposure via `INNOVA_DEVICE_ADDRESSES=1`) plus opt-in passive historical
+device status evidence (`device_status`, same `INNOVA_DEVICES=1` gate); it
+never contacts devices, probes connectivity or reports live status. SAP
+packing integration rejection diagnostics are opt-in historical replica
+evidence only (`INNOVA_SAP_PACKING=1`), summarized from indexed `dbo.proc_packs`
+rows without exposing raw status text, SOAP XML, barcodes or usernames and
+without proving a hardware or cable fault. This tool is a catalog reader
+with read-only schema metadata tools, bounded plant lookups and one verified,
+bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
+Innova client or a general SQL console.
 
 ### Verification boundaries (0.8)
 

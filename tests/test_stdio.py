@@ -126,6 +126,126 @@ LOT_CROSS_REPORT = {
         "arguments": {"lot": 1},
     },
 }
+SCALE_INCIDENT_SEARCH = {
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_search",
+        "arguments": {
+            "start": "2026-12-14T12:30:00-03:00",
+            "end": "2026-12-14T16:35:00-03:00",
+        },
+    },
+}
+SCALE_INCIDENT_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 16,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_search",
+        "arguments": {
+            "start": "2026-12-14T12:30:00",
+            "end": "2026-12-14T16:35:00-03:00",
+        },
+    },
+}
+DEVICE_INVENTORY = {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+        "name": "device_inventory",
+        "arguments": {"query": "Balanza", "max_rows": 2},
+    },
+}
+DEVICE_INVENTORY_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "method": "tools/call",
+    "params": {"name": "device_inventory", "arguments": {}},
+}
+DEVICE_STATUS = {
+    "jsonrpc": "2.0",
+    "id": 19,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 101},
+    },
+}
+DEVICE_STATUS_UNKNOWN = {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 999},
+    },
+}
+DEVICE_STATUS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "tools/call",
+    "params": {
+        "name": "device_status",
+        "arguments": {"device_id": 101},
+    },
+}
+SCALE_INCIDENT_CONTEXT_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 22,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_context",
+        "arguments": {"event_ref": "demo-scale-001", "lookback_hours": 24},
+    },
+}
+SCALE_INCIDENT_CONTEXT_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 23,
+    "method": "tools/call",
+    "params": {
+        "name": "scale_incident_context",
+        "arguments": {"event_ref": "1042", "lookback_hours": 24},
+    },
+}
+SAP_PACKING_INCIDENTS = {
+    "jsonrpc": "2.0",
+    "id": 24,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+SAP_PACKING_INCIDENTS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 25,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+SAP_PACKING_INCIDENTS_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "method": "tools/call",
+    "params": {
+        "name": "sap_packing_incidents",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -219,6 +339,9 @@ def test_stdio_server_serves_the_demo_catalog():
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_COSECHA_RUN", None)
     env.pop("INNOVA_COSECHA_REVEAL_SQL", None)
+    env.pop("INNOVA_DEVICES", None)
+    env.pop("INNOVA_DEVICE_ADDRESSES", None)
+    env.pop("INNOVA_SAP_PACKING", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader", "--demo"],
         cwd=ROOT,
@@ -251,6 +374,11 @@ def test_stdio_server_serves_the_demo_catalog():
             "lot_lookup",
             "report_analyze",
             "lot_cross_report",
+            "scale_incident_search",
+            "scale_incident_context",
+            "device_inventory",
+            "device_status",
+            "sap_packing_incidents",
         }
 
         _send(process, SEARCH)
@@ -331,6 +459,166 @@ def test_stdio_server_serves_the_demo_catalog():
         payload = json.loads(_reply(process, 14)["result"]["content"][0]["text"])
         assert payload["error"] == "execution_disabled"
         assert "INNOVA_COSECHA_RUN=1" in payload["detail"]
+
+        _send(process, SCALE_INCIDENT_SEARCH)
+        payload = json.loads(_reply(process, 15)["result"]["content"][0]["text"])
+        assert payload["status"] == "ok"
+        assert payload["demo"] is True
+        assert payload["max_rows"] == 50
+        assert payload["events"] == [
+            {
+                "time": "2026-12-14T12:31:00-03:00",
+                "event_ref": "demo-scale-001",
+                "asset_code": "BAL-DEMO-01",
+                "classification": "script_error",
+                "evidence_code": None,
+                "cause": "unknown",
+            }
+        ]
+        assert "Error al ejecutar el script" not in json.dumps(payload)
+
+        _send(process, SCALE_INCIDENT_INVALID)
+        payload = json.loads(_reply(process, 16)["result"]["content"][0]["text"])
+        assert payload["error"] == "invalid_datetime"
+        assert set(payload) == {"error", "detail"}
+
+        _send(process, SCALE_INCIDENT_CONTEXT_INVALID)
+        payload = json.loads(_reply(process, 22)["result"]["content"][0]["text"])
+        assert payload["error"] == "invalid_event_ref"
+        assert set(payload) == {"error", "detail"}
+
+        _send(process, DEVICE_INVENTORY)
+        payload = json.loads(_reply(process, 17)["result"]["content"][0]["text"])
+        assert payload["status"] == "ok"
+        assert payload["demo"] is True
+        assert [item["device_id"] for item in payload["items"]] == [101]
+        assert payload["items"][0]["address"] is None
+        assert payload["filters"]["query"] == "Balanza"
+        assert payload["returned"] == 1
+        assert payload["has_more"] is False
+        assert "not connectivity" in payload["warning"].lower()
+        assert "impresora-demo.local" not in json.dumps(payload)
+        inventory_id = payload["items"][0]["device_id"]
+
+        status_request = {
+            **DEVICE_STATUS,
+            "params": {
+                "name": "device_status",
+                "arguments": {"device_id": inventory_id},
+            },
+        }
+        _send(process, status_request)
+        status = json.loads(_reply(process, 19)["result"]["content"][0]["text"])
+        assert status["status"] == "found"
+        assert status["demo"] is True
+        assert status["device"]["device"] == inventory_id
+        assert status["printer"] is None
+        assert status["latest_event"]["status_code"] == 1
+        assert status["monitor_linkage"]["available"] is False
+        warning = " ".join(status["warnings"]).lower()
+        assert "does not prove live connectivity" in warning
+        assert "10.20.0.11" not in json.dumps(status)
+
+        _send(process, DEVICE_STATUS_UNKNOWN)
+        unknown = json.loads(
+            _reply(process, 20)["result"]["content"][0]["text"]
+        )
+        assert unknown["status"] == "not_found"
+        assert unknown["demo"] is True
+        assert unknown["device"] is None
+
+        _send(process, SAP_PACKING_INCIDENTS)
+        sap = json.loads(_reply(process, 24)["result"]["content"][0]["text"])
+        assert sap["status"] == "ok"
+        assert sap["demo"] is True
+        assert sap["classification"] == "sap_service_degradation"
+        assert sap["start"] == "2026-12-15T10:30:00-03:00"
+        assert sap["end"] == "2026-12-15T10:50:00-03:00"
+        assert sap["max_rows"] == 500
+        assert sap["total_packs"] > 0
+        assert sap["rejected_count"] > 0
+        assert sap["affected_lots"] == ["SYN-LOT-901"]
+        assert "Historical replica packing integration evidence only" in sap["warning"]
+        assert "Error de programa o inconsistencia" not in json.dumps(sap)
+
+        _send(process, SAP_PACKING_INCIDENTS_INVALID)
+        invalid_sap = json.loads(
+            _reply(process, 25)["result"]["content"][0]["text"]
+        )
+        assert invalid_sap["error"] == "invalid_window"
+        assert set(invalid_sap) == {"error", "detail"}
+    finally:
+        stderr = _cleanup(process)
+        assert process.returncode == 0, stderr
+
+
+def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    env.pop("INNOVA_SERVER", None)
+    env.pop("INNOVA_DEVICES", None)
+    env.pop("INNOVA_SAP_PACKING", None)
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-m", "innova_reader"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        _send(process, INITIALIZE)
+        assert _reply(process, 1)["result"]["serverInfo"]["name"] == "innova-reader"
+        _send(process, INITIALIZED)
+
+        _send(process, SCALE_INCIDENT_SEARCH)
+        payload = json.loads(_reply(process, 15)["result"]["content"][0]["text"])
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["events"] == []
+        assert payload["evidence_count"] == 0
+        assert "demo-scale-001" not in json.dumps(payload)
+
+        _send(process, DEVICE_INVENTORY_UNAVAILABLE)
+        payload = json.loads(_reply(process, 18)["result"]["content"][0]["text"])
+        assert payload["status"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["items"] == []
+        assert "demo-scale-001" not in json.dumps(payload)
+
+        _send(process, DEVICE_STATUS_UNAVAILABLE)
+        status = json.loads(
+            _reply(process, 21)["result"]["content"][0]["text"]
+        )
+        assert status["status"] == "unavailable"
+        assert status["error"]["code"] == "source_unavailable"
+        assert status["demo"] is False
+        assert status["device"] is None
+        assert "Balanza Demo" not in json.dumps(status)
+
+        _send(process, SCALE_INCIDENT_CONTEXT_UNAVAILABLE)
+        context = json.loads(
+            _reply(process, 23)["result"]["content"][0]["text"]
+        )
+        assert context["status"] == "source_unavailable"
+        assert context["demo"] is False
+        assert context["event_ref"] == "1042"
+        assert context["lookback_hours"] == 24
+        assert context["correlation"] is None
+        assert "indirect" in context["warning"].lower()
+        assert "demo-scale-001" not in json.dumps(context)
+
+        _send(process, SAP_PACKING_INCIDENTS_UNAVAILABLE)
+        sap = json.loads(
+            _reply(process, 26)["result"]["content"][0]["text"]
+        )
+        assert sap["status"] == "source_unavailable"
+        assert sap["demo"] is False
+        assert sap["classification"] == "unavailable"
+        assert sap["total_packs"] == 0
+        assert "SYN-LOT-901" not in json.dumps(sap)
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
