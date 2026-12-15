@@ -1,6 +1,6 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Eighteen tools, no arbitrary SQL: paged menu, menu search, form/report field
+Twenty tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
@@ -8,8 +8,10 @@ plant lookups for materials, orders and lots, bounded scale incident
 evidence search with opt-in historical log reads, bounded single-event scale
 historical context with opt-in log and device reads, bounded passive device
 inventory with opt-in historical configuration reads, passive device status
-evidence with opt-in historical reads, and bounded SAP packing integration
-rejection diagnostics with opt-in historical reads.
+evidence with opt-in historical reads, bounded SAP packing integration
+rejection diagnostics with opt-in historical reads, and gated local SQLite
+incident memory precedent search and recording with strict structured-code
+validation and explicit write opt-in.
 Run with ``--demo`` for the synthetic catalog.
 """
 
@@ -29,6 +31,7 @@ from . import (
     catalog,
     cosecha,
     devices,
+    incident_memory,
     incidents,
     plant_lookups,
     report_engine,
@@ -44,7 +47,7 @@ from .adapter import (
     SqlCatalog,
 )
 from .catalog import Node, XmlLoader
-from .demo import DemoCatalog
+from .demo import DemoCatalog, search_demo_incident_memory
 from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
@@ -112,7 +115,18 @@ INSTRUCTIONS = (
     "INNOVA_SAP_PACKING opt-in and otherwise return source_unavailable with "
     "demo=false without demo fallback. Reason codes are allowlisted and raw "
     "status text, SOAP XML, barcodes or usernames are never returned; no "
-    "result proves a hardware or cable fault."
+    "result proves a hardware or cable fault. "
+    "incident_memory_search reads local append-only SQLite incident precedent "
+    "from the path in INNOVA_INCIDENT_MEMORY_DB; outside --demo an unset or "
+    "invalid path returns source_unavailable with demo=false and never falls "
+    "back to demo, and a missing configured file returns no_matching_evidence "
+    "without creating it. In --demo it returns deterministic synthetic "
+    "confirmed precedent marked demo=true. incident_memory_record requires "
+    "both INNOVA_INCIDENT_MEMORY_DB and truthy INNOVA_INCIDENT_MEMORY_WRITE; "
+    "it refuses writes in --demo (source_unavailable, demo=true) and requires "
+    "decided_by=human for confirmed or rejected decisions. Both tools warn "
+    "that prior incident memory is historical precedent only, never proof of "
+    "current root cause."
 )
 
 
@@ -1085,6 +1099,175 @@ def build_server(source: Source) -> MCPServer:
             return failure("source_error", demo)
         result["demo"] = demo
         return result
+
+    @server.tool(
+        description=(
+            "Search local append-only SQLite incident memory precedent for "
+            "human-confirmed latest revisions by optional case_id, component, "
+            "operation or error_code; include_history=true (requires case_id) "
+            "also lists all revisions for that case. max_rows is 1-200, "
+            "default 50. Read-only and never creates the database file. "
+            "Outside --demo requires INNOVA_INCIDENT_MEMORY_DB and returns "
+            "source_unavailable without demo fallback when unset or invalid. "
+            "In --demo returns deterministic synthetic confirmed precedent "
+            "marked demo=true. Prior precedent is historical only and never "
+            "proves the current root cause."
+        )
+    )
+    def incident_memory_search(
+        case_id: str | None = None,
+        component: str | None = None,
+        operation: str | None = None,
+        error_code: str | None = None,
+        include_history: bool = False,
+        max_rows: _ToolInt = incident_memory.DEFAULT_SEARCH_LIMIT,
+    ) -> dict:
+        try:
+            request = incident_memory.parse_search_request(
+                case_id=case_id,
+                component=component,
+                operation=operation,
+                error_code=error_code,
+                include_history=include_history,
+                max_rows=max_rows,
+            )
+        except incident_memory.IncidentMemoryValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = incident_memory.INCIDENT_MEMORY_WARNING
+        demo = bool(getattr(source, "is_demo", False))
+
+        def view(payload: dict, *, demo_value: bool) -> dict:
+            return {
+                "status": payload["status"],
+                "demo": demo_value,
+                "items": payload["items"],
+                "history": payload["history"],
+                "truncated": payload["truncated"],
+                "warning": warning,
+            }
+
+        if demo:
+            return view(search_demo_incident_memory(request), demo_value=True)
+
+        try:
+            db_path = incident_memory.incident_memory_db_path()
+        except incident_memory.IncidentMemoryValidationError:
+            db_path = None
+        if db_path is None:
+            return {
+                "status": "source_unavailable",
+                "demo": False,
+                "items": [],
+                "history": [],
+                "truncated": False,
+                "warning": warning,
+            }
+        try:
+            result = incident_memory.search_store_readonly(db_path, request)
+        except Exception:
+            return {
+                "status": "source_error",
+                "demo": False,
+                "items": [],
+                "history": [],
+                "truncated": False,
+                "warning": warning,
+            }
+        return view(result, demo_value=False)
+
+    @server.tool(
+        description=(
+            "Append one pending hypothesis or human-confirmed/rejected "
+            "decision revision to local append-only SQLite incident memory "
+            "for a structured symptom signature. Requires BOTH "
+            "INNOVA_INCIDENT_MEMORY_DB and truthy "
+            "INNOVA_INCIDENT_MEMORY_WRITE; always refuses writes in --demo "
+            "with source_unavailable and demo=true and never touches disk. "
+            "pending rejects cause_code, resolution_code and decided_by; "
+            "confirmed/rejected require structured cause_code and "
+            "resolution_code plus decided_by=human. Prior precedent is "
+            "historical only and never proves current root cause."
+        )
+    )
+    def incident_memory_record(
+        case_id: str,
+        component: str,
+        operation: str,
+        error_code: str,
+        evidence_ref: str,
+        status: str = "pending",
+        cause_code: str | None = None,
+        resolution_code: str | None = None,
+        decided_by: str | None = None,
+    ) -> dict:
+        try:
+            request = incident_memory.parse_record_request(
+                case_id=case_id,
+                component=component,
+                operation=operation,
+                error_code=error_code,
+                evidence_ref=evidence_ref,
+                status=status,
+                cause_code=cause_code,
+                resolution_code=resolution_code,
+                decided_by=decided_by,
+            )
+        except incident_memory.IncidentMemoryValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = incident_memory.INCIDENT_MEMORY_WARNING
+        demo = bool(getattr(source, "is_demo", False))
+
+        def unavailable(*, demo_value: bool) -> dict:
+            return {
+                "status": "source_unavailable",
+                "demo": demo_value,
+                "revision": None,
+                "warning": warning,
+            }
+
+        if demo:
+            return unavailable(demo_value=True)
+
+        try:
+            db_path = incident_memory.incident_memory_db_path()
+        except incident_memory.IncidentMemoryValidationError:
+            db_path = None
+        if db_path is None or not incident_memory.incident_memory_write_allowed():
+            return unavailable(demo_value=False)
+
+        try:
+            with incident_memory.IncidentMemory(db_path) as memory:
+                if request.status == "pending":
+                    revision = memory.record_pending(
+                        request.case_id,
+                        request.signature,
+                        request.evidence_ref,
+                    )
+                else:
+                    revision = memory.record_decision(
+                        request.case_id,
+                        request.signature,
+                        request.evidence_ref,
+                        status=request.status,
+                        cause_code=request.cause_code,
+                        resolution_code=request.resolution_code,
+                        decided_by=request.decided_by,
+                    )
+        except Exception:
+            return {
+                "status": "source_error",
+                "demo": False,
+                "revision": None,
+                "warning": warning,
+            }
+        return {
+            "status": "ok",
+            "demo": False,
+            "revision": incident_memory.revision_to_dict(revision),
+            "warning": warning,
+        }
 
     return server
 

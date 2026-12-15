@@ -13,6 +13,7 @@ from innova_reader import (
     adapter,
     catalog,
     cosecha,
+    incident_memory,
     plant_lookups,
     sap_packing,
     scale_correlation,
@@ -82,6 +83,38 @@ def test_lists_only_the_catalog_tools():
         "device_inventory",
         "device_status",
         "sap_packing_incidents",
+        "incident_memory_search",
+        "incident_memory_record",
+    }
+    assert set(tools["incident_memory_search"].input_schema["properties"]) == {
+        "case_id",
+        "component",
+        "operation",
+        "error_code",
+        "include_history",
+        "max_rows",
+    }
+    assert (
+        set(tools["incident_memory_search"].input_schema.get("required", []))
+        == set()
+    )
+    assert set(tools["incident_memory_record"].input_schema["properties"]) == {
+        "case_id",
+        "component",
+        "operation",
+        "error_code",
+        "evidence_ref",
+        "status",
+        "cause_code",
+        "resolution_code",
+        "decided_by",
+    }
+    assert set(tools["incident_memory_record"].input_schema["required"]) == {
+        "case_id",
+        "component",
+        "operation",
+        "error_code",
+        "evidence_ref",
     }
     assert set(tools["sap_packing_incidents"].input_schema["properties"]) == {
         "start",
@@ -3236,3 +3269,380 @@ def test_sap_packing_incidents_historical_adapter_is_gated_and_parameterized(
     assert "itgr_wsstaging" not in statement.lower()
     assert "proc_unitoplog" not in statement.lower()
     assert "cus_sapbarcode" not in statement.lower()
+
+
+INCIDENT_RECORD_BASE = {
+    "case_id": "case_001",
+    "component": "scale_terminal",
+    "operation": "record_unit",
+    "error_code": "sql_datetime_conversion",
+    "evidence_ref": "ev_001",
+}
+
+
+def test_incident_memory_search_demo_returns_synthetic_confirmed_precedent():
+    payload = call("incident_memory_search", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["truncated"] is False
+    assert payload["history"] == []
+    assert payload["warning"] == incident_memory.INCIDENT_MEMORY_WARNING
+    first = next(
+        item for item in payload["items"] if item["case_id"] == "demo-case-001"
+    )
+    assert first["status"] == "confirmed"
+    assert first["component"] == "scale_terminal"
+    assert first["operation"] == "record_unit"
+    assert first["error_code"] == "sql_datetime_conversion"
+    assert first["evidence_ref"] == "demo-ev-1042"
+    assert first["cause_code"] == "date_format_mismatch"
+    assert first["resolution_code"] == "fix_date_script"
+    assert first["decided_by"] == "human"
+
+
+def test_incident_memory_search_demo_filters_and_history():
+    filtered = call("incident_memory_search", {"component": "sap_packing"})
+
+    assert [item["case_id"] for item in filtered["items"]] == ["demo-case-002"]
+    assert filtered["items"][0]["error_code"] == "sap_program_or_inconsistency"
+
+    missing = call("incident_memory_search", {"component": "printer"})
+    assert missing["status"] == "no_matching_evidence"
+    assert missing["items"] == []
+    assert missing["demo"] is True
+
+    history = call(
+        "incident_memory_search",
+        {"case_id": "demo-case-001", "include_history": True},
+    )
+    assert [item["case_id"] for item in history["items"]] == ["demo-case-001"]
+    assert [item["case_id"] for item in history["history"]] == ["demo-case-001"]
+
+
+def test_incident_memory_record_demo_refuses_without_touching_disk(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "demo.db"
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_WRITE", "1")
+
+    payload = call("incident_memory_record", INCIDENT_RECORD_BASE)
+
+    assert payload == {
+        "status": "source_unavailable",
+        "demo": True,
+        "revision": None,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert not database.exists()
+
+    search = call("incident_memory_search", {})
+    assert search["demo"] is True
+    assert not database.exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"max_rows": True},
+        {"max_rows": 0},
+        {"max_rows": incident_memory.MAX_SEARCH_LIMIT + 1},
+        {"include_history": True},
+        {"include_history": "yes"},
+        {"component": "free text component"},
+        {"case_id": "case 001"},
+    ],
+)
+def test_incident_memory_search_validates_before_touching_disk(
+    tmp_path, monkeypatch, arguments
+):
+    database = tmp_path / "incidents.db"
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+
+    payload = call("incident_memory_search", arguments)
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+    assert not database.exists()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "unknown"},
+        {"status": "pending", "cause_code": "date_format_mismatch"},
+        {"status": "confirmed"},
+        {
+            "status": "confirmed",
+            "decided_by": "agent",
+            "cause_code": "date_format_mismatch",
+            "resolution_code": "fix_date_script",
+        },
+        {
+            "status": "confirmed",
+            "decided_by": "human",
+            "cause_code": "free text cause",
+            "resolution_code": "fix_date_script",
+        },
+        {"evidence_ref": "raw log line\nline2"},
+        {"case_id": "case 001"},
+    ],
+)
+def test_incident_memory_record_validates_before_touching_disk(
+    tmp_path, monkeypatch, overrides
+):
+    database = tmp_path / "incidents.db"
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_WRITE", "1")
+
+    payload = call("incident_memory_record", {**INCIDENT_RECORD_BASE, **overrides})
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+    assert not database.exists()
+
+
+def test_incident_memory_tools_report_source_unavailable_on_unconfigured_live_source(
+    monkeypatch,
+):
+    from innova_reader.server import _Unconfigured
+
+    monkeypatch.delenv("INNOVA_INCIDENT_MEMORY_DB", raising=False)
+    monkeypatch.delenv("INNOVA_INCIDENT_MEMORY_WRITE", raising=False)
+    source = _Unconfigured()
+
+    search = counting_call(source, "incident_memory_search", {})
+    assert search == {
+        "status": "source_unavailable",
+        "demo": False,
+        "items": [],
+        "history": [],
+        "truncated": False,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+
+    record = counting_call(source, "incident_memory_record", INCIDENT_RECORD_BASE)
+    assert record == {
+        "status": "source_unavailable",
+        "demo": False,
+        "revision": None,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+
+
+def test_incident_memory_search_reads_only_configured_db_and_never_creates_it(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "incidents.db"
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.delenv("INNOVA_INCIDENT_MEMORY_WRITE", raising=False)
+    source = _Unconfigured()
+
+    search = counting_call(source, "incident_memory_search", {})
+    assert search == {
+        "status": "no_matching_evidence",
+        "demo": False,
+        "items": [],
+        "history": [],
+        "truncated": False,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert not database.exists()
+
+    record = counting_call(source, "incident_memory_record", INCIDENT_RECORD_BASE)
+    assert record == {
+        "status": "source_unavailable",
+        "demo": False,
+        "revision": None,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert not database.exists()
+
+
+def test_incident_memory_record_requires_write_opt_in(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "incidents.db"
+    with incident_memory.IncidentMemory(database) as memory:
+        memory.record_pending(
+            "existing",
+            incident_memory.SymptomSignature("scale", "weigh", "script_error"),
+            "ev_000",
+        )
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.delenv("INNOVA_INCIDENT_MEMORY_WRITE", raising=False)
+
+    payload = counting_call(
+        _Unconfigured(), "incident_memory_record", INCIDENT_RECORD_BASE
+    )
+
+    assert payload == {
+        "status": "source_unavailable",
+        "demo": False,
+        "revision": None,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    with incident_memory.IncidentMemory(database) as memory:
+        assert len(memory.get_history("existing")) == 1
+        assert memory.get_history("case_001") == ()
+
+
+def test_incident_memory_tools_reject_invalid_db_env_without_disk_access(
+    monkeypatch,
+):
+    from innova_reader.server import _Unconfigured
+
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", ":memory:")
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_WRITE", "1")
+    source = _Unconfigured()
+
+    search = counting_call(source, "incident_memory_search", {})
+    assert search["status"] == "source_unavailable"
+    assert search["demo"] is False
+    assert search["items"] == []
+
+    record = counting_call(source, "incident_memory_record", INCIDENT_RECORD_BASE)
+    assert record["status"] == "source_unavailable"
+    assert record["demo"] is False
+    assert record["revision"] is None
+
+
+def test_incident_memory_record_and_search_roundtrip(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "incidents.db"
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_WRITE", "1")
+    source = _Unconfigured()
+
+    pending = counting_call(source, "incident_memory_record", INCIDENT_RECORD_BASE)
+    assert pending["status"] == "ok"
+    assert pending["demo"] is False
+    assert pending["warning"] == incident_memory.INCIDENT_MEMORY_WARNING
+    assert pending["revision"]["revision"] == 1
+    assert pending["revision"]["status"] == "pending"
+    assert database.exists()
+
+    confirmed = counting_call(
+        source,
+        "incident_memory_record",
+        {
+            **INCIDENT_RECORD_BASE,
+            "evidence_ref": "ev_002",
+            "status": "confirmed",
+            "cause_code": "date_format_mismatch",
+            "resolution_code": "fix_date_script",
+            "decided_by": "human",
+        },
+    )
+    assert confirmed["status"] == "ok"
+    assert confirmed["revision"]["revision"] == 2
+    assert confirmed["revision"]["status"] == "confirmed"
+    assert confirmed["revision"]["cause_code"] == "date_format_mismatch"
+
+    found = counting_call(
+        source,
+        "incident_memory_search",
+        {
+            "component": " Scale-Terminal ",
+            "error_code": "sql_datetime_conversion",
+        },
+    )
+    assert found["status"] == "ok"
+    assert found["demo"] is False
+    assert found["truncated"] is False
+    assert found["history"] == []
+    assert [item["case_id"] for item in found["items"]] == ["case_001"]
+    assert found["items"][0]["revision"] == 2
+    assert found["items"][0]["resolution_code"] == "fix_date_script"
+    assert found["warning"] == incident_memory.INCIDENT_MEMORY_WARNING
+
+    rejected = counting_call(
+        source,
+        "incident_memory_record",
+        {
+            **INCIDENT_RECORD_BASE,
+            "evidence_ref": "ev_003",
+            "status": "rejected",
+            "cause_code": "wrong_case",
+            "resolution_code": "close_duplicate",
+            "decided_by": "human",
+        },
+    )
+    assert rejected["status"] == "ok"
+    assert rejected["revision"]["revision"] == 3
+    assert rejected["revision"]["status"] == "rejected"
+
+    hidden = counting_call(source, "incident_memory_search", {})
+    assert hidden["status"] == "no_matching_evidence"
+    assert hidden["items"] == []
+
+    history = counting_call(
+        source,
+        "incident_memory_search",
+        {"case_id": "case_001", "include_history": True},
+    )
+    assert history["status"] == "ok"
+    assert history["items"] == []
+    assert [item["revision"] for item in history["history"]] == [1, 2, 3]
+    assert [item["status"] for item in history["history"]] == [
+        "pending",
+        "confirmed",
+        "rejected",
+    ]
+
+
+def test_incident_memory_tools_redact_corrupted_database_errors(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "corrupted.db"
+    database.write_bytes(b"not a sqlite database secret detail")
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(database))
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_WRITE", "1")
+    source = _Unconfigured()
+
+    search = counting_call(source, "incident_memory_search", {})
+    assert search == {
+        "status": "source_error",
+        "demo": False,
+        "items": [],
+        "history": [],
+        "truncated": False,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert str(tmp_path) not in json.dumps(search)
+    assert "not a sqlite database" not in json.dumps(search)
+
+    record = counting_call(source, "incident_memory_record", INCIDENT_RECORD_BASE)
+    assert record == {
+        "status": "source_error",
+        "demo": False,
+        "revision": None,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert str(tmp_path) not in json.dumps(record)
+
+
+def test_incident_memory_search_returns_redacted_source_error_on_directory_path(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    monkeypatch.setenv("INNOVA_INCIDENT_MEMORY_DB", str(tmp_path))
+    source = _Unconfigured()
+
+    search = counting_call(source, "incident_memory_search", {})
+    assert search == {
+        "status": "source_error",
+        "demo": False,
+        "items": [],
+        "history": [],
+        "truncated": False,
+        "warning": incident_memory.INCIDENT_MEMORY_WARNING,
+    }
+    assert str(tmp_path) not in json.dumps(search)

@@ -1,0 +1,17 @@
+# S9 - Innova Memory MCP integration | odd/tasks/incident-memory-mcp.md
+Locator: odd/tasks/incident-memory-mcp.md
+Goal: expose the append-only local SQLite `IncidentMemory` store through two strictly gated MCP tools (`incident_memory_search` and `incident_memory_record`) so agents can retrieve human-confirmed historical precedents and append pending hypotheses or human-verified decisions without ever conflating prior history with current root cause or mutating disk when unconfigured/demo.
+Scope: local branch `feat/incident-memory-mcp` from `main` (`15bb2b3`, 951 tests, 18 MCP tools). No SQL Server access, no network probes, no GitHub push or persistent T3 Code MCP config changes until authorized.
+User TDD: behavioral RED, GREEN, refactor via OpenCode Go DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`); parent verifies independently. Runner: `python -B -m pytest -q -p no:cacheprovider`. RDD disabled clone-local. Rollback: return to `main` (`15bb2b3`).
+
+- [x] M1 Research (`s9-research-v1`, DeepSeek V4.1 Flash): audited `innova_reader/incident_memory.py` API, DB triggers, human-only CHECK constraint, `.gitignore` SQLite gap, and 18-tool test assertions.
+- [x] M2 Delegated TDD implementation (`s9-incident-memory-impl-v1`, `opencode-go/deepseek-v4.1-flash`): added env gating (`INNOVA_INCIDENT_MEMORY_DB` + write opt-in `INNOVA_INCIDENT_MEMORY_WRITE`), zero-create read-only URI path (`search_store_readonly`, `search_confirmed`), `.gitignore` SQLite/WAL/SHM rules, synthetic demo search precedent, MCP tools `incident_memory_search` and `incident_memory_record` (20 tools total), README, and TDD tests (RED `2 errors` -> GREEN `1016 passed`).
+- [x] M3 Independent verification & isolated SQLite round-trip: parent audited diff (0 sensitive hits, 0 `.db`/`.sqlite` files in repo), ran isolated Windows temp-dir round-trip with spaces and `#` in path (unset/missing zero-create/unarmed record/demo zero-write/pending->confirmed->rejected/history/corrupt redaction), caught and fixed directory-path misconfiguration returning `no_matching_evidence` instead of redacted `source_error` via TDD (RED `2 failed` -> GREEN `1018 passed in 21.09s`, `git diff --check` exit 0), committed locally on `feat/incident-memory-mcp`, and updated Engram.
+
+Key safety constraints:
+- `incident_memory_search`: read-only; if `INNOVA_INCIDENT_MEMORY_DB` is unset/invalid outside `--demo` returns `source_unavailable` (`demo: false`); if the configured file does not yet exist on disk returns `no_matching_evidence` without creating the file; if the configured path is a directory or unreadable/corrupt SQLite file returns redacted `source_error`; always warns that precedent is not current root cause.
+- `incident_memory_record`: requires BOTH `INNOVA_INCIDENT_MEMORY_DB` and `INNOVA_INCIDENT_MEMORY_WRITE=1` outside `--demo`; refuses writes in `--demo` (`source_unavailable`, `demo: true`, zero disk writes); `confirmed`/`rejected` require `decided_by == "human"`.
+- `.gitignore`: ignore `*.db`, `*.sqlite`, `*.sqlite3`, `*.db-wal`, `*.db-shm`, `*.sqlite-wal`, `*.sqlite-shm` so local operational memory files stay out of Git.
+
+Route: delegated research (`s9-research-v1`) + delegated multi-file writer (`s9-incident-memory-impl-v1`, `opencode-go/deepseek-v4.1-flash`) + independent parent verification & directory-path TDD fix.
+Next: await user decision on pushing/PR for `feat/incident-memory-mcp` or starting the next slice (Innova structural Knowledge Graph or S8 connectivity monitoring).
