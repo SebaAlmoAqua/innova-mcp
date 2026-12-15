@@ -9,13 +9,14 @@ and accepts an injected connection factory for offline tests.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
 from .adapter import DATABASE, DEFAULT_DRIVER
 from .kg_model import CoreGraphInputs
 
 CONNECTION_TIMEOUT = 15
+LAYOUT_BATCH_SIZE = 100
 
 
 class GraphLoaderError(RuntimeError):
@@ -202,7 +203,188 @@ _SELECTS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+_LAYOUTS_BATCH_SQL = (
+    f"SELECT TOP ({LAYOUT_BATCH_SIZE}) layout, code, name, active, layouttype, "
+    "unittype, nextlayout, mediatype, layoutdata "
+    "FROM dbo.proc_layouts WITH (NOLOCK) "
+    "WHERE layout > ? ORDER BY layout ASC"
+)
+
+_PILLAR4_SELECTS: tuple[tuple[str, str], ...] = (
+    (
+        "mediatypes",
+        "SELECT mediatype, code, name, active "
+        "FROM dbo.proc_mediatypes WITH (NOLOCK)",
+    ),
+    (
+        "labelmacros",
+        "SELECT labelmacro, code, name, active "
+        "FROM dbo.proc_labelmacros WITH (NOLOCK)",
+    ),
+    (
+        "labelmacrol",
+        "SELECT id, labelmacro FROM dbo.proc_labelmacrol WITH (NOLOCK)",
+    ),
+    (
+        "gs1macros",
+        "SELECT gs1macro, code, name, active "
+        "FROM dbo.proc_gs1macros WITH (NOLOCK)",
+    ),
+    (
+        "gs1macrol",
+        "SELECT id, gs1macro FROM dbo.proc_gs1macrol WITH (NOLOCK)",
+    ),
+    (
+        "printerstatus",
+        "SELECT device, mediatype, statusok "
+        "FROM dbo.proc_printerstatus WITH (NOLOCK)",
+    ),
+)
+
+_PILLAR5_SELECTS: tuple[tuple[str, str], ...] = (
+    (
+        "extsystems",
+        "SELECT id, code, name, active "
+        "FROM dbo.itgr_extsystems WITH (NOLOCK)",
+    ),
+    (
+        "importprocesses",
+        "SELECT importprocess, code, name, active "
+        "FROM dbo.itgr_importprocesses WITH (NOLOCK)",
+    ),
+    (
+        "importhandlers",
+        "SELECT importhandler, code, name, active, assemblyid, classname, "
+        "importprocess, xmldata "
+        "FROM dbo.itgr_importhandlers WITH (NOLOCK)",
+    ),
+    (
+        "importprocessd",
+        "SELECT importprocessdetail, importprocess, sequence, assemblyid, "
+        "recordclassname, description, xmldata "
+        "FROM dbo.itgr_importprocessd WITH (NOLOCK)",
+    ),
+    (
+        "syncprofiles",
+        "SELECT id, code, name, active, profiletype "
+        "FROM dbo.itgr_syncprofiles WITH (NOLOCK)",
+    ),
+    (
+        "syncdatapoints",
+        "SELECT id, profile, name, sequence, active, xmldata "
+        "FROM dbo.itgr_syncdatapoints WITH (NOLOCK)",
+    ),
+    (
+        "servicerepository",
+        "SELECT service, code, name, active, interfacename, classname, "
+        "classassemblyid "
+        "FROM dbo.base_servicerepository WITH (NOLOCK)",
+    ),
+)
+
+_PILLAR6_SELECTS: tuple[tuple[str, str], ...] = (
+    (
+        "grader_systems",
+        "SELECT system, systype, sysprogram, unitop "
+        "FROM dbo.grd_systems WITH (NOLOCK)",
+    ),
+    (
+        "graders",
+        "SELECT id, system, device, station, prunit, assemblyid, classname "
+        "FROM dbo.grd_graders WITH (NOLOCK)",
+    ),
+    (
+        "grader_programs",
+        "SELECT program, code, name, active, application, prunit "
+        "FROM dbo.grd_programs WITH (NOLOCK)",
+    ),
+    (
+        "grader_programl",
+        "SELECT id, program, sequence, gatelist, unitop "
+        "FROM dbo.grd_programl WITH (NOLOCK)",
+    ),
+    (
+        "grader_gates",
+        "SELECT id, system, gatenumber, shname, grader, gateseq, unitop "
+        "FROM dbo.grd_gates WITH (NOLOCK)",
+    ),
+    (
+        "grader_gateseq",
+        "SELECT gateseq, code, name, active "
+        "FROM dbo.grd_gateseq WITH (NOLOCK)",
+    ),
+    (
+        "grader_grades",
+        "SELECT id, program, sequence, gatelist, unitop, gateseq "
+        "FROM dbo.grd_grades WITH (NOLOCK)",
+    ),
+    (
+        "grader_algorithms",
+        "SELECT algorithm, code, name, active, batchmode "
+        "FROM dbo.grd_algorithms WITH (NOLOCK)",
+    ),
+    (
+        "grader_algorithm_links",
+        "SELECT algorithm, grader, enabled "
+        "FROM dbo.grd_graderalgorithms WITH (NOLOCK)",
+    ),
+    (
+        "productlists",
+        "SELECT productlist, code, name, active, prunit, bom "
+        "FROM dbo.pack_productlists WITH (NOLOCK)",
+    ),
+    (
+        "yieldpointp",
+        "SELECT id, yieldpoint, pathnumber, xactpath, isinput, isactivity "
+        "FROM dbo.proc_yieldpointp WITH (NOLOCK)",
+    ),
+    (
+        "inventories",
+        "SELECT inventory, inventorytype, allowpartial, locationuse "
+        "FROM dbo.proc_inventories WITH (NOLOCK)",
+    ),
+    (
+        "invlocations",
+        "SELECT id, inventory, code, description "
+        "FROM dbo.proc_invlocations WITH (NOLOCK)",
+    ),
+    (
+        "dayprofiles",
+        "SELECT dayprofile, code, name, active "
+        "FROM dbo.proc_dayprofiles WITH (NOLOCK)",
+    ),
+    (
+        "dayprofilel",
+        "SELECT id, dayprofile, shift "
+        "FROM dbo.proc_dayprofilel WITH (NOLOCK)",
+    ),
+    (
+        "materialtypes",
+        "SELECT materialtype, code, name, active "
+        "FROM dbo.proc_materialtypes WITH (NOLOCK)",
+    ),
+    (
+        "boms",
+        "SELECT bom, code, name, active, ispack, prunit "
+        "FROM dbo.proc_boms WITH (NOLOCK)",
+    ),
+)
+
+_PILLAR_SELECTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "core": _SELECTS,
+    "layouts": _PILLAR4_SELECTS,
+    "integrations": _PILLAR5_SELECTS,
+    "operations": _PILLAR6_SELECTS,
+}
+
 LOADER_STATEMENTS: tuple[str, ...] = tuple(sql for _, sql in _SELECTS)
+ALL_LOADER_STATEMENTS: tuple[str, ...] = tuple(
+    [sql for _, sql in _SELECTS]
+    + [sql for _, sql in _PILLAR4_SELECTS]
+    + [_LAYOUTS_BATCH_SQL]
+    + [sql for _, sql in _PILLAR5_SELECTS]
+    + [sql for _, sql in _PILLAR6_SELECTS]
+)
 
 
 def connection_string(environ: Mapping[str, str] | None = None) -> str | None:
@@ -236,11 +418,55 @@ def _fetch_rows(cursor: Any) -> list[dict[str, Any]]:
     return records
 
 
-def load_core_graph_inputs_from_env(
+def _layout_key(row: Mapping[str, Any]) -> int | None:
+    value = row.get("layout")
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _load_layout_rows(
+    cursor: Any, extract_layout_refs: Callable[[Any], dict[str, Any]]
+) -> list[dict[str, Any]]:
+    layouts: list[dict[str, Any]] = []
+    last_layout = 0
+    while True:
+        cursor.execute(_LAYOUTS_BATCH_SQL, (last_layout,))
+        rows = _fetch_rows(cursor)
+        if not rows:
+            break
+        for row in rows:
+            refs = extract_layout_refs(row.get("layoutdata"))
+            compact = {
+                key: value
+                for key, value in row.items()
+                if str(key).lower() != "layoutdata"
+            }
+            compact.update(refs)
+            layouts.append(compact)
+        if len(rows) < LAYOUT_BATCH_SIZE:
+            break
+        next_layout = _layout_key(rows[-1])
+        if next_layout is None or next_layout <= last_layout:
+            break
+        last_layout = next_layout
+    return layouts
+
+
+def load_graph_inputs_from_env(
+    *,
+    pillars: str | Sequence[str] = ("core",),
     connect: Callable[..., Any] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> CoreGraphInputs:
-    """Load bounded read-only configuration rows into ``CoreGraphInputs``."""
+    """Load bounded read-only configuration rows for the selected pillars."""
+    from .kg_build import extract_layout_refs, parse_pillars
+
+    selected = parse_pillars(pillars)
     env = os.environ if environ is None else environ
     dsn = connection_string(env)
     if dsn is None:
@@ -263,9 +489,14 @@ def load_core_graph_inputs_from_env(
     results: dict[str, tuple[dict[str, Any], ...]] = {}
     try:
         cursor = connection.cursor()
-        for name, statement in _SELECTS:
-            cursor.execute(statement)
-            results[name] = tuple(_fetch_rows(cursor))
+        for pillar in selected:
+            for name, statement in _PILLAR_SELECTS[pillar]:
+                cursor.execute(statement)
+                results[name] = tuple(_fetch_rows(cursor))
+            if pillar == "layouts":
+                results["layouts"] = tuple(
+                    _load_layout_rows(cursor, extract_layout_refs)
+                )
     except Exception as exc:
         raise GraphLoaderError(
             f"Graph snapshot load failed ({type(exc).__name__})"
@@ -276,3 +507,13 @@ def load_core_graph_inputs_from_env(
         except Exception:
             pass
     return CoreGraphInputs(**results)
+
+
+def load_core_graph_inputs_from_env(
+    connect: Callable[..., Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> CoreGraphInputs:
+    """Load bounded read-only core configuration rows into ``CoreGraphInputs``."""
+    return load_graph_inputs_from_env(
+        pillars=("core",), connect=connect, environ=environ
+    )

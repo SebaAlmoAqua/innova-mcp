@@ -493,27 +493,58 @@ string-aware, excludes CTEs and temporary tables, and classifies three-part
 external database references as `external_table` and unknown one/two-part
 references as `unresolved_object`.
 
+Pillars 4-6 extend the same deterministic graph with full structural coverage:
+Pillar 4 layouts (`proc_layouts` with `tier="layout"`, media types, label
+macros, GS1 macros, printer-status media links and `next_layout` chains plus
+self-links); Pillar 5 integrations (`itgr_extsystems`,
+`itgr_importprocesses`, `itgr_importhandlers`, `itgr_importprocessd`,
+`itgr_syncprofiles`, `itgr_syncdatapoints` and `base_servicerepository` with
+assembly, script, unit-operation, process-unit and table edges); and Pillar 6
+operations (Grader systems/graders/programs/gates/grades/algorithms,
+`pack_productlists`, `proc_yieldpointp`, `proc_inventories`,
+`proc_invlocations`, `proc_dayprofiles` and structural master headers
+`proc_materialtypes` and `proc_boms` without bulk material rows). Layout
+`layoutdata` XML is reduced to numeric `process.script.<id>`,
+`process.macro.<id>` and `process.gs1macro.<id>` references plus a
+`StoredProcedureName` count; integration XML uses a strict allowlist
+(`ScriptId`, `UnitOperationToRun`, `DefaultProcessUnit`,
+`DefaultDestinationProcessUnit`, `TableName`) and never inspects
+`DatabaseConnectionString` or `EncryptionPassword`. Nodes carry deterministic
+advisory S9 `incident_hints` normalized against the incident-memory code
+contract, enabling a closed loop from the Knowledge Graph to the 20 live plant
+read tools and S9 `incident_memory` precedent search without mutating memory.
+
 The offline builder CLI is strictly opt-in. Set `INNOVA_GRAPH_BUILD=1` and
 point to an existing absolute output directory (or set
-`INNOVA_GRAPH_OUT_DIR`):
+`INNOVA_GRAPH_OUT_DIR`). Select pillars with `--pillars all`, `core` (default),
+`layouts`, `integrations`, `operations`, or a comma-separated subset:
 
 ```powershell
 $env:INNOVA_GRAPH_BUILD = "1"
-python -B -m innova_reader.kg_build --out-dir "C:\graph-output" --pillars core
+python -B -m innova_reader.kg_build --out-dir "C:\graph-output" --pillars all
 ```
 
 The CLI refuses `--demo` writes with a non-zero exit, loads bounded
 `SELECT ... WITH (NOLOCK)` configuration rows through
-`kg_sql_loader.load_core_graph_inputs_from_env()` using the same
+`kg_sql_loader.load_graph_inputs_from_env(pillars=...)` (with
+`load_core_graph_inputs_from_env()` preserving the core default) using the same
 `INNOVA_SERVER`/`INNOVA_DATABASE`/`INNOVA_ODBC_DRIVER` environment contract as
 the read-only adapter (`Trusted_Connection=yes`,
 `ApplicationIntent=ReadOnly`, 15-second timeout), publishes an immutable
 generation and `current.json` pointer with `publish_generation`, and prints a
-redacted JSON summary with counts and `source_hash` only. The loader never
-selects sensitive device, program, interface, XML store or persistent data
-columns and never runs `COUNT(*)` on user tables; approximate counts come from
-`sys.partitions`. `innova_graph_search` reads the resulting snapshot through
-safe literal FTS5 tokens with automatic escaped `LIKE` fallback, exact
+redacted JSON summary with counts and `source_hash` only. `dbo.proc_layouts` is
+streamed in bounded keyset batches (`LAYOUT_BATCH_SIZE = 100`,
+`WHERE layout > ? ORDER BY layout ASC`); `layoutdata` XML is parsed per batch
+and discarded immediately, so large XML never stays in memory or reaches the
+snapshot. The loader never selects sensitive device, program, interface, XML
+store, persistent data, printer status/printersettings, sync source/snapshot or
+service host/port/url/protocol columns and never runs `COUNT(*)` on user
+tables; approximate counts come from `sys.partitions` and small configuration
+line counts are computed in Python. `itgr_importhandlers` and
+`itgr_importprocessd` XML is allowlist-parsed; `base_servicerepository` and
+`itgr_syncprofiles` secrets and `proc_printerstatus` free text are never
+stored. `innova_graph_search` reads the resulting snapshot through safe
+literal FTS5 tokens with automatic escaped `LIKE` fallback, exact
 `node_id`/`code` ranking, tier/active ordering, filters and bounded pagination.
 The graph remains a derived historical structural index that may be stale and
 never proves live runtime state or root cause.
@@ -1060,9 +1091,12 @@ determinism and redacted server/stdio states. Knowledge Graph builder and
 search coverage includes hardened XML DTD/ENTITY rejection and caps,
 comment/string-aware SQL extraction with CTEs and external databases,
 Pillars 1-3 nodes and edges, registry drift, self-loop material flow, unit
-operation opdef parsing, orphan unit sets, script classification, poisoned
-input full-SQLite-byte sentinel scans, gated CLI publication, read-only loader
-statement safety, search request validation, exact lookup ranking, Spanish
+operation opdef parsing, orphan unit sets, script classification, Pillars 4-6
+layouts/macros/integrations/Grader/plant masters and S9 `incident_hints`,
+hardened layout and integration XML extraction with secret exclusion,
+keyset-batched layout streaming, full-SQLite-byte Pillar 4-6 sentinel scans,
+gated CLI publication with `--pillars all`, static SQL loader safety across
+all six pillars, search request validation, exact lookup ranking, Spanish
 diacritic folding, FTS5 operator injection safety, tier/active pagination, and
 automatic escaped `LIKE` fallback when FTS5 tables are absent. SAP
 packing coverage includes strict half-open `-03:00` window and limit

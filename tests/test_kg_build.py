@@ -253,7 +253,12 @@ def sample_core_inputs(**overrides):
 def test_graph_build_allowed_uses_truthy_env():
     assert kg_build.GRAPH_BUILD_ENV == "INNOVA_GRAPH_BUILD"
     assert kg_build.GRAPH_OUT_DIR_ENV == "INNOVA_GRAPH_OUT_DIR"
-    assert kg_build.VALID_PILLARS == ("core",)
+    assert kg_build.VALID_PILLARS == (
+        "core",
+        "layouts",
+        "integrations",
+        "operations",
+    )
     for value in ("1", "true", "TRUE", "yes", "on", " On "):
         assert graph_build_allowed({"INNOVA_GRAPH_BUILD": value}) is True
     for value in (None, "", "0", "false", "no", "off", "random"):

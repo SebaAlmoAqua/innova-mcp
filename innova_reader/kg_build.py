@@ -38,8 +38,47 @@ from .kg_model import (
 
 GRAPH_BUILD_ENV = "INNOVA_GRAPH_BUILD"
 GRAPH_OUT_DIR_ENV = "INNOVA_GRAPH_OUT_DIR"
-VALID_PILLARS = ("core",)
+VALID_PILLARS = ("core", "layouts", "integrations", "operations")
+ALL_PILLARS = VALID_PILLARS
 _TRUTHY = {"1", "true", "yes", "on"}
+_LAYOUT_SCRIPT_RE = re.compile(r"process\.script\.(\d+)\b", re.IGNORECASE)
+_LAYOUT_MACRO_RE = re.compile(r"process\.macro\.(\d+)\b", re.IGNORECASE)
+_LAYOUT_GS1_RE = re.compile(r"process\.gs1macro\.(\d+)\b", re.IGNORECASE)
+_SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+
+
+def parse_pillars(raw: str | Sequence[str]) -> tuple[str, ...]:
+    """Normalize requested pillars in canonical order, rejecting unknown ones."""
+    if isinstance(raw, str):
+        parts = [part.strip().lower() for part in raw.split(",")]
+        parts = [part for part in parts if part]
+    elif isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise KnowledgeGraphValidationError(
+            "Unsupported pillars requested."
+        )
+    else:
+        parts = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise KnowledgeGraphValidationError(
+                    "Unsupported pillars requested."
+                )
+            for piece in item.split(","):
+                piece = piece.strip().lower()
+                if piece:
+                    parts.append(piece)
+    if not parts:
+        raise KnowledgeGraphValidationError("Unsupported pillars requested.")
+    if any(part == "all" for part in parts):
+        if len(parts) != 1:
+            raise KnowledgeGraphValidationError(
+                "Unsupported pillars requested."
+            )
+        return ALL_PILLARS
+    if any(part not in VALID_PILLARS for part in parts):
+        raise KnowledgeGraphValidationError("Unsupported pillars requested.")
+    selected = set(parts)
+    return tuple(pillar for pillar in VALID_PILLARS if pillar in selected)
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _KNOWN_TABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$#@]*")
@@ -127,6 +166,30 @@ _SUBSYSTEMS = {
     "unitop": "unitop",
     "unitopset": "unitop",
     "script": "script",
+    "layout": "layout",
+    "label_macro": "layout",
+    "gs1_macro": "layout",
+    "media_type": "layout",
+    "external_system": "integration",
+    "import_process": "integration",
+    "import_handler": "integration",
+    "import_detail": "integration",
+    "sync_profile": "integration",
+    "sync_datapoint": "integration",
+    "service_endpoint": "integration",
+    "grader_system": "grader",
+    "grader": "grader",
+    "grader_program": "grader",
+    "grader_gate": "grader",
+    "grader_grade": "grader",
+    "grader_algorithm": "grader",
+    "product_list": "packing",
+    "yieldpoint_config": "plant",
+    "inventory": "plant",
+    "inventory_location": "plant",
+    "dayprofile": "plant",
+    "material_type": "master",
+    "bom": "master",
 }
 
 
@@ -473,6 +536,115 @@ def _split_table_name(value: Any) -> tuple[str, str] | None:
     if not re.fullmatch(r"[a-z0-9_#@$]+", schema):
         schema = "dbo"
     return schema, table
+
+
+def extract_layout_refs(xml_text: str | None) -> dict[str, Any]:
+    """Extract bounded layout references without retaining XML or label text."""
+    empty: dict[str, Any] = {
+        "layoutdata_missing": False,
+        "script_ids": (),
+        "macro_ids": (),
+        "gs1_macro_ids": (),
+        "stored_proc_count": 0,
+    }
+    if xml_text is None or not isinstance(xml_text, str) or not xml_text.strip():
+        result = dict(empty)
+        result["layoutdata_missing"] = True
+        return result
+    try:
+        root = safe_parse_xml(xml_text)
+    except KnowledgeGraphValidationError:
+        return empty
+    if root is None:
+        return empty
+
+    scripts: set[str] = set()
+    macros: set[str] = set()
+    gs1_macros: set[str] = set()
+    stored_proc_count = 0
+    for element in root.iter():
+        if _local_tag(element.tag) == "storedprocedurename":
+            stored_proc_count += 1
+        for key, value in element.attrib.items():
+            if _local_tag(key) == "storedprocedurename":
+                stored_proc_count += 1
+            if isinstance(value, str):
+                scripts.update(_LAYOUT_SCRIPT_RE.findall(value))
+                macros.update(_LAYOUT_MACRO_RE.findall(value))
+                gs1_macros.update(_LAYOUT_GS1_RE.findall(value))
+        if isinstance(element.text, str) and element.text:
+            scripts.update(_LAYOUT_SCRIPT_RE.findall(element.text))
+            macros.update(_LAYOUT_MACRO_RE.findall(element.text))
+            gs1_macros.update(_LAYOUT_GS1_RE.findall(element.text))
+    return {
+        "layoutdata_missing": False,
+        "script_ids": tuple(sorted(scripts)),
+        "macro_ids": tuple(sorted(macros)),
+        "gs1_macro_ids": tuple(sorted(gs1_macros)),
+        "stored_proc_count": stored_proc_count,
+    }
+
+
+def _safe_xml_ref(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw or not _SAFE_REF_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def extract_integration_refs(xml_text: str | None) -> dict[str, Any]:
+    """Extract strictly allowlisted integration references from XML."""
+    empty: dict[str, Any] = {
+        "script_ids": (),
+        "unitop_ids": (),
+        "prunit_ids": (),
+        "table_names": (),
+    }
+    if xml_text is None or not isinstance(xml_text, str) or not xml_text.strip():
+        return empty
+    try:
+        root = safe_parse_xml(xml_text)
+    except KnowledgeGraphValidationError:
+        return empty
+    if root is None:
+        return empty
+
+    scripts: set[str] = set()
+    unitops: set[str] = set()
+    prunits: set[str] = set()
+    tables: set[str] = set()
+    for element in root.iter():
+        tag = _local_tag(element.tag)
+        candidates: list[tuple[str, Any]] = []
+        if tag:
+            candidates.append((tag, element.text))
+        for key, value in element.attrib.items():
+            candidates.append((_local_tag(key), value))
+        for name, value in candidates:
+            if name == "scriptid":
+                ref = _safe_xml_ref(value)
+                if ref is not None:
+                    scripts.add(ref)
+            elif name == "unitoperationtorun":
+                ref = _safe_xml_ref(value)
+                if ref is not None:
+                    unitops.add(ref)
+            elif name in ("defaultprocessunit", "defaultdestinationprocessunit"):
+                ref = _safe_xml_ref(value)
+                if ref is not None:
+                    prunits.add(ref)
+            elif name == "tablename":
+                split = _split_table_name(value)
+                if split is not None:
+                    tables.add(f"{split[0]}.{split[1]}")
+    return {
+        "script_ids": tuple(sorted(scripts)),
+        "unitop_ids": tuple(sorted(unitops)),
+        "prunit_ids": tuple(sorted(prunits)),
+        "table_names": tuple(sorted(tables)),
+    }
 
 
 def _attr_token(pk: str) -> int | str:
@@ -1565,6 +1737,10 @@ class _GraphAssembler:
             if pk is None:
                 continue
             node_id = f"sysprogram:{pk}"
+            program_attributes: dict[str, Any] = {}
+            program_type = _safe_int(row.get("programtype"))
+            if program_type is not None:
+                program_attributes["programtype"] = program_type
             self.add_node(
                 node_id,
                 "sysprogram",
@@ -1574,6 +1750,7 @@ class _GraphAssembler:
                 "dbo.base_sysprograms",
                 code=_safe_code(row.get("code")),
                 active=_truthy_bool(row.get("active"), default=True),
+                attributes=program_attributes or None,
             )
             if node_id in self.nodes:
                 sysprogram_ids.add(node_id)
@@ -1809,6 +1986,1184 @@ class _GraphAssembler:
                 },
             )
         return node_id
+
+    _REF_SOURCES = {
+        "unitop": "dbo.proc_unitops",
+        "prunit": "dbo.proc_prunits",
+        "sysprogram": "dbo.base_sysprograms",
+        "device": "dbo.base_devices",
+        "assembly": "dbo.base_assemblies",
+        "application": "dbo.base_applications",
+        "xactpath": "dbo.proc_xactpaths",
+        "label_macro": "dbo.proc_labelmacros",
+        "gs1_macro": "dbo.proc_gs1macros",
+        "media_type": "dbo.proc_mediatypes",
+        "external_system": "dbo.itgr_extsystems",
+        "import_process": "dbo.itgr_importprocesses",
+        "import_handler": "dbo.itgr_importhandlers",
+        "import_detail": "dbo.itgr_importprocessd",
+        "sync_profile": "dbo.itgr_syncprofiles",
+        "sync_datapoint": "dbo.itgr_syncdatapoints",
+        "service_endpoint": "dbo.base_servicerepository",
+        "grader": "dbo.grd_graders",
+        "grader_system": "dbo.grd_systems",
+        "grader_program": "dbo.grd_programs",
+        "grader_gate": "dbo.grd_gates",
+        "grader_grade": "dbo.grd_grades",
+        "grader_algorithm": "dbo.grd_algorithms",
+        "product_list": "dbo.pack_productlists",
+        "bom": "dbo.proc_boms",
+        "inventory": "dbo.proc_inventories",
+        "inventory_location": "dbo.proc_invlocations",
+        "dayprofile": "dbo.proc_dayprofiles",
+        "material_type": "dbo.proc_materialtypes",
+    }
+
+    def _ensure_ref(self, kind: str, pk: str) -> str:
+        if kind == "script":
+            return self._ensure_script(pk)
+        node_id = f"{kind}:{pk}"
+        if node_id not in self.nodes:
+            self.add_node(
+                node_id,
+                kind,
+                _safe_name(kind, pk),
+                self._REF_SOURCES.get(kind, "config"),
+            )
+        return node_id
+
+    def _counts_by_pk(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        pk_key: str,
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _safe_pk(row.get(pk_key))
+            if pk is None:
+                continue
+            explicit = _safe_int(row.get("line_count"))
+            if explicit is not None and "id" not in row:
+                counts[pk] = counts.get(pk, 0) + explicit
+            else:
+                counts[pk] = counts.get(pk, 0) + 1
+        return counts
+
+    def create_layouts(self) -> None:
+        mediatype_ids: set[str] = set()
+        for row in self.inputs.mediatypes:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "mediatype", "id")
+            if pk is None:
+                continue
+            node_id = f"media_type:{pk}"
+            self.add_node(
+                node_id,
+                "media_type",
+                _safe_name("media_type", pk, row.get("name")),
+                "dbo.proc_mediatypes",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id in self.nodes:
+                mediatype_ids.add(node_id)
+
+        label_counts = self._counts_by_pk(
+            self.inputs.labelmacrol, pk_key="labelmacro"
+        )
+        for row in self.inputs.labelmacros:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "labelmacro", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"label_macro:{pk}",
+                "label_macro",
+                _safe_name("label_macro", pk, row.get("name")),
+                "dbo.proc_labelmacros",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+                attributes={"line_count": label_counts.get(pk, 0)},
+            )
+
+        gs1_counts = self._counts_by_pk(
+            self.inputs.gs1macrol, pk_key="gs1macro"
+        )
+        for row in self.inputs.gs1macros:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "gs1macro", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"gs1_macro:{pk}",
+                "gs1_macro",
+                _safe_name("gs1_macro", pk, row.get("name")),
+                "dbo.proc_gs1macros",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+                attributes={"line_count": gs1_counts.get(pk, 0)},
+            )
+
+        layout_edges: list[tuple[str, str, str, str, str, bool]] = []
+        for row in self.inputs.layouts:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "layout", "id")
+            if pk is None:
+                continue
+            node_id = f"layout:{pk}"
+            if (
+                "script_ids" in row
+                or "layoutdata_missing" in row
+                or "macro_ids" in row
+                or "gs1_macro_ids" in row
+            ):
+                refs = {
+                    "layoutdata_missing": _truthy_bool(
+                        row.get("layoutdata_missing"), default=False
+                    ),
+                    "script_ids": tuple(row.get("script_ids") or ()),
+                    "macro_ids": tuple(row.get("macro_ids") or ()),
+                    "gs1_macro_ids": tuple(row.get("gs1_macro_ids") or ()),
+                    "stored_proc_count": _safe_int(
+                        row.get("stored_proc_count")
+                    )
+                    or 0,
+                }
+            elif "layoutdata" in row:
+                refs = extract_layout_refs(row.get("layoutdata"))
+            else:
+                refs = extract_layout_refs(None)
+
+            attributes = {
+                "layouttype": _safe_int(row.get("layouttype")),
+                "unittype": _safe_int(row.get("unittype")),
+                "layoutdata_missing": bool(refs["layoutdata_missing"]),
+                "stored_proc_count": max(0, refs["stored_proc_count"]),
+            }
+            self.add_node(
+                node_id,
+                "layout",
+                _safe_name("layout", pk, row.get("name")),
+                "dbo.proc_layouts",
+                code=_safe_code(row.get("code")),
+                tier="layout",
+                active=_truthy_bool(row.get("active"), default=True),
+                attributes=attributes,
+            )
+            if node_id not in self.nodes:
+                continue
+            media_pk = _safe_pk(row.get("mediatype"))
+            if (
+                media_pk is not None
+                and _safe_int(row.get("mediatype")) not in (None, 0)
+            ):
+                media_id = self._ensure_ref("media_type", media_pk)
+                layout_edges.append(
+                    (
+                        node_id,
+                        media_id,
+                        "uses_mediatype",
+                        "config_join",
+                        "reference",
+                        False,
+                    )
+                )
+            next_pk = _safe_pk(row.get("nextlayout"))
+            if next_pk is not None:
+                layout_edges.append(
+                    (
+                        node_id,
+                        f"layout:{next_pk}",
+                        "next_layout",
+                        "config_join",
+                        "hierarchy",
+                        True,
+                    )
+                )
+            for script_pk in refs["script_ids"]:
+                script_pk = _safe_pk(script_pk)
+                if script_pk is None:
+                    continue
+                script_id = self._ensure_script(script_pk)
+                layout_edges.append(
+                    (
+                        node_id,
+                        script_id,
+                        "uses_script",
+                        "static_parse",
+                        "dependency",
+                        False,
+                    )
+                )
+            for macro_pk in refs["macro_ids"]:
+                macro_pk = _safe_pk(macro_pk)
+                if macro_pk is None:
+                    continue
+                macro_id = self._ensure_ref("label_macro", macro_pk)
+                layout_edges.append(
+                    (
+                        node_id,
+                        macro_id,
+                        "uses_label_macro",
+                        "static_parse",
+                        "dependency",
+                        False,
+                    )
+                )
+            for gs1_pk in refs["gs1_macro_ids"]:
+                gs1_pk = _safe_pk(gs1_pk)
+                if gs1_pk is None:
+                    continue
+                gs1_id = self._ensure_ref("gs1_macro", gs1_pk)
+                layout_edges.append(
+                    (
+                        node_id,
+                        gs1_id,
+                        "uses_gs1_macro",
+                        "static_parse",
+                        "dependency",
+                        False,
+                    )
+                )
+
+        for row in self.inputs.printerstatus:
+            if not isinstance(row, Mapping):
+                continue
+            media_pk = _safe_pk(row.get("mediatype"))
+            media_number = _safe_int(row.get("mediatype"))
+            if media_pk is None or media_number is None or media_number <= 0:
+                continue
+            device_pk = _safe_pk(row.get("device"))
+            if device_pk is None:
+                continue
+            device_id = self._ensure_ref("device", device_pk)
+            media_id = self._ensure_ref("media_type", media_pk)
+            layout_edges.append(
+                (
+                    device_id,
+                    media_id,
+                    "uses_mediatype",
+                    "config_join",
+                    "reference",
+                    False,
+                )
+            )
+
+        for (
+            src_id,
+            dst_id,
+            rel_type,
+            confidence,
+            edge_class,
+            impact_forward,
+        ) in layout_edges:
+            if rel_type == "next_layout" and dst_id not in self.nodes:
+                continue
+            self.add_edge(
+                src_id,
+                dst_id,
+                rel_type,
+                confidence,
+                edge_class,
+                impact_reverse=rel_type
+                in {"uses_script", "uses_label_macro", "uses_gs1_macro"},
+                impact_forward=impact_forward,
+            )
+
+    def create_integrations(self) -> None:
+        integration_edges: list[
+            tuple[str, str, str, str, str, bool, bool]
+        ] = []
+
+        for row in self.inputs.extsystems:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "extsystem")
+            if pk is None:
+                continue
+            self.add_node(
+                f"external_system:{pk}",
+                "external_system",
+                _safe_name("external_system", pk, row.get("name")),
+                "dbo.itgr_extsystems",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+
+        for row in self.inputs.importprocesses:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "importprocess", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"import_process:{pk}",
+                "import_process",
+                _safe_name("import_process", pk, row.get("name")),
+                "dbo.itgr_importprocesses",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+
+        for row in self.inputs.importhandlers:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "importhandler", "id")
+            if pk is None:
+                continue
+            node_id = f"import_handler:{pk}"
+            self.add_node(
+                node_id,
+                "import_handler",
+                _safe_name("import_handler", pk, row.get("name")),
+                "dbo.itgr_importhandlers",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id not in self.nodes:
+                continue
+            process_pk = _safe_pk(
+                row.get("importprocess") or row.get("import_process")
+            )
+            if process_pk is not None:
+                process_id = self._ensure_ref("import_process", process_pk)
+                integration_edges.append(
+                    (
+                        process_id,
+                        node_id,
+                        "has_handler",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+            assembly_pk = _safe_pk(
+                row.get("assemblyid") or row.get("assembly")
+            )
+            if assembly_pk is not None:
+                assembly_id = self._ensure_ref("assembly", assembly_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        assembly_id,
+                        "uses_assembly",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+            refs = extract_integration_refs(row.get("xmldata"))
+            for script_pk in refs["script_ids"]:
+                script_pk = _safe_pk(script_pk)
+                if script_pk is None:
+                    continue
+                script_id = self._ensure_script(script_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        script_id,
+                        "runs_script",
+                        "static_parse",
+                        "dependency",
+                        True,
+                        True,
+                    )
+                )
+            for unitop_pk in refs["unitop_ids"]:
+                unitop_pk = _safe_pk(unitop_pk)
+                if unitop_pk is None:
+                    continue
+                unitop_id = self._ensure_ref("unitop", unitop_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        unitop_id,
+                        "runs_unitop",
+                        "static_parse",
+                        "dependency",
+                        True,
+                        True,
+                    )
+                )
+            for prunit_pk in refs["prunit_ids"]:
+                prunit_pk = _safe_pk(prunit_pk)
+                if prunit_pk is None:
+                    continue
+                prunit_id = self._ensure_ref("prunit", prunit_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        prunit_id,
+                        "targets_prunit",
+                        "static_parse",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+            for table_name in refs["table_names"]:
+                table_id = self._ensure_local_table(table_name)
+                if table_id is None:
+                    continue
+                integration_edges.append(
+                    (
+                        node_id,
+                        table_id,
+                        "maps_table",
+                        "static_parse",
+                        "data_flow",
+                        True,
+                        True,
+                    )
+                )
+
+        for row in self.inputs.importprocessd:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "importprocessdetail", "id")
+            if pk is None:
+                continue
+            node_id = f"import_detail:{pk}"
+            record_class = row.get("recordclassname")
+            self.add_node(
+                node_id,
+                "import_detail",
+                _safe_name(
+                    "import_detail",
+                    pk,
+                    row.get("description"),
+                    record_class,
+                ),
+                "dbo.itgr_importprocessd",
+                code=_safe_code(record_class),
+                active=True,
+            )
+            if node_id not in self.nodes:
+                continue
+            process_pk = _safe_pk(
+                row.get("importprocess") or row.get("import_process")
+            )
+            if process_pk is not None:
+                process_id = self._ensure_ref("import_process", process_pk)
+                integration_edges.append(
+                    (
+                        process_id,
+                        node_id,
+                        "has_detail",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+            assembly_pk = _safe_pk(
+                row.get("assemblyid") or row.get("assembly")
+            )
+            if assembly_pk is not None:
+                assembly_id = self._ensure_ref("assembly", assembly_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        assembly_id,
+                        "uses_assembly",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+            refs = extract_integration_refs(row.get("xmldata"))
+            for table_name in refs["table_names"]:
+                table_id = self._ensure_local_table(table_name)
+                if table_id is None:
+                    continue
+                integration_edges.append(
+                    (
+                        node_id,
+                        table_id,
+                        "maps_table",
+                        "static_parse",
+                        "data_flow",
+                        True,
+                        True,
+                    )
+                )
+
+        for row in self.inputs.syncprofiles:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "syncprofile")
+            if pk is None:
+                continue
+            self.add_node(
+                f"sync_profile:{pk}",
+                "sync_profile",
+                _safe_name("sync_profile", pk, row.get("name")),
+                "dbo.itgr_syncprofiles",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+
+        for row in self.inputs.syncdatapoints:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "syncdatapoint")
+            if pk is None:
+                continue
+            node_id = f"sync_datapoint:{pk}"
+            self.add_node(
+                node_id,
+                "sync_datapoint",
+                _safe_name("sync_datapoint", pk, row.get("name")),
+                "dbo.itgr_syncdatapoints",
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id not in self.nodes:
+                continue
+            profile_pk = _safe_pk(row.get("profile") or row.get("syncprofile"))
+            if profile_pk is not None:
+                profile_id = self._ensure_ref("sync_profile", profile_pk)
+                integration_edges.append(
+                    (
+                        profile_id,
+                        node_id,
+                        "has_datapoint",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+            refs = extract_integration_refs(row.get("xmldata"))
+            for table_name in refs["table_names"]:
+                table_id = self._ensure_local_table(table_name)
+                if table_id is None:
+                    continue
+                integration_edges.append(
+                    (
+                        node_id,
+                        table_id,
+                        "maps_table",
+                        "static_parse",
+                        "data_flow",
+                        True,
+                        True,
+                    )
+                )
+
+        for row in self.inputs.servicerepository:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "service", "id")
+            if pk is None:
+                continue
+            node_id = f"service_endpoint:{pk}"
+            self.add_node(
+                node_id,
+                "service_endpoint",
+                _safe_name("service_endpoint", pk, row.get("name")),
+                "dbo.base_servicerepository",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id not in self.nodes:
+                continue
+            assembly_pk = _safe_pk(
+                row.get("classassemblyid") or row.get("assemblyid")
+            )
+            if assembly_pk is not None:
+                assembly_id = self._ensure_ref("assembly", assembly_pk)
+                integration_edges.append(
+                    (
+                        node_id,
+                        assembly_id,
+                        "uses_assembly",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+
+        for (
+            src_id,
+            dst_id,
+            rel_type,
+            confidence,
+            edge_class,
+            impact_reverse,
+            impact_forward,
+        ) in integration_edges:
+            self.add_edge(
+                src_id,
+                dst_id,
+                rel_type,
+                confidence,
+                edge_class,
+                impact_reverse=impact_reverse,
+                impact_forward=impact_forward,
+            )
+
+    def create_operations(self) -> None:
+        operation_edges: list[
+            tuple[str, str, str, str, str, bool, bool]
+        ] = []
+
+        for row in self.inputs.grader_systems:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "system", "id")
+            if pk is None:
+                continue
+            node_id = f"grader_system:{pk}"
+            self.add_node(
+                node_id,
+                "grader_system",
+                _safe_name("grader_system", pk, row.get("systype")),
+                "dbo.grd_systems",
+            )
+            if node_id not in self.nodes:
+                continue
+            program_pk = _safe_pk(
+                row.get("sysprogram") or row.get("program")
+            )
+            if program_pk is not None:
+                program_id = self._ensure_ref("sysprogram", program_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        program_id,
+                        "uses_sysprogram",
+                        "config_join",
+                        "dependency",
+                        True,
+                        False,
+                    )
+                )
+            unitop_pk = _safe_pk(row.get("unitop"))
+            if unitop_pk is not None:
+                unitop_id = self._ensure_ref("unitop", unitop_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        unitop_id,
+                        "executes_unitop",
+                        "config_join",
+                        "dependency",
+                        True,
+                        True,
+                    )
+                )
+
+        for row in self.inputs.graders:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "grader")
+            if pk is None:
+                continue
+            node_id = f"grader:{pk}"
+            self.add_node(
+                node_id,
+                "grader",
+                _safe_name("grader", pk, row.get("classname")),
+                "dbo.grd_graders",
+            )
+            if node_id not in self.nodes:
+                continue
+            system_pk = _safe_pk(row.get("system"))
+            if system_pk is not None:
+                system_id = self._ensure_ref("grader_system", system_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        system_id,
+                        "belongs_to_system",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+            device_pk = _safe_pk(row.get("device"))
+            if device_pk is not None:
+                device_id = self._ensure_ref("device", device_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        device_id,
+                        "uses_device",
+                        "config_join",
+                        "dependency",
+                        True,
+                        False,
+                    )
+                )
+            prunit_pk = _safe_pk(row.get("prunit"))
+            if prunit_pk is not None:
+                prunit_id = self._ensure_ref("prunit", prunit_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        prunit_id,
+                        "runs_on_prunit",
+                        "config_join",
+                        "dependency",
+                        True,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.grader_programs:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "program", "id")
+            if pk is None:
+                continue
+            node_id = f"grader_program:{pk}"
+            self.add_node(
+                node_id,
+                "grader_program",
+                _safe_name("grader_program", pk, row.get("name")),
+                "dbo.grd_programs",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id not in self.nodes:
+                continue
+            prunit_pk = _safe_pk(row.get("prunit"))
+            if prunit_pk is not None:
+                prunit_id = self._ensure_ref("prunit", prunit_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        prunit_id,
+                        "runs_on_prunit",
+                        "config_join",
+                        "dependency",
+                        True,
+                        False,
+                    )
+                )
+            app_pk = _safe_pk(row.get("application") or row.get("app"))
+            if app_pk is not None:
+                app_id = self._ensure_ref("application", app_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        app_id,
+                        "belongs_to_app",
+                        "config_join",
+                        "membership",
+                        False,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.grader_gates:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "gradergate")
+            if pk is None:
+                continue
+            node_id = f"grader_gate:{pk}"
+            self.add_node(
+                node_id,
+                "grader_gate",
+                _safe_name(
+                    "grader_gate",
+                    pk,
+                    row.get("shname"),
+                    row.get("gatenumber"),
+                ),
+                "dbo.grd_gates",
+            )
+            if node_id not in self.nodes:
+                continue
+            grader_pk = _safe_pk(row.get("grader"))
+            if grader_pk is not None:
+                grader_id = self._ensure_ref("grader", grader_pk)
+                operation_edges.append(
+                    (
+                        grader_id,
+                        node_id,
+                        "has_gate",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+            system_pk = _safe_pk(row.get("system"))
+            if system_pk is not None:
+                system_id = self._ensure_ref("grader_system", system_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        system_id,
+                        "belongs_to_system",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.grader_grades:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "gradergrade")
+            if pk is None:
+                continue
+            node_id = f"grader_grade:{pk}"
+            self.add_node(
+                node_id,
+                "grader_grade",
+                _safe_name("grader_grade", pk, row.get("gateseq")),
+                "dbo.grd_grades",
+            )
+            if node_id not in self.nodes:
+                continue
+            program_pk = _safe_pk(row.get("program"))
+            if program_pk is not None:
+                program_id = self._ensure_ref("grader_program", program_pk)
+                operation_edges.append(
+                    (
+                        program_id,
+                        node_id,
+                        "has_grade",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.grader_algorithms:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "algorithm", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"grader_algorithm:{pk}",
+                "grader_algorithm",
+                _safe_name("grader_algorithm", pk, row.get("name")),
+                "dbo.grd_algorithms",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+
+        for row in self.inputs.grader_algorithm_links:
+            if not isinstance(row, Mapping):
+                continue
+            algorithm_pk = _safe_pk(row.get("algorithm"))
+            grader_pk = _safe_pk(row.get("grader"))
+            if algorithm_pk is None or grader_pk is None:
+                continue
+            algorithm_id = self._ensure_ref("grader_algorithm", algorithm_pk)
+            grader_id = self._ensure_ref("grader", grader_pk)
+            operation_edges.append(
+                (
+                    grader_id,
+                    algorithm_id,
+                    "uses_algorithm",
+                    "config_join",
+                    "dependency",
+                    True,
+                    False,
+                )
+            )
+
+        for row in self.inputs.productlists:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "productlist", "id")
+            if pk is None:
+                continue
+            node_id = f"product_list:{pk}"
+            self.add_node(
+                node_id,
+                "product_list",
+                _safe_name("product_list", pk, row.get("name")),
+                "dbo.pack_productlists",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+            if node_id not in self.nodes:
+                continue
+            prunit_pk = _safe_pk(row.get("prunit"))
+            if prunit_pk is not None:
+                prunit_id = self._ensure_ref("prunit", prunit_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        prunit_id,
+                        "configured_for_prunit",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+            bom_pk = _safe_pk(row.get("bom"))
+            if bom_pk is not None:
+                bom_id = self._ensure_ref("bom", bom_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        bom_id,
+                        "uses_bom",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.yieldpointp:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "yieldpointconfig")
+            if pk is None:
+                continue
+            node_id = f"yieldpoint_config:{pk}"
+            raw_yieldpoint = row.get("yieldpoint")
+            yieldpoint_value = _safe_int(raw_yieldpoint)
+            if yieldpoint_value is None:
+                yieldpoint_value = _safe_attr_text(raw_yieldpoint)
+            attributes = {
+                "yieldpoint": yieldpoint_value,
+                "pathnumber": _safe_int(row.get("pathnumber")),
+                "isinput": _truthy_bool(row.get("isinput"), default=False),
+                "orphan_yieldpoint_header": True,
+            }
+            self.add_node(
+                node_id,
+                "yieldpoint_config",
+                _safe_name(
+                    "yieldpoint_config",
+                    pk,
+                    raw_yieldpoint,
+                    f"path {row.get('pathnumber')}",
+                ),
+                "dbo.proc_yieldpointp",
+                attributes=attributes,
+            )
+            if node_id not in self.nodes:
+                continue
+            xactpath_pk = _safe_pk(row.get("xactpath"))
+            if xactpath_pk is not None:
+                xactpath_id = self._ensure_ref("xactpath", xactpath_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        xactpath_id,
+                        "measures_path",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+
+        for row in self.inputs.inventories:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "inventory", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"inventory:{pk}",
+                "inventory",
+                _safe_name("inventory", pk, row.get("inventorytype")),
+                "dbo.proc_inventories",
+            )
+
+        for row in self.inputs.invlocations:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "id", "inventorylocation")
+            if pk is None:
+                continue
+            node_id = f"inventory_location:{pk}"
+            self.add_node(
+                node_id,
+                "inventory_location",
+                _safe_name("inventory_location", pk, row.get("description")),
+                "dbo.proc_invlocations",
+                code=_safe_code(row.get("code")),
+            )
+            if node_id not in self.nodes:
+                continue
+            inventory_pk = _safe_pk(row.get("inventory"))
+            if inventory_pk is not None:
+                inventory_id = self._ensure_ref(
+                    "inventory", inventory_pk
+                )
+                operation_edges.append(
+                    (
+                        inventory_id,
+                        node_id,
+                        "contains",
+                        "config_join",
+                        "hierarchy",
+                        False,
+                        False,
+                    )
+                )
+
+        dayprofile_counts = self._counts_by_pk(
+            self.inputs.dayprofilel, pk_key="dayprofile"
+        )
+        for row in self.inputs.dayprofiles:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "dayprofile", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"dayprofile:{pk}",
+                "dayprofile",
+                _safe_name("dayprofile", pk, row.get("name")),
+                "dbo.proc_dayprofiles",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+                attributes={"line_count": dayprofile_counts.get(pk, 0)},
+            )
+
+        for row in self.inputs.materialtypes:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "materialtype", "id")
+            if pk is None:
+                continue
+            self.add_node(
+                f"material_type:{pk}",
+                "material_type",
+                _safe_name("material_type", pk, row.get("name")),
+                "dbo.proc_materialtypes",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+            )
+
+        for row in self.inputs.boms:
+            if not isinstance(row, Mapping):
+                continue
+            pk = _row_pk(row, "bom", "id")
+            if pk is None:
+                continue
+            node_id = f"bom:{pk}"
+            self.add_node(
+                node_id,
+                "bom",
+                _safe_name("bom", pk, row.get("name")),
+                "dbo.proc_boms",
+                code=_safe_code(row.get("code")),
+                active=_truthy_bool(row.get("active"), default=True),
+                attributes={
+                    "ispack": _truthy_bool(row.get("ispack"), default=False)
+                },
+            )
+            if node_id not in self.nodes:
+                continue
+            prunit_pk = _safe_pk(row.get("prunit"))
+            if prunit_pk is not None:
+                prunit_id = self._ensure_ref("prunit", prunit_pk)
+                operation_edges.append(
+                    (
+                        node_id,
+                        prunit_id,
+                        "configured_for_prunit",
+                        "config_join",
+                        "reference",
+                        False,
+                        False,
+                    )
+                )
+
+        for (
+            src_id,
+            dst_id,
+            rel_type,
+            confidence,
+            edge_class,
+            impact_reverse,
+            impact_forward,
+        ) in operation_edges:
+            self.add_edge(
+                src_id,
+                dst_id,
+                rel_type,
+                confidence,
+                edge_class,
+                impact_reverse=impact_reverse,
+                impact_forward=impact_forward,
+            )
+
+    def apply_incident_hints(self) -> None:
+        """Attach deterministic advisory S9 incident hints to graph nodes."""
+        for node_id, node in list(self.nodes.items()):
+            hint: dict[str, str] | None = None
+            if node_id == "table:dbo.proc_packs" or node.kind == "import_handler":
+                hint = {
+                    "component": "sap_packing",
+                    "operation": "send_pack",
+                }
+            elif node.kind in {"script", "unitop"}:
+                text = f"{node.name or ''} {node.code or ''}".lower()
+                if any(
+                    token in text for token in ("packing", "wsmessage", "sap")
+                ):
+                    hint = {
+                        "component": "sap_packing",
+                        "operation": "send_pack",
+                    }
+            elif node.kind == "device":
+                text = f"{node.name or ''} {node.code or ''}".lower()
+                is_scale = any(
+                    token in text
+                    for token in ("m2200", "balanza", "scale")
+                )
+                is_printer = any(
+                    token in text
+                    for token in (
+                        "printer",
+                        "impresora",
+                        "zebra",
+                        "sato",
+                        "print",
+                    )
+                )
+                if is_scale or not is_printer:
+                    hint = {
+                        "component": "scale_terminal",
+                        "operation": "record_unit",
+                    }
+            elif node.kind == "sysprogram":
+                attributes = node.attributes or {}
+                if _safe_int(attributes.get("programtype")) == 2:
+                    hint = {
+                        "component": "scale_terminal",
+                        "operation": "record_unit",
+                    }
+            elif node.kind in {"grader", "grader_system"}:
+                hint = {"component": "grader", "operation": "grade_piece"}
+            elif node.kind == "layout":
+                hint = {
+                    "component": "label_printer",
+                    "operation": "print_label",
+                }
+            if hint is not None:
+                self._merge_attributes(node_id, {"incident_hints": hint})
 
     def create_scripts(self) -> None:
         for row in self.inputs.scripts:
@@ -2088,7 +3443,9 @@ class _GraphAssembler:
                 {"orphan_unitopsets": sorted(orphan_sets, key=str)},
             )
 
-    def finalize(self, built_at: str) -> tuple[
+    def finalize(
+        self, built_at: str, pillars: Sequence[str] = ("core",)
+    ) -> tuple[
         GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]
     ]:
         sorted_nodes = tuple(
@@ -2126,8 +3483,9 @@ class _GraphAssembler:
                 ),
             )
         )
+        normalized_pillars = tuple(pillars)
         payload = {
-            "pillars": list(VALID_PILLARS),
+            "pillars": list(normalized_pillars),
             "nodes": [
                 [
                     node.node_id,
@@ -2163,28 +3521,103 @@ class _GraphAssembler:
             sorted_edges,
             built_at=built_at,
             source_hash=source_hash,
-            pillars=VALID_PILLARS,
+            pillars=normalized_pillars,
             demo=False,
         )
         return snapshot, sorted_nodes, sorted_edges
 
 
+_PILLAR_INPUT_FIELDS = {
+    "layouts": (
+        "layouts",
+        "mediatypes",
+        "labelmacros",
+        "labelmacrol",
+        "gs1macros",
+        "gs1macrol",
+        "printerstatus",
+    ),
+    "integrations": (
+        "extsystems",
+        "importprocesses",
+        "importhandlers",
+        "importprocessd",
+        "syncprofiles",
+        "syncdatapoints",
+        "servicerepository",
+    ),
+    "operations": (
+        "grader_systems",
+        "graders",
+        "grader_programs",
+        "grader_programl",
+        "grader_gates",
+        "grader_gateseq",
+        "grader_grades",
+        "grader_algorithms",
+        "grader_algorithm_links",
+        "productlists",
+        "yieldpointp",
+        "inventories",
+        "invlocations",
+        "dayprofiles",
+        "dayprofilel",
+        "materialtypes",
+        "boms",
+    ),
+}
+
+
+def _detect_pillars(inputs: CoreGraphInputs) -> tuple[str, ...]:
+    selected = ["core"]
+    for pillar in ("layouts", "integrations", "operations"):
+        if any(
+            getattr(inputs, name) for name in _PILLAR_INPUT_FIELDS[pillar]
+        ):
+            selected.append(pillar)
+    return tuple(selected)
+
+
 def build_core_graph(
-    inputs: CoreGraphInputs, *, built_at: str
+    inputs: CoreGraphInputs,
+    *,
+    built_at: str,
+    pillars: str | Sequence[str] | None = None,
 ) -> tuple[GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]]:
-    """Build the deterministic core graph without any I/O."""
+    """Build the deterministic graph for the selected pillars without I/O."""
     if not isinstance(inputs, CoreGraphInputs):
         raise KnowledgeGraphValidationError(
             "inputs must be CoreGraphInputs"
         )
+    selected = (
+        _detect_pillars(inputs) if pillars is None else parse_pillars(pillars)
+    )
     assembler = _GraphAssembler(inputs)
-    assembler.create_tables()
-    assembler.create_columns()
-    assembler.create_scripts()
-    assembler.create_ui()
-    assembler.create_topology_and_services()
-    assembler.create_unitops()
-    return assembler.finalize(built_at)
+    if "core" in selected:
+        assembler.create_tables()
+        assembler.create_columns()
+        assembler.create_scripts()
+        assembler.create_ui()
+        assembler.create_topology_and_services()
+        assembler.create_unitops()
+    if "layouts" in selected:
+        assembler.create_layouts()
+    if "integrations" in selected:
+        assembler.create_integrations()
+    if "operations" in selected:
+        assembler.create_operations()
+    assembler.apply_incident_hints()
+    return assembler.finalize(built_at, selected)
+
+
+def build_graph(
+    inputs: CoreGraphInputs,
+    *,
+    built_at: str,
+    pillars: str | Sequence[str] | None = None,
+) -> tuple[GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]]:
+    """Compatibility alias for the multi-pillar deterministic graph builder."""
+    return build_core_graph(inputs, built_at=built_at, pillars=pillars)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2206,12 +3639,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    pillars = [
-        part.strip()
-        for part in str(args.pillars).split(",")
-        if part.strip()
-    ]
-    if not pillars or any(pillar not in VALID_PILLARS for pillar in pillars):
+    try:
+        requested_pillars = parse_pillars(str(args.pillars))
+    except KnowledgeGraphValidationError:
         print("Unsupported pillars requested.", file=sys.stderr)
         return 2
     raw_out_dir = args.out_dir or os.environ.get(GRAPH_OUT_DIR_ENV)
@@ -2231,13 +3661,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         from . import kg_sql_loader
 
-        inputs = kg_sql_loader.load_core_graph_inputs_from_env()
+        if requested_pillars == ("core",):
+            inputs = kg_sql_loader.load_core_graph_inputs_from_env()
+        else:
+            inputs = kg_sql_loader.load_graph_inputs_from_env(
+                pillars=requested_pillars
+            )
         built_at = (
             datetime.now(timezone.utc)
             .replace(microsecond=0)
             .isoformat()
         )
-        snapshot, nodes, edges = build_core_graph(inputs, built_at=built_at)
+        snapshot, nodes, edges = build_core_graph(
+            inputs, built_at=built_at, pillars=requested_pillars
+        )
         kg_sqlite.publish_generation(out_dir, snapshot, nodes, edges)
     except Exception as exc:
         print(
