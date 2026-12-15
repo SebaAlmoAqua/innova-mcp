@@ -32,6 +32,7 @@ from .incidents import (
     ScaleEvent,
     SourceUnavailable,
 )
+from .scale_context_sql import read_scale_context, validate_scale_context
 from .plant_lookups import (
     MAX_LINES_PER_ORDER,
     LotLookupRequest,
@@ -213,6 +214,10 @@ class ScaleLogsDisabled(CatalogUnavailable, SourceUnavailable):
 
 class DevicesDisabled(CatalogUnavailable, DeviceSourceUnavailable):
     """Raised when historical device inventory reads were not opted in."""
+
+
+class ScaleContextDisabled(CatalogUnavailable, SourceUnavailable):
+    """Raised when historical scale context reads were not opted in."""
 
 
 class OrderLineLimitError(RuntimeError):
@@ -1037,6 +1042,26 @@ class SqlCatalog:
             return tuple(events)
 
         return self._read(action)
+
+    def scale_context(
+        self, event_id: int, lookback_hours: int
+    ) -> dict[str, Any] | None:
+        """Read bounded historical context for one scale script error."""
+        event_id, lookback_hours = validate_scale_context(
+            event_id, lookback_hours
+        )
+        if not (
+            self.scale_events_available() and self.device_status_available()
+        ):
+            raise ScaleContextDisabled(
+                "Scale context is disabled; set INNOVA_SCALE_LOGS=1 and "
+                "INNOVA_DEVICES=1 to enable the bounded historical read."
+            )
+        return self._read(
+            lambda cursor: read_scale_context(
+                cursor, event_id, lookback_hours
+            )
+        )
 
     def execute_readonly(
         self,
