@@ -1,6 +1,6 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Twenty-six tools, no arbitrary SQL: paged menu, menu search, form/report field
+Twenty-eight tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
@@ -42,6 +42,7 @@ from . import (
     kg_query,
     kg_sqlite,
     kg_traversal,
+    observability,
     plant_lookups,
     pivot_diagnostics,
     report_engine,
@@ -149,6 +150,23 @@ INSTRUCTIONS = (
     "returned; only allowlisted structured fields, safe identifiers and "
     "remediation hints are exposed. In --demo both tools return deterministic "
     "synthetic data marked demo=true. "
+    "integration_errors classifies bounded integration log evidence from "
+    "dbo.itgr_wsstaging, dbo.itgr_importlogs and dbo.itgr_exportlogs in a "
+    "plant-local half-open window (at most 6 hours, max_rows 1-100) using "
+    "O(log N) clustered primary-key id bounds; historical reads require "
+    "INNOVA_INTEGRATION_LOGS opt-in and otherwise return source_unavailable "
+    "with demo=false without demo fallback. Raw error text, response payloads, "
+    "query parameters, URLs, IPs and hostnames are never selected or returned; "
+    "only allowlisted structured fields, safe identifiers and remediation "
+    "hints are exposed. device_alarm_errors classifies bounded alarm and "
+    "device log evidence from dbo.base_alarmevents and dbo.base_devicelog "
+    "(including flapping alarm rollups) in a bounded half-open window; "
+    "historical reads require INNOVA_ALARM_LOGS opt-in and otherwise return "
+    "source_unavailable with demo=false without demo fallback. Raw state "
+    "descriptions, parameter values, device log info and addresses are never "
+    "selected or returned, and no result proves live connectivity or root "
+    "cause. In --demo both tools return deterministic synthetic data marked "
+    "demo=true. "
     "incident_memory_search reads local append-only SQLite incident precedent "
     "from the path in INNOVA_INCIDENT_MEMORY_DB; outside --demo an unset or "
     "invalid path returns source_unavailable with demo=false and never falls "
@@ -363,11 +381,28 @@ class _Unconfigured:
     ) -> tuple[list[pivot_diagnostics.SystemLogRecord], bool]:
         raise CatalogUnavailable(self._detail)
 
+    def integration_logs_available(self) -> bool:
+        return False
+
+    def integration_errors(
+        self, request: observability.IntegrationErrorsRequest
+    ) -> dict[str, Any]:
+        raise CatalogUnavailable(self._detail)
+
+    def alarm_logs_available(self) -> bool:
+        return False
+
+    def device_alarm_errors(
+        self, request: observability.DeviceAlarmErrorsRequest
+    ) -> dict[str, Any]:
+        raise CatalogUnavailable(self._detail)
+
 
 def build_server(source: Source) -> MCPServer:
     server = MCPServer(
         name="innova-reader", version=__version__, instructions=INSTRUCTIONS
     )
+    observability_catalog = source
 
     def safe(action: Callable[[], dict]) -> dict:
         try:
@@ -1335,6 +1370,213 @@ def build_server(source: Source) -> MCPServer:
                 )
             result = pivot_diagnostics.classify_system_log_errors(
                 records, request, truncated=truncated
+            )
+        except TimeoutError:
+            return failure("source_timeout", demo)
+        except Exception:
+            return failure("source_error", demo)
+        result["demo"] = demo
+        return result
+
+    @server.tool(
+        description=(
+            "Classify bounded Innova integration log evidence from "
+            "dbo.itgr_wsstaging, dbo.itgr_importlogs and dbo.itgr_exportlogs "
+            "in a plant-local half-open ISO-8601 window with explicit -03:00 "
+            "offset (start < end, at most 6 hours). source is one of all, "
+            "ws_staging, import_logs or export_logs; only_failures defaults to "
+            "true; optional export_type and handler_id are positive SQL "
+            "integers; max_rows is 1-100, default 50. Returns allowlisted "
+            "structured summaries, safe classified events and remediation "
+            "hints; raw error text, response payloads, query parameters, "
+            "URLs, IPs and hostnames are never selected or returned. "
+            "Historical reads use O(log N) clustered-PK id bounds and require "
+            "INNOVA_INTEGRATION_LOGS opt-in; otherwise they return "
+            "source_unavailable with demo=false without demo fallback."
+        )
+    )
+    def integration_errors(
+        start: str,
+        end: str,
+        source: str = "all",
+        only_failures: _ToolBool = True,
+        export_type: _ToolInt | None = None,
+        handler_id: _ToolInt | None = None,
+        max_rows: _ToolInt = observability.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        try:
+            request = observability.parse_integration_errors_request(
+                start=start,
+                end=end,
+                source=source,
+                only_failures=only_failures,
+                export_type=export_type,
+                handler_id=handler_id,
+                max_rows=max_rows,
+            )
+        except observability.ObservabilityQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        demo = bool(getattr(observability_catalog, "is_demo", False))
+
+        def failure(status: str, demo_value: bool) -> dict:
+            return {
+                "status": status,
+                "demo": demo_value,
+                "start": request.start.isoformat(),
+                "end": request.end.isoformat(),
+                "source": request.source,
+                "only_failures": request.only_failures,
+                "export_type": request.export_type,
+                "handler_id": request.handler_id,
+                "max_rows": request.max_rows,
+                "half_open": True,
+                "ws_staging_summary": [],
+                "ws_events": [],
+                "import_events": [],
+                "export_events": [],
+                "import_summary_by_error_code": {},
+                "import_summary_by_handler": {},
+                "export_summary_by_error_code": {},
+                "totals": {
+                    "ws_summary_rows": 0,
+                    "ws_events": 0,
+                    "import_events": 0,
+                    "export_events": 0,
+                    "events": 0,
+                },
+                "truncated": False,
+                "warning": observability.INTEGRATION_LOG_WARNING,
+            }
+
+        reader = getattr(observability_catalog, "integration_errors", None)
+        if not callable(reader):
+            return failure("source_unavailable", False)
+        if not demo:
+            availability = getattr(
+                observability_catalog,
+                "integration_logs_available",
+                None,
+            )
+            if not callable(availability):
+                return failure("source_unavailable", False)
+            try:
+                allowed = bool(availability())
+            except Exception:
+                return failure("source_unavailable", False)
+            if not allowed:
+                return failure("source_unavailable", False)
+        try:
+            payload = reader(request)
+            if not isinstance(payload, Mapping):
+                return failure("source_error", demo)
+            result = observability.analyze_integration_errors(
+                ws_summary=payload.get("ws_summary") or (),
+                ws_records=payload.get("ws_records") or (),
+                import_records=payload.get("import_records") or (),
+                export_records=payload.get("export_records") or (),
+                request=request,
+                truncated=bool(payload.get("truncated", False)),
+            )
+        except TimeoutError:
+            return failure("source_timeout", demo)
+        except Exception:
+            return failure("source_error", demo)
+        result["demo"] = demo
+        return result
+
+    @server.tool(
+        description=(
+            "Classify bounded Innova device and alarm log evidence from "
+            "dbo.base_alarmevents and dbo.base_devicelog in a plant-local "
+            "half-open ISO-8601 window with explicit -03:00 offset (start < "
+            "end, at most 6 hours). source is one of all, alarms or "
+            "device_log; only_active_alarms defaults to false; optional "
+            "device_id and alarm_id are positive SQL integers; max_rows is "
+            "1-100, default 50. Returns allowlisted alarm rollups with "
+            "flapping detection, allowlisted state categories, device "
+            "rollups and bounded events; raw state descriptions, parameter "
+            "values, device log info, addresses, IPs and hostnames are never "
+            "selected or returned, and no result proves live connectivity or "
+            "root cause. Historical reads use O(log N) clustered-PK id bounds "
+            "and require INNOVA_ALARM_LOGS opt-in; otherwise they return "
+            "source_unavailable with demo=false without demo fallback."
+        )
+    )
+    def device_alarm_errors(
+        start: str,
+        end: str,
+        source: str = "all",
+        only_active_alarms: _ToolBool = False,
+        device_id: _ToolInt | None = None,
+        alarm_id: _ToolInt | None = None,
+        max_rows: _ToolInt = observability.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        try:
+            request = observability.parse_device_alarm_errors_request(
+                start=start,
+                end=end,
+                source=source,
+                only_active_alarms=only_active_alarms,
+                device_id=device_id,
+                alarm_id=alarm_id,
+                max_rows=max_rows,
+            )
+        except observability.ObservabilityQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        demo = bool(getattr(observability_catalog, "is_demo", False))
+
+        def failure(status: str, demo_value: bool) -> dict:
+            return {
+                "status": status,
+                "demo": demo_value,
+                "start": request.start.isoformat(),
+                "end": request.end.isoformat(),
+                "source": request.source,
+                "only_active_alarms": request.only_active_alarms,
+                "device_id": request.device_id,
+                "alarm_id": request.alarm_id,
+                "max_rows": request.max_rows,
+                "half_open": True,
+                "alarm_rollups": [],
+                "alarm_events": [],
+                "device_rollups": [],
+                "device_events": [],
+                "totals": {
+                    "alarms": 0,
+                    "alarm_events": 0,
+                    "devices": 0,
+                    "device_events": 0,
+                },
+                "truncated": False,
+                "warning": observability.ALARM_LOG_WARNING,
+            }
+
+        reader = getattr(observability_catalog, "device_alarm_errors", None)
+        if not callable(reader):
+            return failure("source_unavailable", False)
+        if not demo:
+            availability = getattr(
+                observability_catalog, "alarm_logs_available", None
+            )
+            if not callable(availability):
+                return failure("source_unavailable", False)
+            try:
+                allowed = bool(availability())
+            except Exception:
+                return failure("source_unavailable", False)
+            if not allowed:
+                return failure("source_unavailable", False)
+        try:
+            payload = reader(request)
+            if not isinstance(payload, Mapping):
+                return failure("source_error", demo)
+            result = observability.analyze_device_alarm_errors(
+                alarm_records=payload.get("alarm_records") or (),
+                device_records=payload.get("device_records") or (),
+                request=request,
+                truncated=bool(payload.get("truncated", False)),
             )
         except TimeoutError:
             return failure("source_timeout", demo)

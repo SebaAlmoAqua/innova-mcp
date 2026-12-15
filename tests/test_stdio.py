@@ -416,6 +416,55 @@ REPORT_SCRIPT_ERRORS_UNAVAILABLE = {
         },
     },
 }
+INTEGRATION_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 44,
+    "method": "tools/call",
+    "params": {
+        "name": "integration_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+INTEGRATION_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 45,
+    "method": "tools/call",
+    "params": {
+        "name": "integration_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+DEVICE_ALARM_ERRORS_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 46,
+    "method": "tools/call",
+    "params": {
+        "name": "device_alarm_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+        },
+    },
+}
+DEVICE_ALARM_ERRORS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 47,
+    "method": "tools/call",
+    "params": {
+        "name": "device_alarm_errors",
+        "arguments": {
+            "start": "2026-12-15T10:30:00-03:00",
+            "end": "2026-12-15T10:50:00-03:00",
+            "only_active_alarms": "yes",
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -515,6 +564,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_SAP_PACKING", None)
     env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
     env.pop("INNOVA_SYSTEM_LOGS", None)
+    env.pop("INNOVA_INTEGRATION_LOGS", None)
+    env.pop("INNOVA_ALARM_LOGS", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
     graph_database = tmp_path / "demo-graph.sqlite"
@@ -558,6 +609,8 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "sap_packing_incidents",
             "report_pivot_inspect",
             "innova_log_errors",
+            "integration_errors",
+            "device_alarm_errors",
             "incident_memory_search",
             "incident_memory_record",
             "innova_graph_status",
@@ -870,6 +923,70 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         )
         assert invalid_report["error"] == "invalid_datetime"
         assert set(invalid_report) == {"error", "detail"}
+
+        _send(process, INTEGRATION_ERRORS_DEMO)
+        integration = json.loads(
+            _reply(process, 44)["result"]["content"][0]["text"]
+        )
+        assert integration["status"] == "ok"
+        assert integration["demo"] is True
+        assert integration["truncated"] is False
+        assert integration["ws_staging_summary"]
+        assert any(
+            event["error_code"] == "ws_http_server_error"
+            for event in integration["ws_events"]
+        )
+        assert {
+            event["error_code"] for event in integration["import_events"]
+        } == {"sap_program_or_inconsistency", "missing_required_element"}
+        assert any(
+            event.get("missing_element") == "pkweight"
+            for event in integration["import_events"]
+        )
+        assert {
+            event["error_code"] for event in integration["export_events"]
+        } == {"ws_export_handler_failed"}
+        assert "integration log evidence" in integration["warning"]
+        assert "SENTINEL" not in json.dumps(integration)
+        assert "http://sentinel.example" not in json.dumps(integration)
+        assert "Error de programa o inconsistencia" not in json.dumps(
+            integration
+        )
+
+        _send(process, INTEGRATION_ERRORS_INVALID)
+        invalid_integration = json.loads(
+            _reply(process, 45)["result"]["content"][0]["text"]
+        )
+        assert invalid_integration["error"] == "invalid_datetime"
+        assert set(invalid_integration) == {"error", "detail"}
+
+        _send(process, DEVICE_ALARM_ERRORS_DEMO)
+        alarms = json.loads(
+            _reply(process, 46)["result"]["content"][0]["text"]
+        )
+        assert alarms["status"] == "ok"
+        assert alarms["demo"] is True
+        assert alarms["truncated"] is False
+        assert alarms["alarm_rollups"][0]["flapping_detected"] is True
+        assert alarms["alarm_rollups"][0]["alarm_on_count"] >= 3
+        assert alarms["alarm_rollups"][0]["alarm_clear_count"] >= 3
+        assert "offline" in alarms["alarm_rollups"][0]["state_categories"]
+        assert (
+            "not_responding"
+            in alarms["alarm_rollups"][0]["state_categories"]
+        )
+        assert alarms["device_rollups"]
+        assert alarms["device_events"]
+        assert "alarm log evidence" in alarms["warning"]
+        assert "SENTINEL" not in json.dumps(alarms)
+        assert "printer not responding." not in json.dumps(alarms)
+
+        _send(process, DEVICE_ALARM_ERRORS_INVALID)
+        invalid_alarms = json.loads(
+            _reply(process, 47)["result"]["content"][0]["text"]
+        )
+        assert invalid_alarms["error"] == "invalid_only_active_alarms"
+        assert set(invalid_alarms) == {"error", "detail"}
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -884,6 +1001,8 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_SAP_PACKING", None)
     env.pop("INNOVA_REPORT_REVEAL_SOURCE", None)
     env.pop("INNOVA_SYSTEM_LOGS", None)
+    env.pop("INNOVA_INTEGRATION_LOGS", None)
+    env.pop("INNOVA_ALARM_LOGS", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
     env.pop("INNOVA_GRAPH_DB", None)
@@ -1034,6 +1153,34 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert script_errors["truncated"] is False
         assert "SENTINEL" not in json.dumps(script_errors)
         assert "HOST01" not in json.dumps(script_errors)
+
+        _send(process, INTEGRATION_ERRORS_DEMO)
+        integration = json.loads(
+            _reply(process, 44)["result"]["content"][0]["text"]
+        )
+        assert integration["status"] == "source_unavailable"
+        assert integration["demo"] is False
+        assert integration["ws_staging_summary"] == []
+        assert integration["ws_events"] == []
+        assert integration["import_events"] == []
+        assert integration["export_events"] == []
+        assert integration["truncated"] is False
+        assert "SENTINEL" not in json.dumps(integration)
+        assert "integration log evidence" in integration["warning"]
+
+        _send(process, DEVICE_ALARM_ERRORS_DEMO)
+        alarms = json.loads(
+            _reply(process, 46)["result"]["content"][0]["text"]
+        )
+        assert alarms["status"] == "source_unavailable"
+        assert alarms["demo"] is False
+        assert alarms["alarm_rollups"] == []
+        assert alarms["alarm_events"] == []
+        assert alarms["device_rollups"] == []
+        assert alarms["device_events"] == []
+        assert alarms["truncated"] is False
+        assert "SENTINEL" not in json.dumps(alarms)
+        assert "alarm log evidence" in alarms["warning"]
 
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []
