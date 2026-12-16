@@ -655,6 +655,40 @@ literal FTS5 tokens with automatic escaped `LIKE` fallback, exact
 The graph remains a derived historical structural index that may be stale and
 never proves live runtime state or root cause.
 
+### Static WinForms bindings (KG-5)
+
+The optional `--winforms-gac-version <version>` builder flag (still gated by
+`INNOVA_GRAPH_BUILD=1`) enriches non-SQL forms with deterministic static
+controller-to-table bindings extracted from trusted local Windows GAC assembly
+metadata. Discovery reads only explicit GAC roots with explicit version
+selection, hashes assembly bytes with SHA-256 and never executes CLR code or
+Innova binaries, never loads assemblies and never reads `mps.config`. PE/CLI
+metadata and IL decoding run in pure Python over bounded bytes, and WinForms
+metadata is discovery and impact integration only; it never authorizes SQL
+execution.
+
+Snapshots without WinForms metadata remain schema `1.0.0`; enriched snapshots
+emit schema `1.1.0`, add the `winforms` pillar and include normalized assembly
+identities in `source_hash` so digest drift changes the hash deterministically.
+Existing `1.0.0` and `1.1.0` snapshots stay readable through the same
+read-only transport, unknown versions fail closed with `schema_incompatible`,
+and `kg_nodes_fts` remains unpolluted because form binding attributes are stored
+only in `attributes_json`. SQL-bearing forms keep their `reads` edges and never
+receive duplicate WinForms edges. Bindings emit
+`primary_table`/`detail_table` (`dependency`, `static_parse`, bidirectional
+impact and path allowed) plus `info_join`/`one_to_one_join`/`lookup_table`
+(`reference`, `static_parse`, no impact or path traversal), each with its
+`wf:<digest>` evidence reference and only toward existing catalog table nodes.
+Pre-publication privacy suppression drops `dbo.base_employees` and
+`dbo.base_groupmembers` before edges are created.
+
+Hub gating uses `traversal_degree`, which excludes informational
+`lookup_table`, `info_join` and `one_to_one_join` edges, while payloads keep
+total `degree` for compatibility. Informational lookup edges therefore cannot
+promote heavily referenced tables to hubs or block blast-radius and
+shortest-path traversal; pure traversal and SQLite-backed traversal keep
+identical results.
+
 ## Operational plant lookups
 
 - `material_lookup(query?, code?, material?, active_only=true,

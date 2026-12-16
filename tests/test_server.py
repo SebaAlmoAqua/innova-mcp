@@ -3849,7 +3849,7 @@ def test_innova_graph_status_demo_is_deterministic_and_ignores_env(
         assert first["status"] == "ok"
         assert first["demo"] is True
         assert first["snapshot_id"] == 1
-        assert first["schema_version"] == kg_model.SCHEMA_VERSION
+        assert first["schema_version"] == kg_model.ENRICHED_SCHEMA_VERSION
         assert first["node_count"] == snapshot.node_count
         assert first["edge_count"] == snapshot.edge_count
         assert first["counts_by_kind"] == snapshot.counts_by_kind

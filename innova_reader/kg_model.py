@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
+ENRICHED_SCHEMA_VERSION = "1.1.0"
+READABLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, ENRICHED_SCHEMA_VERSION})
 BUILDER_VERSION = "0.1.0"
 GRAPH_DB_ENV = "INNOVA_GRAPH_DB"
 GRAPH_WARNING = (
@@ -95,6 +97,9 @@ NODE_TIERS = ("core", "layout", "column")
 EDGE_CONFIDENCES = ("explicit_fk", "config_join", "static_parse")
 EDGE_CLASSES = ("hierarchy", "membership", "dependency", "reference", "data_flow")
 HUB_KINDS = frozenset({"department", "application", "assembly"})
+NON_TRAVERSABLE_HUB_REL_TYPES = frozenset(
+    {"lookup_table", "info_join", "one_to_one_join"}
+)
 DEFAULT_HUB_DEGREE_THRESHOLD = 50
 SCRIPT_KINDS = ("ironpython_unitop", "label_expression", "xslt", "other")
 
@@ -103,6 +108,9 @@ _EVIDENCE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _ATTR_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _QUALITY_IDENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+_DOTNET_VERSION_RE = re.compile(
+    r"([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})"
+)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CODE_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
@@ -273,8 +281,19 @@ def _validate_primitive(field: str, value: object, *, allow_none: bool) -> Any:
     raise KnowledgeGraphValidationError(f"{field} has an unsupported value type")
 
 
+def _is_dotnet_version(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = _DOTNET_VERSION_RE.fullmatch(value)
+    if match is None:
+        return False
+    return all(0 <= int(part) <= 65535 for part in match.groups())
+
+
 def validate_attributes(
     attributes: Mapping[str, Any] | None,
+    *,
+    node_kind: str | None = None,
 ) -> dict[str, Any]:
     if attributes is None:
         validated: dict[str, Any] = {}
@@ -309,6 +328,12 @@ def validate_attributes(
                 if not isinstance(value, str) or value not in SCRIPT_KINDS:
                     raise KnowledgeGraphValidationError(
                         "script_kind is not an allowed script kind"
+                    )
+                validated[key] = value
+            elif key == "assembly_version":
+                if node_kind != "form" or not _is_dotnet_version(value):
+                    raise KnowledgeGraphValidationError(
+                        "assembly_version must be a four-part .NET version on form nodes"
                     )
                 validated[key] = value
             elif isinstance(value, list):
@@ -414,7 +439,9 @@ class GraphNode:
         if not isinstance(self.tier, str) or self.tier not in NODE_TIERS:
             raise KnowledgeGraphValidationError("tier is not an allowed node tier")
         active = _require_bool("active", self.active)
-        validated_attributes = validate_attributes(self.attributes)
+        validated_attributes = validate_attributes(
+            self.attributes, node_kind=self.kind
+        )
         attributes_json = canonical_json(validated_attributes)
         if self.search_text is None:
             search_text = normalize_search_text(
@@ -678,6 +705,9 @@ class CoreGraphInputs:
     dayprofilel: Sequence[Mapping[str, Any]] = ()
     materialtypes: Sequence[Mapping[str, Any]] = ()
     boms: Sequence[Mapping[str, Any]] = ()
+    # KG-5: optional static WinForms resolution metadata.
+    winforms_resolutions: Sequence[Any] = ()
+    winforms_assemblies: Sequence[Any] = ()
 
     def __post_init__(self) -> None:
         for field_info in fields(self):

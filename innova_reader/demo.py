@@ -11,6 +11,7 @@ no production data is embedded here.
 
 from __future__ import annotations
 
+import hashlib
 import html
 from dataclasses import replace
 from datetime import datetime
@@ -1369,7 +1370,20 @@ def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
 
 
 _DEMO_GRAPH_BUILT_AT = "2026-12-15T00:00:00+00:00"
-_DEMO_GRAPH_PILLARS = ("cosecha", "sap_packing", "scale", "integration")
+
+
+def _demo_wf_evidence_ref(role: str, table_id: str) -> str:
+    digest = hashlib.sha256(
+        f"demo|{role}|{table_id}".encode("ascii")
+    ).hexdigest()[:24]
+    return f"wf:{digest}"
+_DEMO_GRAPH_PILLARS = (
+    "cosecha",
+    "sap_packing",
+    "scale",
+    "integration",
+    "winforms",
+)
 
 
 def _build_demo_graph() -> tuple[
@@ -1418,6 +1432,44 @@ def _build_demo_graph() -> tuple[
             "table",
             "cosecha",
             "dbo.proc_lots",
+            "sys.tables",
+        ),
+        GraphNode(
+            "form:274",
+            "form",
+            "sap_packing",
+            "Órdenes de producción",
+            "dbo.base_guiitems",
+            code="TFrmProductionOrders",
+            attributes={
+                "binding_status": "resolved",
+                "binding_origin": "direct",
+                "primary_table": "dbo.proc_orders",
+                "detail_count": 1,
+                "lookup_count": 1,
+                "assembly_version": "5.9.4.0",
+                "binding_reasons": [],
+            },
+        ),
+        GraphNode(
+            "table:dbo.proc_orders",
+            "table",
+            "sap_packing",
+            "dbo.proc_orders",
+            "sys.tables",
+        ),
+        GraphNode(
+            "table:dbo.proc_orderl",
+            "table",
+            "sap_packing",
+            "dbo.proc_orderl",
+            "sys.tables",
+        ),
+        GraphNode(
+            "table:dbo.base_partners",
+            "table",
+            "sap_packing",
+            "dbo.base_partners",
             "sys.tables",
         ),
         GraphNode(
@@ -1537,6 +1589,35 @@ def _build_demo_graph() -> tuple[
             impact_reverse=True,
         ),
         GraphEdge(
+            "form:274",
+            "table:dbo.proc_orders",
+            "primary_table",
+            "static_parse",
+            "dependency",
+            _demo_wf_evidence_ref("primary", "dbo.proc_orders"),
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "form:274",
+            "table:dbo.proc_orderl",
+            "detail_table",
+            "static_parse",
+            "dependency",
+            _demo_wf_evidence_ref("detail", "dbo.proc_orderl"),
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "form:274",
+            "table:dbo.base_partners",
+            "lookup_table",
+            "static_parse",
+            "reference",
+            _demo_wf_evidence_ref("lookup", "dbo.base_partners"),
+            path_allowed=False,
+        ),
+        GraphEdge(
             "unitop:104",
             "script:21",
             "executes_script",
@@ -1633,6 +1714,7 @@ def _build_demo_graph() -> tuple[
         source_hash=source_hash,
         pillars=_DEMO_GRAPH_PILLARS,
         demo=True,
+        schema_version=kg_model.ENRICHED_SCHEMA_VERSION,
     )
     return snapshot, nodes, edges
 

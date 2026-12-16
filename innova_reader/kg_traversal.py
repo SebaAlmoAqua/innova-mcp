@@ -22,6 +22,7 @@ from .kg_model import (
     GraphEdge,
     GraphNode,
     HUB_KINDS,
+    NON_TRAVERSABLE_HUB_REL_TYPES,
     KnowledgeGraphValidationError,
     validate_node_id,
 )
@@ -202,12 +203,12 @@ def parse_impact_request(
 
 def is_hub_node(
     kind: str,
-    total_degree: int,
+    traversal_degree: int,
     *,
     degree_threshold: int = DEFAULT_HUB_DEGREE_THRESHOLD,
 ) -> bool:
-    """Return whether a node is a generic hub kind or very high degree."""
-    return kind in HUB_KINDS or total_degree >= degree_threshold
+    """Return whether a node is a hub kind or has high traversable degree."""
+    return kind in HUB_KINDS or traversal_degree >= degree_threshold
 
 
 def _as_bool(value: object) -> bool:
@@ -326,6 +327,7 @@ def _compute_neighbors_core(
     node_summaries: Mapping[str, dict[str, Any]],
     edge_views: Sequence[Mapping[str, Any]],
     total_degree: int,
+    traversal_degree: int | None = None,
 ) -> dict[str, Any]:
     focus = node_summaries.get(request.node_id)
     if focus is None:
@@ -383,10 +385,17 @@ def _compute_neighbors_core(
         for node_id in neighbor_ids
         if node_id in node_summaries
     ]
-    hub = is_hub_node(focus["kind"], total_degree)
+    if traversal_degree is None:
+        traversal_degree = total_degree
+    hub = is_hub_node(focus["kind"], traversal_degree)
     return {
         "status": "ok" if edges else "no_matching_evidence",
-        "node": {**focus, "degree": total_degree, "hub": hub},
+        "node": {
+            **focus,
+            "degree": total_degree,
+            "traversal_degree": traversal_degree,
+            "hub": hub,
+        },
         "edges": edges,
         "neighbors": neighbors,
         "total_edges": total_edges,
@@ -411,14 +420,24 @@ def compute_neighbors(
     if request.node_id not in node_summaries:
         return _compute_neighbors_core(request, node_summaries, (), 0)
     edge_views = [normalize_edge(edge) for edge in edges]
-    total_degree = sum(
-        1
+    incident = [
+        view
         for view in edge_views
         if view["src_id"] == request.node_id
         or view["dst_id"] == request.node_id
+    ]
+    total_degree = len(incident)
+    traversal_degree = sum(
+        1
+        for view in incident
+        if view["rel_type"] not in NON_TRAVERSABLE_HUB_REL_TYPES
     )
     return _compute_neighbors_core(
-        request, node_summaries, edge_views, total_degree
+        request,
+        node_summaries,
+        edge_views,
+        total_degree,
+        traversal_degree,
     )
 
 
@@ -490,6 +509,7 @@ def compute_impact_core(
     get_node: Callable[[str], dict[str, Any] | None],
     get_degree: Callable[[str], int],
     get_edges: Callable[[str], Sequence[Mapping[str, Any]]],
+    get_traversal_degree: Callable[[str], int] | None = None,
 ) -> dict[str, Any]:
     """Run bounded impact or shortest-path traversal through injected accessors.
 
@@ -525,6 +545,10 @@ def compute_impact_core(
     assert start_node is not None
     start_summary = dict(start_node)
     degree_cache: dict[str, int] = {}
+    traversal_degree_cache: dict[str, int] = {}
+    traversal_getter = (
+        get_traversal_degree if get_traversal_degree is not None else get_degree
+    )
     node_cache: dict[str, dict[str, Any] | None] = {
         request.node_id: start_summary
     }
@@ -541,6 +565,11 @@ def compute_impact_core(
         if node_id not in degree_cache:
             degree_cache[node_id] = get_degree(node_id)
         return degree_cache[node_id]
+
+    def cached_traversal_degree(node_id: str) -> int:
+        if node_id not in traversal_degree_cache:
+            traversal_degree_cache[node_id] = traversal_getter(node_id)
+        return traversal_degree_cache[node_id]
 
     if request.target_node_id is not None:
         target_summary = dict(target_node or {})
@@ -598,7 +627,7 @@ def compute_impact_core(
                     discovered.add(other_id)
                     continue
                 if not request.allow_hubs and is_hub_node(
-                    neighbor["kind"], cached_degree(other_id)
+                    neighbor["kind"], cached_traversal_degree(other_id)
                 ):
                     discovered.add(other_id)
                     hub_skipped.add(other_id)
@@ -684,7 +713,9 @@ def compute_impact_core(
                 continue
             discovered.add(other_id)
             new_depth = depth + 1
-            hub = is_hub_node(neighbor["kind"], cached_degree(other_id))
+            neighbor_degree = cached_degree(other_id)
+            neighbor_traversal_degree = cached_traversal_degree(other_id)
+            hub = is_hub_node(neighbor["kind"], neighbor_traversal_degree)
             hub_blocked = (
                 hub
                 and not request.allow_hubs
@@ -699,6 +730,8 @@ def compute_impact_core(
                 impacted_nodes.append(
                     {
                         **neighbor,
+                        "degree": neighbor_degree,
+                        "traversal_degree": neighbor_traversal_degree,
                         "depth": new_depth,
                         "hub": hub,
                         "via_rel_type": view["rel_type"],
@@ -748,6 +781,7 @@ def compute_impact(
     outgoing: dict[str, list[Mapping[str, Any]]] = {}
     incoming: dict[str, list[Mapping[str, Any]]] = {}
     degrees: dict[str, int] = {}
+    traversal_degrees: dict[str, int] = {}
     for view in edge_views:
         src_id = view["src_id"]
         dst_id = view["dst_id"]
@@ -756,6 +790,12 @@ def compute_impact(
         degrees[src_id] = degrees.get(src_id, 0) + 1
         if dst_id != src_id:
             degrees[dst_id] = degrees.get(dst_id, 0) + 1
+        if view["rel_type"] not in NON_TRAVERSABLE_HUB_REL_TYPES:
+            traversal_degrees[src_id] = traversal_degrees.get(src_id, 0) + 1
+            if dst_id != src_id:
+                traversal_degrees[dst_id] = (
+                    traversal_degrees.get(dst_id, 0) + 1
+                )
 
     def get_edges(node_id: str) -> Sequence[Mapping[str, Any]]:
         if request.direction == "forward":
@@ -767,4 +807,5 @@ def compute_impact(
         node_summaries.get,
         lambda node_id: degrees.get(node_id, 0),
         get_edges,
+        lambda node_id: traversal_degrees.get(node_id, 0),
     )
