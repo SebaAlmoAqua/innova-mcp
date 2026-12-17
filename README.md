@@ -22,6 +22,7 @@ flowchart TD
     B --> V["material_lookup: bounded materials and packaging"]
     B --> W["order_lookup: bounded orders and lines"]
     B --> X["lot_lookup: bounded lots"]
+    B --> BX["product_360: curated bounded product view"]
     B --> AC["scale_incident_search: bounded scale script-error evidence"]
     B --> AG["scale_incident_context: bounded single-event historical context"]
     B --> AE["device_inventory: bounded passive device configuration"]
@@ -50,6 +51,8 @@ flowchart TD
     V --> Y["Plant lookup validation: typed filters, LIKE escaping, bounded paging"]
     W --> Y
     X --> Y
+    BX --> BY["Product 360 domain: exact selector, independent sections, bounded byte budget"]
+    BY --> G
     AC --> AD["Scale incident domain: typed validation, half-open window, safe evidence"]
     F --> G{"Configured source"}
     N --> G
@@ -312,6 +315,12 @@ root, select the virtual environment's Python executable and pass
     to demo data. Raw state descriptions, parameter values, device log
     `info`, addresses, IPs and hostnames are never echoed, and no result
     proves live connectivity or root cause.
+29. Call `product_360` with `{"code":"SYN-RAW-001"}` or
+    `{"material_id":9001}` to build a curated bounded product view with
+    packaging lines, separate customer overrides, content specifications and
+    (when `include_layouts=true`) layout metadata summaries. Ambiguous codes
+    return candidate materials without child reads, and inactive materials
+    selected by `material_id` stay visible with `active: false`.
 
 ## Safety boundaries
 
@@ -570,7 +579,7 @@ traversal with shared validation) and `innova_reader/kg_sqlite.py` (immutable
 SQLite snapshot writes with `journal_mode=DELETE`, `synchronous=FULL`,
 integrity checks and zero-sidecar atomic publication plus a plain
 `current.json` manifest, and indexed read-only traversal queries).
-The server exposes 28 MCP tools total, including four Knowledge Graph tools:
+The server exposes 29 MCP tools total, including four Knowledge Graph tools:
 `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors` and
 `innova_graph_impact`. They open existing snapshots
 read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
@@ -723,6 +732,47 @@ fetched with `page_size + 1` rows to compute `has_more`. Responses include
 replica warning. Demo mode serves deterministic synthetic materials, packaging
 lines, orders, order lines (including a truncated 105-line synthetic order) and
 lots; no production rows are embedded.
+
+## Product 360
+
+`product_360(material_id?, code?, customer_id?, include_packaging=true,
+include_content_specs=true, include_layouts=false, max_children=50)` builds
+one curated read-only product view for exactly one selector: `material_id` or
+exact `code`. The bounded SQL adapter runs with a dedicated 3-second query
+timeout, `WITH (NOLOCK)` read-only queries and the shared bounded cursor
+primitive (`fetchmany(max_rows + 1)` only, `?` parameters, raw
+`cursor.description` verification, capped bytes and redacted errors).
+
+- Material resolution reads `dbo.proc_materials` joined to
+  `dbo.proc_materialtypes` and `dbo.proc_boms`. `material_id` never filters
+  `active = 1`, so an inactive historical material returns `status: "ok"` with
+  `active: false` instead of `not_found`.
+- An exact `code` resolves candidates across both `proc_materials`
+  (`code` or `extcode`) and `proc_materialc` (`custom_sapdescription1` or
+  `extcode`) in the same step. Candidates are deduplicated by material with
+  deterministic `matched_field` precedence `code > extcode >
+  custom_sapdescription1 > customer_extcode`. More than one distinct material,
+  or a truncated candidate read, returns `status: "ambiguous"` with bounded
+  candidates (`candidates_truncated: true` when the sentinel read exceeds the
+  candidate cap) and **zero child queries**.
+- Child sections are independent bounded reads and never multiply into a
+  cartesian product: `packaging` (`proc_packagingl`), `customer_overrides`
+  (`proc_materialc` joined only for `base_companies.code` and `name`),
+  `content_specs` (`proc_contentspecs`) and `layouts` (`proc_layouts`
+  metadata only: `layout`, `code`, `name`, `active`, `mediatype`). No query
+  selects `layoutdata`, `designerdata`, `xmldata`, `layoutfile` or company
+  contact/logo columns. A failing optional child section degrades to
+  `unavailable` without erasing the verified material root. Because
+  `content_specs` and `layouts` collect foreign keys from both the material
+  root and the returned `customer_overrides`, a truncated or unavailable
+  `customer_overrides` section marks those requested dependent sections
+  `truncated` with `upstream_truncated` or `upstream_unavailable`, preserving
+  verified items and emitting a warning that they reflect only the returned
+  subset of customer overrides.
+- Responses carry `query`, `material`, `candidates`, `sections`, `warnings`,
+  static `kg:` `graph_refs` and `incident_hints`. Demo mode serves deterministic
+  synthetic product fixtures, including an inactive material, an ambiguous
+  duplicate code and a SAP-code override match, marked `demo: true`.
 
 ## Scale incident search
 

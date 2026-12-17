@@ -1,6 +1,6 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Twenty-eight tools, no arbitrary SQL: paged menu, menu search, form/report field
+Twenty-nine tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
 opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
@@ -45,6 +45,7 @@ from . import (
     observability,
     plant_lookups,
     pivot_diagnostics,
+    product_360 as product_360_domain,
     report_engine,
     sap_packing,
     scale_correlation,
@@ -102,6 +103,11 @@ INSTRUCTIONS = (
     "Use material_lookup, order_lookup and lot_lookup for bounded, "
     "parameterized read-only plant lookups against the historical replica; "
     "verify live Innova before operational changes. "
+    "product_360 assembles one curated read-only product view for an exact "
+    "material_id or code from material master, BOM, packaging lines, separate "
+    "customer product parameters, content specifications and layout metadata "
+    "summaries only; ambiguous codes return candidates without child reads, "
+    "and layout metadata never includes XML or binary data. "
     "scale_incident_search finds bounded plant-local script-error evidence; "
     "historical reads require INNOVA_SCALE_LOGS opt-in and otherwise return "
     "source_unavailable instead of falling back to demo data. In --demo it "
@@ -284,6 +290,10 @@ class Source(Protocol):
         self, request: plant_lookups.LotLookupRequest
     ) -> tuple[list[plant_lookups.LotRecord], bool]: ...
 
+    def product_360(
+        self, request: product_360_domain.Product360Request
+    ) -> dict[str, Any]: ...
+
     def lots_by_ids(
         self, lot_ids: Sequence[int]
     ) -> list[plant_lookups.LotRecord]: ...
@@ -347,6 +357,11 @@ class _Unconfigured:
     def lot_lookup(
         self, request: plant_lookups.LotLookupRequest
     ) -> tuple[list[plant_lookups.LotRecord], bool]:
+        raise CatalogUnavailable(self._detail)
+
+    def product_360(
+        self, request: product_360_domain.Product360Request
+    ) -> dict[str, Any]:
         raise CatalogUnavailable(self._detail)
 
     def lots_by_ids(
@@ -761,6 +776,45 @@ def build_server(source: Source) -> MCPServer:
         def action() -> dict:
             records, has_more = source.lot_lookup(request)
             return plant_lookups.lots_view(records, request, has_more=has_more)
+
+        return safe(action)
+
+    @server.tool(
+        description=(
+            "Build a curated read-only Product 360 view for one material "
+            "selected by material_id or exact code: material master and BOM "
+            "header, bounded packaging lines, separate customer product "
+            "overrides (proc_materialc), content specifications "
+            "(proc_contentspecs) and label layout metadata summaries "
+            "(proc_layouts; metadata only, never XML or binary). Ambiguous "
+            "codes return candidates without reading children. Verify live "
+            "Innova before operational changes."
+        )
+    )
+    def product_360(
+        material_id: _ToolInt | None = None,
+        code: str | None = None,
+        customer_id: _ToolInt | None = None,
+        include_packaging: _ToolBool = True,
+        include_content_specs: _ToolBool = True,
+        include_layouts: _ToolBool = False,
+        max_children: _ToolInt = product_360_domain.DEFAULT_MAX_CHILDREN,
+    ) -> dict:
+        try:
+            request = product_360_domain.validate_product_360_request(
+                material_id=material_id,
+                code=code,
+                customer_id=customer_id,
+                include_packaging=include_packaging,
+                include_content_specs=include_content_specs,
+                include_layouts=include_layouts,
+                max_children=max_children,
+            )
+        except product_360_domain.Product360ValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        def action() -> dict:
+            return source.product_360(request)
 
         return safe(action)
 

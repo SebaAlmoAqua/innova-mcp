@@ -13,6 +13,7 @@ from innova_reader import (
     adapter,
     catalog,
     cosecha,
+    demo as demo_module,
     incident_memory,
     kg_model,
     kg_sqlite,
@@ -20,6 +21,7 @@ from innova_reader import (
     observability,
     plant_lookups,
     pivot_diagnostics,
+    product_360 as product_360_domain,
     sap_packing,
     scale_correlation,
     sql_catalog,
@@ -81,6 +83,7 @@ def test_lists_only_the_catalog_tools():
         "material_lookup",
         "order_lookup",
         "lot_lookup",
+        "product_360",
         "report_analyze",
         "lot_cross_report",
         "scale_incident_search",
@@ -310,6 +313,18 @@ def test_lists_only_the_catalog_tools():
         "page",
         "page_size",
     }
+    assert set(tools["product_360"].input_schema["properties"]) == {
+        "material_id",
+        "code",
+        "customer_id",
+        "include_packaging",
+        "include_content_specs",
+        "include_layouts",
+        "max_children",
+    }
+    assert (
+        set(tools["product_360"].input_schema.get("required", [])) == set()
+    )
     assert set(tools["report_analyze"].input_schema["properties"]) == {
         "guiitem",
         "guinode",
@@ -1316,6 +1331,171 @@ def test_plant_lookup_tools_pass_validated_requests_and_shape_views():
     assert lots["warning"] == plant_lookups.REPLICA_WARNING
 
 
+def test_product_360_tool_demo_sections_and_markers():
+    default = call("product_360", {"code": "SYN-RAW-001"})
+
+    assert default["status"] == "ok"
+    assert default["demo"] is True
+    assert default["material"]["material"] == 9001
+    assert default["material"]["active"] is True
+    assert default["sections"]["packaging"]["status"] == "available"
+    assert default["sections"]["packaging"]["returned_count"] == 2
+    overrides = default["sections"]["customer_overrides"]
+    assert overrides["status"] == "available"
+    assert any(
+        item["custom_sapdescription1"] == "1411173"
+        for item in overrides["items"]
+    )
+    specs = default["sections"]["content_specs"]
+    assert specs["status"] == "available"
+    assert specs["returned_count"] >= 1
+    assert default["sections"]["layouts"]["status"] == "not_requested"
+    assert "independent point-in-time" in " ".join(default["warnings"])
+
+    with_layouts = call(
+        "product_360",
+        {
+            "material_id": 9001,
+            "customer_id": 77,
+            "include_layouts": True,
+        },
+    )
+    assert with_layouts["status"] == "ok"
+    assert with_layouts["query"]["customer_id"] == 77
+    assert [
+        item["customer"] for item in with_layouts["sections"]["customer_overrides"]["items"]
+    ] == [77]
+    layouts = with_layouts["sections"]["layouts"]
+    assert layouts["status"] == "available"
+    assert layouts["items"]
+    assert all("layoutdata" not in item for item in layouts["items"])
+    assert any(
+        "item_layout" in (item["role"] or "")
+        for item in layouts["items"]
+    )
+    assert any(
+        "customer_item_layout" in (item["role"] or "")
+        for item in layouts["items"]
+    )
+
+    inactive = call("product_360", {"material_id": 9004})
+    assert inactive["status"] == "ok"
+    assert inactive["demo"] is True
+    assert inactive["material"]["active"] is False
+
+    ambiguous = call("product_360", {"code": "SYN-DUP-001"})
+    assert ambiguous["status"] == "ambiguous"
+    assert ambiguous["demo"] is True
+    assert [item["matched_field"] for item in ambiguous["candidates"]] == [
+        "code",
+        "extcode",
+    ]
+    assert all(
+        section["status"] == "not_requested"
+        for section in ambiguous["sections"].values()
+    )
+
+    sap_code = call("product_360", {"code": "1411173"})
+    assert sap_code["status"] == "ok"
+    assert sap_code["material"]["material"] == 9001
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"material_id": 9001, "code": "SYN-RAW-001"},
+        {"material_id": True},
+        {"material_id": 0},
+        {"code": ""},
+        {"customer_id": True},
+        {"include_packaging": 1},
+        {"include_content_specs": "yes"},
+        {"include_layouts": 1},
+        {"max_children": True},
+        {"max_children": 0},
+        {"max_children": 201},
+    ],
+)
+def test_product_360_tool_rejects_invalid_requests(arguments):
+    source = PlantCountingCatalog()
+
+    payload = counting_call(source, "product_360", arguments)
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+
+
+class ProductCountingCatalog(PlantCountingCatalog):
+    def product_360(self, request):
+        self.calls.append(("product_360", request))
+        return super().product_360(request)
+
+
+def test_product_360_tool_passes_validated_request_once():
+    source = ProductCountingCatalog()
+
+    payload = counting_call(
+        source,
+        "product_360",
+        {
+            "code": "  SYN-RAW-001  ",
+            "include_layouts": False,
+            "max_children": 5,
+        },
+    )
+
+    assert payload["status"] == "ok"
+    assert len(source.calls) == 1
+    name, request = source.calls[0]
+    assert name == "product_360"
+    assert request.code == "SYN-RAW-001"
+    assert request.include_layouts is False
+    assert request.max_children == 5
+
+
+def test_product_360_demo_root_material_never_embeds_packaging():
+    no_packaging = call(
+        "product_360", {"material_id": 9001, "include_packaging": False}
+    )
+    assert no_packaging["status"] == "ok"
+    assert no_packaging["material"]["packaging"] == []
+
+    limited = call("product_360", {"material_id": 9001, "max_children": 1})
+    assert limited["status"] == "ok"
+    assert limited["material"]["packaging"] == []
+
+
+def test_product_360_demo_cross_source_code_is_ambiguous(monkeypatch):
+    extra = demo_module.CustomerOverrideRecord(
+        record_id=99,
+        material=9001,
+        customer=77,
+        customer_code="CUST-77",
+        customer_name="Synthetic customer 77",
+        name="Synthetic collision",
+        active=True,
+        custom_sapdescription1="SYN-RAW-002",
+    )
+    monkeypatch.setattr(
+        demo_module,
+        "_DEMO_PRODUCT_360_OVERRIDES",
+        demo_module._DEMO_PRODUCT_360_OVERRIDES + (extra,),
+    )
+
+    ambiguous = call("product_360", {"code": "SYN-RAW-002"})
+
+    assert ambiguous["status"] == "ambiguous"
+    assert [item["material"] for item in ambiguous["candidates"]] == [
+        9001,
+        9002,
+    ]
+    assert [item["matched_field"] for item in ambiguous["candidates"]] == [
+        "custom_sapdescription1",
+        "code",
+    ]
+
+
 def test_unconfigured_source_exposes_plant_lookup_methods_as_catalog_unavailable():
     from innova_reader.server import _Unconfigured
 
@@ -1335,6 +1515,14 @@ def test_unconfigured_source_exposes_plant_lookup_methods_as_catalog_unavailable
         payload = counting_call(source, name, arguments)
         assert payload["error"] == "catalog_unavailable"
         assert "INNOVA_SERVER" in payload["detail"]
+
+    with pytest.raises(CatalogUnavailable):
+        source.product_360(
+            product_360_domain.validate_product_360_request(material_id=9001)
+        )
+    payload = counting_call(source, "product_360", {"material_id": 9001})
+    assert payload["error"] == "catalog_unavailable"
+    assert "INNOVA_SERVER" in payload["detail"]
 
 
 DEMO_REPORT_SQL = "SELECT COD_CLIENTE, NOMBRE FROM CLIENTES WHERE ACTIVO = 1"
