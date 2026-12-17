@@ -38,7 +38,7 @@ from .incidents import (
     ScaleEvent,
     SourceUnavailable,
 )
-from . import observability, pivot_diagnostics
+from . import observability, pivot_diagnostics, report_runner
 from .observability import (
     AlarmEventRecord,
     DeviceAlarmErrorsRequest,
@@ -174,6 +174,12 @@ _ORDER = " ORDER BY n.parent, n.sequence, n.guinode"
 _MENU = _SELECT + " WHERE n.gui = 1" + _ORDER
 _MENU_INDEX = _SELECT_INDEX + " WHERE n.gui = 1" + _ORDER
 _FORM = _SELECT + " WHERE n.guiitem = ? AND n.guiitem IS NOT NULL" + _ORDER
+MAX_REPORT_DEFINITION_NODES = 50
+_FORM_DEFINITION_BOUNDED = _FORM.replace(
+    "SELECT n.guinode",
+    f"SELECT TOP ({MAX_REPORT_DEFINITION_NODES + 1}) n.guinode",
+    1,
+)
 _XML_CHUNK_SIZE = 200
 _LOOKUP_CHUNK_SIZE = 200
 MAX_ORDER_LINE_ROWS = 2000
@@ -1333,6 +1339,23 @@ class SqlCatalog:
         if guiitem is None:
             return []
         return self._fetch(_FORM, (int(guiitem),))
+
+    def form_definition_bounded(self, guiitem: int) -> list[Node]:
+        """Fetch at most 50 shared form definition rows for one guiitem, failing on overflow."""
+        if isinstance(guiitem, bool) or not isinstance(guiitem, int) or guiitem < 1:
+            raise ValueError("guiitem must be a positive integer")
+
+        def action(cursor: Any) -> list[Node]:
+            cursor.execute(_FORM_DEFINITION_BOUNDED, [guiitem])
+            rows = cursor.fetchmany(MAX_REPORT_DEFINITION_NODES + 1)
+            if len(rows) > MAX_REPORT_DEFINITION_NODES:
+                raise report_runner.ReportRunnerError(
+                    "definition_drift",
+                    "report definition exceeded bounded node limit",
+                )
+            return [_node(row) for row in rows]
+
+        return self._read(action)
 
     def _metadata(
         self,
@@ -2761,6 +2784,48 @@ class SqlCatalog:
             "device_records": device_records,
             "truncated": truncated,
         }
+
+    def execute_approved_report(
+        self, prepared: report_runner.PreparedReportRun
+    ) -> BoundedQueryResult:
+        """Run one prepared approved report variant with strict containment."""
+        if not isinstance(prepared, report_runner.PreparedReportRun):
+            raise ValueError("prepared must be a PreparedReportRun")
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = prepared.spec.query_timeout_seconds
+            with connection:
+                cursor = connection.cursor()
+                return execute_bounded_cursor(
+                    cursor,
+                    prepared.sql,
+                    prepared.params,
+                    max_rows=prepared.request.max_rows,
+                    max_bytes=prepared.spec.max_payload_bytes,
+                    expected_columns=prepared.spec.approved_output_columns,
+                )
+        except BoundedSqlError as exc:
+            if exc.code == "schema_mismatch":
+                raise report_runner.ReportRunnerError(
+                    "schema_mismatch",
+                    "query columns do not match the approved report schema",
+                ) from None
+            raise CatalogUnavailable(
+                f"Innova report query failed ({exc.code})"
+            ) from None
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
 
     def execute_readonly(
         self,

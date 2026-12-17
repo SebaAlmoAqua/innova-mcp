@@ -101,6 +101,7 @@ def test_lists_only_the_catalog_tools():
         "innova_graph_search",
         "innova_graph_neighbors",
         "innova_graph_impact",
+        "report_run",
     }
     assert set(tools["report_pivot_inspect"].input_schema["properties"]) == {
         "guiitem",
@@ -335,6 +336,15 @@ def test_lists_only_the_catalog_tools():
         "lot",
         "max_rows",
     }
+    assert set(tools["report_run"].input_schema["properties"]) == {
+        "guiitem",
+        "variant_id",
+        "start",
+        "end",
+        "lot",
+        "max_rows",
+    }
+    assert set(tools["report_run"].input_schema["required"]) == {"guiitem"}
 
 
 def test_menu_list_tool_pages_the_demo_menu():

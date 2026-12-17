@@ -16,6 +16,7 @@ flowchart TD
     B --> L["cosecha_definition: verified item 285 metadata"]
     B --> M["cosecha_run: opt-in bounded historical SELECT"]
     B --> AA["lot_cross_report: opt-in lot-grain cross report"]
+    B --> BZ["report_run: opt-in guarded approved report execution"]
     B --> R["sql_tables: page table metadata"]
     B --> S["sql_columns: table column metadata"]
     B --> T["sql_count: approximate row count"]
@@ -45,6 +46,9 @@ flowchart TD
     M --> N
     AA --> N
     AA --> AB
+    BZ --> CA["Report runner policy: approved registry, four safety gates, schema and byte ceiling"]
+    CA --> N
+    CA --> G
     R --> U["SQL catalog validation: identifiers, filters, bounded paging"]
     S --> U
     T --> U
@@ -115,6 +119,8 @@ flowchart TD
     L -->|"INNOVA_COSECHA_REVEAL_SQL not truthy or include_sql=false"| P["SQL text omitted (metadata only)"]
     L -->|"INNOVA_COSECHA_REVEAL_SQL truthy and include_sql=true"| Q["SQL text included (never executed)"]
     M -->|"INNOVA_COSECHA_RUN not truthy"| O["execution_disabled"]
+    BZ -->|"INNOVA_REPORT_RUN not truthy"| CB["execution_disabled"]
+    BZ -->|"--demo"| H
 ```
 
 The diagram shows the request path. Results flow back as JSON through the
@@ -321,6 +327,13 @@ root, select the virtual environment's Python executable and pass
     (when `include_layouts=true`) layout metadata summaries. Ambiguous codes
     return candidate materials without child reads, and inactive materials
     selected by `material_id` stay visible with `active: false`.
+30. Call `report_run` without local opt-in; it returns `execution_disabled`.
+    Demo mode refuses execution with `catalog_unavailable` even when
+    `INNOVA_REPORT_RUN` is truthy. With an approved historical connection and
+    `INNOVA_REPORT_RUN` truthy (independent from `INNOVA_COSECHA_RUN`), call
+    `report_run` with `{"guiitem":285,"start":"2026-11-24T01:00",
+    "end":"2026-11-24T02:00","lot":77}` (or a lot-only request) to run the
+    only approved variant, `cosecha_verified_template_v1`.
 
 ## Safety boundaries
 
@@ -339,6 +352,28 @@ applies the connection and query timeouts. Responses and errors never include
 SQL text, even when SQL disclosure is enabled. The historical query uses
 `NOLOCK`: it is not a transactional snapshot and does not guarantee UI parity.
 Demo mode refuses historical execution.
+
+`report_run` requires its own local `INNOVA_REPORT_RUN` opt-in, independent
+from `INNOVA_COSECHA_RUN`, `INNOVA_COSECHA_REVEAL_SQL` and
+`INNOVA_REPORT_REVEAL_SOURCE`. Four independent gates apply before any result
+is returned: (1) activation and a pinned approved-variant registry containing
+only `guiitem 285` (`cosecha_verified_template_v1`); (2) exact definition
+SHA-256 and filter-mapping re-verification through `cosecha.py`, rejecting
+drift, conflicting duplicates and malformed or non-SELECT templates without
+echoing SQL; (3) selective-predicate, 31-day window, lot-only, strict integer
+and `max_rows <= 500` validation before reading the definition; and (4)
+bounded `fetchmany(max_rows + 1)` execution through
+`bounded_sql.execute_bounded_cursor` with a 25-second per-variant timeout for
+`guiitem 285`, raw `cursor.description` verification against the 22 pinned
+output columns (including zero-row results), exact `Decimal` string
+preservation, redacted errors and a 128 KiB MCP `indent=2` UTF-8 byte ceiling
+that trims tail rows monotonically. Responses carry `status`, `demo`,
+`guiitem`, `variant_id`, `sql_sha256`, `policy`, `applied_filters`, `columns`,
+`rows`, `returned_count`, `truncated`, `truncation_reason`, `elapsed_ms`,
+`graph_refs` and `warnings`; SQL text and parameters never appear. `--demo`
+always refuses execution (`execution_disabled` without opt-in,
+`catalog_unavailable` when opted in). `cosecha_run` and `lot_cross_report`
+keep their independent `INNOVA_COSECHA_RUN` behavior unchanged.
 
 `report_analyze` is static and metadata-only. It parses the stored XML
 payload for any `guiitem`, hashes the exact raw untrimmed `Sql` text and
@@ -579,7 +614,7 @@ traversal with shared validation) and `innova_reader/kg_sqlite.py` (immutable
 SQLite snapshot writes with `journal_mode=DELETE`, `synchronous=FULL`,
 integrity checks and zero-sidecar atomic publication plus a plain
 `current.json` manifest, and indexed read-only traversal queries).
-The server exposes 29 MCP tools total, including four Knowledge Graph tools:
+The server exposes 30 MCP tools total, including four Knowledge Graph tools:
 `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors` and
 `innova_graph_impact`. They open existing snapshots
 read-only per call (`?mode=ro` for direct files and `?mode=ro&immutable=1` for
@@ -1530,6 +1565,7 @@ isolated temporary SQLite files only.
 ```
 innova_reader/catalog.py       pure tree, search, paging and XtraSerializer parsing
 innova_reader/cosecha.py       pure verified Cosecha parser, preparation and opt-in gates
+innova_reader/report_runner.py pure approved report registry, four safety gates and safe view
 innova_reader/report_engine.py pure generic report analysis, equivalence and grain-safe joins
 innova_reader/sql_catalog.py   pure SQL metadata validation, escaping and response views
 innova_reader/plant_lookups.py pure plant lookup validation, records and response views
@@ -1587,8 +1623,9 @@ descriptions, response payloads or device info/addresses, and never prove
 live connectivity or root cause.
 This tool is a catalog reader
 with read-only schema metadata tools, bounded plant lookups and one verified,
-bounded historical Cosecha query with an opt-in lot cross-report pilot, not an
-Innova client or a general SQL console.
+bounded historical Cosecha query with an opt-in lot cross-report pilot and an
+opt-in guarded approved report runner, not an Innova client or a general SQL
+console.
 
 ### Verification boundaries (0.8)
 

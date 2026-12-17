@@ -2621,3 +2621,6 @@ class DemoCatalog:
         raise CatalogUnavailable(
             "Historical Cosecha execution is unavailable in demo mode"
         )
+
+    def execute_approved_report(self, prepared) -> Any:
+        raise CatalogUnavailable("report_run is disabled in demo mode")

@@ -1,8 +1,9 @@
 """MCP stdio server exposing the read-only Innova catalog.
 
-Twenty-nine tools, no arbitrary SQL: paged menu, menu search, form/report field
+Thirty tools, no arbitrary SQL: paged menu, menu search, form/report field
 lookup, generic report SQL analysis, verified Cosecha definition inspection,
-opt-in bounded Cosecha execution, opt-in lot cross-report pilot, read-only SQL
+opt-in bounded Cosecha execution, opt-in lot cross-report pilot, opt-in guarded
+approved report execution with four independent safety gates, read-only SQL
 Server table, column and approximate row-count metadata, bounded read-only
 plant lookups for materials, orders and lots, bounded scale incident
 evidence search with opt-in historical log reads, bounded single-event scale
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import time
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
@@ -47,6 +49,7 @@ from . import (
     pivot_diagnostics,
     product_360 as product_360_domain,
     report_engine,
+    report_runner,
     sap_packing,
     scale_correlation,
     sql_catalog,
@@ -93,13 +96,22 @@ INSTRUCTIONS = (
     "lot_cross_report runs the same verified item 285 SELECT after opt-in and "
     "joins it one-to-one by lot with lot master rows and pre-aggregated order "
     "lines, refusing grain fan-out. "
+    "report_run executes only individually approved report variants from a "
+    "pinned registry (currently guiitem 285 cosecha_verified_template_v1) "
+    "after independent local INNOVA_REPORT_RUN opt-in; it verifies definition "
+    "SHA-256 and filter integrity, selective predicates and workload bounds "
+    "before execution with a per-variant timeout, raw schema verification and "
+    "response byte ceiling, and never accepts arbitrary SQL or returns SQL "
+    "text. "
     "Use sql_tables, sql_columns and sql_count for bounded read-only SQL "
     "Server schema metadata; sql_count returns an approximate row count from "
     "sys.partitions, not an exact COUNT(*). There is no arbitrary SQL "
-    "endpoint. Embedded SQL is never executed except through cosecha_run and "
-    "lot_cross_report after local env opt-in (INNOVA_COSECHA_RUN); neither "
-    "returns SQL text, and cosecha SQL text is only returned by "
-    "cosecha_definition with local env opt-in plus an explicit request. "
+    "endpoint. Embedded SQL is never executed except through cosecha_run, "
+    "lot_cross_report and report_run after their local env opt-ins "
+    "(INNOVA_COSECHA_RUN for cosecha_run and lot_cross_report; "
+    "INNOVA_REPORT_RUN for report_run); none returns SQL text, and cosecha SQL "
+    "text is only returned by cosecha_definition with local env opt-in plus an "
+    "explicit request. "
     "Use material_lookup, order_lookup and lot_lookup for bounded, "
     "parameterized read-only plant lookups against the historical replica; "
     "verify live Innova before operational changes. "
@@ -362,6 +374,14 @@ class _Unconfigured:
     def product_360(
         self, request: product_360_domain.Product360Request
     ) -> dict[str, Any]:
+        raise CatalogUnavailable(self._detail)
+
+    def form_definition_bounded(self, guiitem: int) -> Sequence[Node]:
+        raise CatalogUnavailable(self._detail)
+
+    def execute_approved_report(
+        self, prepared: report_runner.PreparedReportRun
+    ) -> Any:
         raise CatalogUnavailable(self._detail)
 
     def lots_by_ids(
@@ -2191,6 +2211,151 @@ def build_server(source: Source) -> MCPServer:
         result["stale_warning"] = stale_warning
         result["warning"] = warning
         return result
+
+    @server.tool(
+        description=(
+            "Execute one individually approved historical report variant from "
+            "a pinned registry (currently guiitem 285 "
+            "cosecha_verified_template_v1 only) with four independent safety "
+            "gates: independent local INNOVA_REPORT_RUN opt-in before any "
+            "catalog read, exact definition SHA-256 and filter integrity, "
+            "selective predicate and bounded workload validation before "
+            "definition fetch, and bounded fetchmany execution with per-variant "
+            "timeout, raw cursor.description schema verification against "
+            "pinned columns, MCP response byte ceiling and redacted errors. "
+            "Never accepts arbitrary SQL or returns SQL text; independent from "
+            "cosecha_run's INNOVA_COSECHA_RUN gate. Demo mode refuses "
+            "execution."
+        )
+    )
+    def report_run(
+        guiitem: _ToolInt,
+        variant_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        lot: _ToolInt | None = None,
+        max_rows: _ToolInt = report_runner.DEFAULT_MAX_ROWS,
+    ) -> dict:
+        try:
+            request = report_runner.validate_report_run_request(
+                guiitem=guiitem,
+                variant_id=variant_id,
+                start=start,
+                end=end,
+                lot=lot,
+                max_rows=max_rows,
+                registry=report_runner.APPROVED_EXECUTION_SPECS,
+            )
+        except report_runner.ReportRunnerError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        if bool(getattr(source, "is_demo", False)):
+            return {
+                "error": "catalog_unavailable",
+                "detail": "report_run is disabled in demo mode",
+            }
+
+        def execute() -> dict:
+            try:
+                bounded_fetch = getattr(
+                    source, "form_definition_bounded", None
+                )
+                if not callable(bounded_fetch):
+                    return {
+                        "error": "catalog_unavailable",
+                        "detail": (
+                            "Approved report definition fetch is not supported "
+                            "by the configured source"
+                        ),
+                    }
+                nodes = bounded_fetch(request.guiitem)
+                prepared = report_runner.prepare_approved_report(
+                    nodes,
+                    request,
+                    registry=report_runner.APPROVED_EXECUTION_SPECS,
+                )
+            except report_runner.ReportRunnerError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            except CatalogUnavailable:
+                return {
+                    "error": "catalog_unavailable",
+                    "detail": (
+                        "Approved report execution failed against the "
+                        "historical catalog"
+                    ),
+                }
+            executor = getattr(source, "execute_approved_report", None)
+            if not callable(executor):
+                return {
+                    "error": "catalog_unavailable",
+                    "detail": (
+                        "Approved report execution is not supported by the "
+                        "configured source"
+                    ),
+                }
+            started = time.perf_counter()
+            try:
+                result = executor(prepared)
+            except report_runner.ReportRunnerError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+            except CatalogUnavailable:
+                return {
+                    "error": "catalog_unavailable",
+                    "detail": (
+                        "Approved report execution failed against the "
+                        "historical catalog"
+                    ),
+                }
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            try:
+                return report_runner.format_report_run_result(
+                    prepared,
+                    result,
+                    elapsed_ms=elapsed_ms,
+                    demo=False,
+                )
+            except report_runner.ReportRunnerError as exc:
+                return {"error": exc.code, "detail": str(exc)}
+
+        return execute()
+
+    _report_run_allowed_args = frozenset(
+        {"guiitem", "variant_id", "start", "end", "lot", "max_rows"}
+    )
+    report_run_tool = server._tool_manager.get_tool("report_run")
+    if report_run_tool is not None:
+
+        async def _strict_report_run(
+            arguments: dict[str, Any],
+            context: Any,
+            convert_result: bool = False,
+        ) -> Any:
+            if not isinstance(arguments, Mapping):
+                payload: dict[str, Any] = {
+                    "error": "invalid_request",
+                    "detail": "report_run arguments must be a JSON object",
+                }
+            elif set(arguments) - _report_run_allowed_args:
+                payload = {
+                    "error": "invalid_request",
+                    "detail": "report_run received unexpected arguments",
+                }
+            else:
+                payload = report_run(
+                    guiitem=arguments.get("guiitem"),  # type: ignore[arg-type]
+                    variant_id=arguments.get("variant_id"),
+                    start=arguments.get("start"),
+                    end=arguments.get("end"),
+                    lot=arguments.get("lot"),
+                    max_rows=arguments.get(
+                        "max_rows", report_runner.DEFAULT_MAX_ROWS
+                    ),
+                )
+            if convert_result:
+                return report_run_tool.fn_metadata.convert_result(payload)
+            return payload
+
+        object.__setattr__(report_run_tool, "run", _strict_report_run)
 
     return server
 
