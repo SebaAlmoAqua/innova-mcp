@@ -25,8 +25,24 @@ from .kg_model import (
     KnowledgeGraphError,
     KnowledgeGraphSchemaError,
     KnowledgeGraphValidationError,
+    NON_TRAVERSABLE_HUB_REL_TYPES,
+    READABLE_SCHEMA_VERSIONS,
     SCHEMA_VERSION,
     canonical_json,
+)
+
+_NON_TRAVERSABLE_SQL = ", ".join(
+    f"'{rel_type}'"
+    for rel_type in sorted(
+        NON_TRAVERSABLE_HUB_REL_TYPES,
+        key=lambda value: (
+            {
+                "lookup_table": 0,
+                "info_join": 1,
+                "one_to_one_join": 2,
+            }.get(value, 3)
+        ),
+    )
 )
 
 _SCHEMA_SQL = """
@@ -437,7 +453,7 @@ def _read_status_from_connection(
         raise KnowledgeGraphError("graph snapshot row is missing")
     if row["snapshot_id"] != 1:
         raise KnowledgeGraphError("graph snapshot id invariant failed")
-    if row["schema_version"] != SCHEMA_VERSION:
+    if row["schema_version"] not in READABLE_SCHEMA_VERSIONS:
         raise KnowledgeGraphSchemaError("graph schema version is incompatible")
     stored_node_count = row["node_count"]
     stored_edge_count = row["edge_count"]
@@ -759,10 +775,14 @@ def _neighbors_from_connection(
         return payload
     focus = kg_query.row_to_summary(dict(focus_row))
     degree_row = connection.execute(
-        "SELECT COUNT(*) FROM kg_edges WHERE src_id = ? OR dst_id = ?",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN "
+        f"rel_type NOT IN ({_NON_TRAVERSABLE_SQL}) "
+        "THEN 1 ELSE 0 END), 0) FROM kg_edges "
+        "WHERE src_id = ? OR dst_id = ?",
         (request.node_id, request.node_id),
     ).fetchone()
     total_degree = int(degree_row[0])
+    traversal_degree = int(degree_row[1])
     if request.direction == "out":
         rows = connection.execute(
             f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE src_id = ?",
@@ -800,7 +820,11 @@ def _neighbors_from_connection(
             summary = kg_query.row_to_summary(dict(row))
             node_summaries[summary["node_id"]] = summary
     payload = kg_traversal._compute_neighbors_core(
-        request, node_summaries, edge_views, total_degree
+        request,
+        node_summaries,
+        edge_views,
+        total_degree,
+        traversal_degree,
     )
     payload.update(_snapshot_fields(status))
     return payload
@@ -827,6 +851,15 @@ def _impact_from_connection(
         ).fetchone()
         return int(row[0])
 
+    def get_traversal_degree(node_id: str) -> int:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM kg_edges "
+            "WHERE (src_id = ? OR dst_id = ?) "
+            f"AND rel_type NOT IN ({_NON_TRAVERSABLE_SQL})",
+            (node_id, node_id),
+        ).fetchone()
+        return int(row[0])
+
     if request.direction == "forward":
         edge_sql = (
             f"SELECT {_EDGE_COLUMNS} FROM kg_edges WHERE src_id = ?"
@@ -841,7 +874,11 @@ def _impact_from_connection(
         return _edge_views_from_rows(rows)
 
     payload = kg_traversal.compute_impact_core(
-        request, get_node, get_degree, get_edges
+        request,
+        get_node,
+        get_degree,
+        get_edges,
+        get_traversal_degree,
     )
     payload.update(_snapshot_fields(status))
     return payload

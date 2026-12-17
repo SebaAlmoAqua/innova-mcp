@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from innova_reader.kg_model import (
     DEFAULT_HUB_DEGREE_THRESHOLD,
     EDGE_CLASSES,
     EDGE_CONFIDENCES,
+    ENRICHED_SCHEMA_VERSION,
     GRAPH_DB_ENV,
     GRAPH_STALE_WARNING,
     GRAPH_WARNING,
@@ -485,6 +487,25 @@ def test_validate_attributes_rejects_unsafe_or_unbounded_values(attributes):
         validate_attributes(attributes)
 
 
+def test_assembly_version_is_strict_verified_dotnet_version_on_forms_only():
+    form = sample_node(attributes={"assembly_version": "5.9.4.0"})
+    assert json.loads(form.attributes_json)["assembly_version"] == "5.9.4.0"
+    for bad_version in (
+        "apikey",
+        "x-192.0.2.1",
+        "1.2.3",
+        "1.2.3.4.5",
+        "65536.0.0.0",
+        "5.9.4.0.1",
+    ):
+        with pytest.raises(KnowledgeGraphValidationError):
+            sample_node(attributes={"assembly_version": bad_version})
+    with pytest.raises(KnowledgeGraphValidationError):
+        sample_node(kind="table", attributes={"assembly_version": "5.9.4.0"})
+    with pytest.raises(KnowledgeGraphValidationError):
+        sample_node(attributes={"assembly_version": "5.9.4.0", "other": "192.0.2.1"})
+
+
 def test_validate_attributes_enforces_utf8_byte_budget_canonically():
     # JSON envelope {"a":""} is 8 bytes; 2048 total bytes is the ceiling.
     assert validate_attributes({"a": "a" * 2040}) == {"a": "a" * 2040}
@@ -717,6 +738,14 @@ def test_demo_graph_data_and_status_are_deterministic_and_safe():
     for edge in edges:
         assert edge.src_id in by_id
         assert edge.dst_id in by_id
+    wf_edges = [
+        edge
+        for edge in edges
+        if edge.rel_type in ("primary_table", "detail_table", "lookup_table")
+    ]
+    assert wf_edges
+    for edge in wf_edges:
+        assert re.fullmatch(r"wf:[0-9a-f]{24}", edge.evidence_ref)
 
     first = demo_graph_status()
     second = demo_graph_status()
@@ -724,7 +753,7 @@ def test_demo_graph_data_and_status_are_deterministic_and_safe():
     assert first["status"] == "ok"
     assert first["demo"] is True
     assert first["snapshot_id"] == 1
-    assert first["schema_version"] == SCHEMA_VERSION
+    assert first["schema_version"] == ENRICHED_SCHEMA_VERSION
     assert first["builder_version"] == BUILDER_VERSION
     assert first["source_hash"] == snapshot.source_hash
     assert first["node_count"] == snapshot.node_count

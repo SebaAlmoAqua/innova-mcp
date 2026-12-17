@@ -17,14 +17,15 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import kg_model, kg_sqlite
+from . import kg_forms, kg_gac, kg_model, kg_pe, kg_sqlite
 from .kg_model import (
     CoreGraphInputs,
+    ENRICHED_SCHEMA_VERSION,
     GraphEdge,
     GraphNode,
     GraphSnapshot,
@@ -45,6 +46,18 @@ _LAYOUT_SCRIPT_RE = re.compile(r"process\.script\.(\d+)\b", re.IGNORECASE)
 _LAYOUT_MACRO_RE = re.compile(r"process\.macro\.(\d+)\b", re.IGNORECASE)
 _LAYOUT_GS1_RE = re.compile(r"process\.gs1macro\.(\d+)\b", re.IGNORECASE)
 _SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+_SAFE_CODE_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+_ASSEMBLY_VERSION_RE = re.compile(
+    r"([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})"
+)
+_WINFORMS_EDGE_SPECS = {
+    "primary": ("primary_table", "dependency", True, True, True),
+    "detail": ("detail_table", "dependency", True, True, True),
+    "info_join": ("info_join", "reference", False, False, False),
+    "one_to_one": ("one_to_one_join", "reference", False, False, False),
+    "lookup": ("lookup_table", "reference", False, False, False),
+}
+_MAX_BINDING_REASONS = 16
 
 
 def parse_pillars(raw: str | Sequence[str]) -> tuple[str, ...]:
@@ -538,6 +551,96 @@ def _split_table_name(value: Any) -> tuple[str, str] | None:
     return schema, table
 
 
+def _normalize_table_id(value: Any) -> str | None:
+    split = _split_table_name(value)
+    if split is None:
+        return None
+    return f"{split[0]}.{split[1]}"
+
+
+def _safe_version_text(value: Any) -> str | None:
+    text = _clean_text(value)
+    if text is None:
+        return None
+    match = _ASSEMBLY_VERSION_RE.fullmatch(text)
+    if match is None:
+        return None
+    if not all(0 <= int(part) <= 65535 for part in match.groups()):
+        return None
+    return text
+
+
+def _safe_binding_code(value: Any, *, max_length: int = 64) -> str | None:
+    text = _clean_text(value)
+    if text is None:
+        return None
+    normalized = text.strip().lower().replace("-", "_")
+    if len(normalized) > max_length or not _SAFE_CODE_RE.fullmatch(normalized):
+        return None
+    return normalized
+
+
+def _safe_binding_reasons(values: Any) -> list[str]:
+    if isinstance(values, (str, bytes)) or values is None:
+        return []
+    reasons: set[str] = set()
+    try:
+        iterator = iter(values)
+    except TypeError:
+        return []
+    for value in iterator:
+        code = _safe_binding_code(value)
+        if code is not None and code in kg_forms.ALLOWED_REASON_CODES:
+            reasons.add(code)
+    return sorted(reasons)[:_MAX_BINDING_REASONS]
+
+
+def _normalize_winforms_assemblies(
+    assemblies: Sequence[Any],
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+
+    def field_value(item: Any, key: str) -> Any:
+        if isinstance(item, Mapping):
+            return item.get(key)
+        return getattr(item, key, None)
+
+    for item in assemblies or ():
+        name = _safe_attr_text(field_value(item, "name"), max_length=120) or ""
+        version = _safe_version_text(field_value(item, "version")) or ""
+        architecture = (
+            _safe_attr_text(field_value(item, "architecture"), max_length=32)
+            or "unknown"
+        )
+        public_key_token = _safe_attr_text(
+            field_value(item, "public_key_token"), max_length=64
+        )
+        sha256 = field_value(item, "sha256")
+        if not isinstance(sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", sha256
+        ):
+            sha256 = ""
+        entries.append(
+            {
+                "name": name,
+                "version": version,
+                "architecture": architecture,
+                "public_key_token": public_key_token,
+                "sha256": sha256,
+            }
+        )
+    entries.sort(
+        key=lambda entry: (
+            entry["name"],
+            entry["version"],
+            entry["architecture"],
+            entry["public_key_token"] or "",
+            entry["sha256"],
+        )
+    )
+    return entries
+
+
 def extract_layout_refs(xml_text: str | None) -> dict[str, Any]:
     """Extract bounded layout references without retaining XML or label text."""
     empty: dict[str, Any] = {
@@ -673,6 +776,10 @@ class _GraphAssembler:
         self.table_nodes: dict[str, str] = {}
         self.table_nodes_by_name: dict[str, str] = {}
         self.known_local_tables: set[str] = set()
+        self.winforms_enabled = bool(
+            inputs.winforms_resolutions or inputs.winforms_assemblies
+        )
+        self._applied_winforms_forms: set[str] = set()
 
     def add_node(
         self,
@@ -762,13 +869,17 @@ class _GraphAssembler:
         impact_reverse: bool = False,
         impact_forward: bool = False,
         path_allowed: bool = True,
+        evidence_ref: str | None = None,
     ) -> None:
         if src_id not in self.nodes or dst_id not in self.nodes:
             return
-        digest = hashlib.sha256(
-            f"{src_id}|{rel_type}|{dst_id}".encode("utf-8")
-        ).hexdigest()[:20]
-        evidence = f"{rel_type}_{digest}"
+        if evidence_ref is not None:
+            evidence = evidence_ref
+        else:
+            digest = hashlib.sha256(
+                f"{src_id}|{rel_type}|{dst_id}".encode("utf-8")
+            ).hexdigest()[:20]
+            evidence = f"{rel_type}_{digest}"
         try:
             edge = GraphEdge(
                 src_id,
@@ -1409,6 +1520,174 @@ class _GraphAssembler:
                 analysis = self.emit_sql_refs(node_id, "\n".join(pieces))
                 if analysis:
                     self._merge_attributes(node_id, analysis)
+
+    def apply_winforms_bindings(self) -> None:
+        deny_tables = {
+            normalized
+            for normalized in (
+                _normalize_table_id(table)
+                for table in kg_forms.PRIVACY_DENY_TABLES
+            )
+            if normalized is not None
+        }
+        for form_resolution in self.inputs.winforms_resolutions:
+            form_id = getattr(form_resolution, "form_id", None)
+            if not isinstance(form_id, str) or form_id not in self.nodes:
+                continue
+            if form_id in self._applied_winforms_forms:
+                continue
+            node = self.nodes[form_id]
+            if node.kind != "form":
+                continue
+            if bool((node.attributes or {}).get("has_sql")):
+                continue
+            bindings = tuple(getattr(form_resolution, "bindings", ()) or ())
+            primary_table_declared = _normalize_table_id(
+                getattr(form_resolution, "primary_table", None)
+            )
+            primary_denied = (
+                primary_table_declared is not None
+                and primary_table_declared in deny_tables
+            )
+            for item in bindings:
+                if getattr(item, "role", None) != "primary":
+                    continue
+                raw_primary = _normalize_table_id(
+                    getattr(item, "table_id", None)
+                )
+                if raw_primary is None or raw_primary in deny_tables:
+                    primary_denied = True
+            effective_bindings: list[tuple[Any, str]] = []
+            if not primary_denied:
+                non_denied_bindings: list[tuple[Any, str, str | None]] = []
+                for item in bindings:
+                    table_id = _normalize_table_id(
+                        getattr(item, "table_id", None)
+                    )
+                    if table_id is None or table_id in deny_tables:
+                        continue
+                    parent_table_id = _normalize_table_id(
+                        getattr(item, "parent_table_id", None)
+                    )
+                    if (
+                        parent_table_id is not None
+                        and parent_table_id in deny_tables
+                    ):
+                        continue
+                    non_denied_bindings.append(
+                        (item, table_id, parent_table_id)
+                    )
+                reachable_tables: set[str] = {
+                    table_id
+                    for item, table_id, _parent_id in non_denied_bindings
+                    if getattr(item, "role", None) == "primary"
+                }
+                if (
+                    not reachable_tables
+                    and primary_table_declared is not None
+                    and primary_table_declared not in deny_tables
+                ):
+                    reachable_tables.add(primary_table_declared)
+                changed = True
+                while changed:
+                    changed = False
+                    for item, table_id, parent_table_id in non_denied_bindings:
+                        if (
+                            table_id in reachable_tables
+                            or getattr(item, "role", None) != "detail"
+                        ):
+                            continue
+                        if parent_table_id in reachable_tables:
+                            reachable_tables.add(table_id)
+                            changed = True
+                for item, table_id, parent_table_id in non_denied_bindings:
+                    role = getattr(item, "role", None)
+                    if role == "primary":
+                        effective_bindings.append((item, table_id))
+                    elif role == "detail":
+                        if table_id in reachable_tables:
+                            effective_bindings.append((item, table_id))
+                    elif (
+                        parent_table_id is None
+                        or parent_table_id in reachable_tables
+                    ):
+                        effective_bindings.append((item, table_id))
+            attributes: dict[str, Any] = {}
+            status = _safe_binding_code(
+                getattr(form_resolution, "status", None)
+            )
+            if status is not None:
+                attributes["binding_status"] = status
+            origin = None
+            for item, _table_id in effective_bindings:
+                if getattr(item, "role", None) == "primary":
+                    origin = _safe_binding_code(getattr(item, "origin", None))
+                    break
+            if origin is None and effective_bindings:
+                origin = _safe_binding_code(
+                    getattr(effective_bindings[0][0], "origin", None)
+                )
+            if origin is not None:
+                attributes["binding_origin"] = origin
+            published_primary = None
+            for item, table_id in effective_bindings:
+                if getattr(item, "role", None) == "primary":
+                    published_primary = table_id
+                    break
+            if published_primary is not None:
+                safe_primary = _safe_attr_text(published_primary, max_length=120)
+                if safe_primary is not None:
+                    attributes["primary_table"] = safe_primary
+            detail_count = sum(
+                1
+                for item, _table_id in effective_bindings
+                if getattr(item, "role", None) == "detail"
+            )
+            lookup_count = sum(
+                1
+                for item, _table_id in effective_bindings
+                if getattr(item, "role", None) == "lookup"
+            )
+            attributes["detail_count"] = detail_count
+            attributes["lookup_count"] = lookup_count
+            identity = getattr(form_resolution, "assembly_identity", None)
+            if isinstance(identity, kg_forms.AssemblyIdentity):
+                assembly_version = _safe_version_text(
+                    getattr(identity, "version", None)
+                )
+                if assembly_version is not None:
+                    attributes["assembly_version"] = assembly_version
+            attributes["binding_reasons"] = _safe_binding_reasons(
+                getattr(form_resolution, "reason_codes", ())
+            )
+            self._merge_attributes(form_id, attributes)
+            for item, table_id in effective_bindings:
+                role = getattr(item, "role", None)
+                spec = _WINFORMS_EDGE_SPECS.get(role)
+                if spec is None:
+                    continue
+                target_id = f"table:{table_id}"
+                target_node = self.nodes.get(target_id)
+                if target_node is None or target_node.kind != "table":
+                    continue
+                rel_type, edge_class, impact_reverse, impact_forward, path_allowed = spec
+                evidence_ref = getattr(item, "evidence_ref", None)
+                self.add_edge(
+                    form_id,
+                    target_id,
+                    rel_type,
+                    "static_parse",
+                    edge_class,
+                    impact_reverse=impact_reverse,
+                    impact_forward=impact_forward,
+                    path_allowed=path_allowed,
+                    evidence_ref=(
+                        evidence_ref
+                        if isinstance(evidence_ref, str)
+                        else None
+                    ),
+                )
+            self._applied_winforms_forms.add(form_id)
 
     def create_topology_and_services(self) -> None:
         department_ids: set[str] = set()
@@ -3444,7 +3723,11 @@ class _GraphAssembler:
             )
 
     def finalize(
-        self, built_at: str, pillars: Sequence[str] = ("core",)
+        self,
+        built_at: str,
+        pillars: Sequence[str] = ("core",),
+        *,
+        schema_version: str | None = None,
     ) -> tuple[
         GraphSnapshot, tuple[GraphNode, ...], tuple[GraphEdge, ...]
     ]:
@@ -3515,7 +3798,17 @@ class _GraphAssembler:
                 for edge in sorted_edges
             ],
         }
+        if self.winforms_enabled:
+            payload["winforms_assemblies"] = _normalize_winforms_assemblies(
+                self.inputs.winforms_assemblies
+            )
         source_hash = compute_source_hash(payload)
+        if schema_version is None:
+            schema_version = (
+                ENRICHED_SCHEMA_VERSION
+                if self.winforms_enabled
+                else SCHEMA_VERSION
+            )
         snapshot = build_snapshot_metadata(
             sorted_nodes,
             sorted_edges,
@@ -3523,6 +3816,7 @@ class _GraphAssembler:
             source_hash=source_hash,
             pillars=normalized_pillars,
             demo=False,
+            schema_version=schema_version,
         )
         return snapshot, sorted_nodes, sorted_edges
 
@@ -3592,6 +3886,11 @@ def build_core_graph(
     selected = (
         _detect_pillars(inputs) if pillars is None else parse_pillars(pillars)
     )
+    has_winforms = bool(
+        inputs.winforms_resolutions or inputs.winforms_assemblies
+    )
+    if has_winforms and "winforms" not in selected:
+        selected = (*selected, "winforms")
     assembler = _GraphAssembler(inputs)
     if "core" in selected:
         assembler.create_tables()
@@ -3600,6 +3899,8 @@ def build_core_graph(
         assembler.create_ui()
         assembler.create_topology_and_services()
         assembler.create_unitops()
+    if has_winforms:
+        assembler.apply_winforms_bindings()
     if "layouts" in selected:
         assembler.create_layouts()
     if "integrations" in selected:
@@ -3620,10 +3921,308 @@ def build_graph(
     return build_core_graph(inputs, built_at=built_at, pillars=pillars)
 
 
+def _form_row_has_sql(row: Mapping[str, Any]) -> bool:
+    xmldata = row.get("xmldata")
+    if not isinstance(xmldata, str) or not xmldata.strip():
+        return False
+    try:
+        root = safe_parse_xml(xmldata)
+    except KnowledgeGraphValidationError:
+        return False
+    if root is None:
+        return False
+    for element in root.iter():
+        if _local_tag(element.tag) == "sql":
+            text = "".join(element.itertext()).strip()
+            if text:
+                return True
+    return False
+
+
+def _catalog_tables_from_inputs(inputs: CoreGraphInputs) -> frozenset[str]:
+    tables: set[str] = set()
+
+    def add_table(schema: Any, table: Any) -> None:
+        schema_text = _clean_text(schema)
+        table_text = _clean_text(table)
+        if table_text is None:
+            return
+        if schema_text and "." not in table_text:
+            value = _normalize_table_id(f"{schema_text}.{table_text}")
+        else:
+            value = _normalize_table_id(table_text)
+        if value is not None:
+            tables.add(value)
+
+    for row in inputs.tables:
+        if isinstance(row, Mapping):
+            add_table(
+                row.get("schema"),
+                row.get("table") or row.get("name"),
+            )
+    for row in inputs.base_objects:
+        if isinstance(row, Mapping):
+            add_table("dbo", row.get("tablename"))
+    for row in inputs.excolumns:
+        if isinstance(row, Mapping):
+            add_table(None, row.get("tablename") or row.get("table"))
+    for row in inputs.custom_columns:
+        if isinstance(row, Mapping):
+            add_table(
+                row.get("schema") or "dbo",
+                row.get("table") or row.get("column_table"),
+            )
+    for row in inputs.configtables:
+        if isinstance(row, Mapping):
+            add_table(None, row.get("tablename") or row.get("table"))
+    return frozenset(tables)
+
+
+def _assembly_name_from_row(row: Mapping[str, Any]) -> str | None:
+    for key in ("partialname", "assemblyname", "name"):
+        text = _clean_text(row.get(key))
+        if text is None:
+            continue
+        text = text.split(",", 1)[0].strip()
+        if text.lower().endswith(".dll"):
+            text = text[:-4]
+        if not text or "\\" in text or "/" in text or ":" in text:
+            continue
+        try:
+            validate_safe_text("assembly_name", text, max_length=120)
+        except KnowledgeGraphValidationError:
+            continue
+        return text
+    return None
+
+
+def _non_sql_form_specs(
+    inputs: CoreGraphInputs,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    assembly_names: list[str] = []
+    assembly_by_id: dict[str, str] = {}
+    for row in inputs.assemblies:
+        if not isinstance(row, Mapping):
+            continue
+        name = _assembly_name_from_row(row)
+        if name is None:
+            continue
+        if name not in assembly_names:
+            assembly_names.append(name)
+        pk = _row_pk(row, "id", "assembly", "assemblyid")
+        if pk is not None:
+            assembly_by_id[pk] = name
+
+    specs: list[dict[str, Any]] = []
+    for row in inputs.guiitems:
+        if not isinstance(row, Mapping):
+            continue
+        if _form_row_has_sql(row):
+            continue
+        pk = _row_pk(row, "guiitem", "id")
+        if pk is None:
+            continue
+        controller_type = _clean_text(
+            row.get("controllerextclass")
+            or row.get("class")
+            or row.get("formclass")
+        )
+        assembly_keys = (
+            "controllerassemblyid",
+            "assembly",
+            "assemblyid",
+            "assembly_id",
+        )
+        has_explicit_assembly = any(
+            key in row
+            and row[key] is not None
+            and (
+                not isinstance(row[key], str)
+                or bool(row[key].strip())
+            )
+            for key in assembly_keys
+        )
+        declared_pk = _row_pk(row, *assembly_keys)
+        declared_name = (
+            assembly_by_id.get(declared_pk) if declared_pk is not None else None
+        )
+        unresolved_assembly = has_explicit_assembly and declared_name is None
+        if not has_explicit_assembly:
+            if (
+                declared_name is None
+                and controller_type
+                and "." in controller_type
+            ):
+                namespace = controller_type.rsplit(".", 1)[0]
+                for name in assembly_names:
+                    if name.lower() == namespace.lower():
+                        declared_name = name
+                        break
+            if declared_name is None and len(assembly_names) == 1:
+                declared_name = assembly_names[0]
+        specs.append(
+            {
+                "form_id": f"form:{pk}",
+                "controller_type": controller_type,
+                "declared_name": declared_name,
+                "unresolved_assembly": unresolved_assembly,
+            }
+        )
+    return specs, assembly_names
+
+
+def enrich_inputs_with_winforms_gac(
+    inputs: CoreGraphInputs,
+    *,
+    version: str,
+    gac_roots: Sequence[Path] | None = None,
+) -> CoreGraphInputs:
+    """Attach static WinForms bindings from trusted local GAC assemblies."""
+    if not isinstance(inputs, CoreGraphInputs):
+        raise KnowledgeGraphValidationError("inputs must be CoreGraphInputs")
+    specs, assembly_names = _non_sql_form_specs(inputs)
+    if not specs:
+        return inputs
+    required_names: set[str] = set()
+    unmapped = False
+    for spec in specs:
+        if spec["unresolved_assembly"]:
+            continue
+        declared_name = spec["declared_name"]
+        if declared_name:
+            required_names.add(declared_name)
+        else:
+            unmapped = True
+            controller_type = spec["controller_type"] or ""
+            if "." in controller_type:
+                required_names.add(controller_type.rsplit(".", 1)[0])
+    if unmapped and assembly_names:
+        required_names.update(assembly_names)
+    catalog_tables = _catalog_tables_from_inputs(inputs)
+
+    def source_unavailable_inputs() -> CoreGraphInputs:
+        resolutions = tuple(
+            kg_forms.resolve_form_bindings(
+                form_id=spec["form_id"],
+                declared_assembly=spec["declared_name"],
+                controller_type=spec["controller_type"] or "",
+                controller_facts_by_type={},
+                catalog_tables=catalog_tables,
+                assembly_identity=None,
+            )
+            for spec in specs
+        )
+        return replace(
+            inputs,
+            winforms_resolutions=resolutions,
+            winforms_assemblies=(),
+        )
+
+    if not required_names:
+        return source_unavailable_inputs()
+
+    discovered: dict[str, tuple[kg_forms.AssemblyIdentity, bytes]] = {}
+    unavailable: set[str] = set()
+    for name in sorted(required_names):
+        try:
+            result = kg_gac.discover_gac_assemblies(
+                assembly_names=(name,),
+                version=version,
+                gac_roots=(
+                    tuple(gac_roots) if gac_roots is not None else None
+                ),
+            )
+        except kg_gac.GacInventoryError as exc:
+            if exc.code == "ambiguous_version":
+                return source_unavailable_inputs()
+            unavailable.add(name)
+            continue
+        discovered.update(result)
+    if not discovered:
+        return source_unavailable_inputs()
+
+    any_unmapped = any(
+        not spec["declared_name"] and not spec["unresolved_assembly"]
+        for spec in specs
+    )
+    controllers_by_assembly: dict[str, set[str]] = {
+        name: set() for name in discovered
+    }
+    for spec in specs:
+        name = spec["declared_name"]
+        controller_type = spec["controller_type"]
+        if (
+            name in controllers_by_assembly
+            and isinstance(controller_type, str)
+            and controller_type
+        ):
+            controllers_by_assembly[name].add(controller_type)
+
+    factsets_by_assembly: dict[
+        str, tuple[dict[str, kg_forms.ControllerFactSet], dict[str, str]]
+    ] = {}
+    for name in sorted(discovered):
+        _identity, data = discovered[name]
+        targets = (
+            None
+            if any_unmapped
+            else (frozenset(controllers_by_assembly.get(name, ())) or None)
+        )
+        try:
+            factsets, record_tables = kg_pe.extract_assembly_facts(
+                data,
+                assembly_name=name,
+                target_controllers=targets,
+            )
+        except kg_pe.PeMetadataError:
+            unavailable.add(name)
+            continue
+        factsets_by_assembly[name] = (factsets, record_tables)
+
+    resolutions = []
+    for spec in specs:
+        declared_name = spec["declared_name"]
+        entry = (
+            factsets_by_assembly.get(declared_name)
+            if declared_name is not None
+            else None
+        )
+        if entry is None:
+            identity = None
+            factsets_for_form: dict[str, kg_forms.ControllerFactSet] = {}
+            record_tables_for_form: dict[str, str] = {}
+        else:
+            identity = discovered[declared_name][0]
+            factsets_for_form = dict(entry[0])
+            record_tables_for_form = dict(entry[1])
+        resolutions.append(
+            kg_forms.resolve_form_bindings(
+                form_id=spec["form_id"],
+                declared_assembly=declared_name,
+                controller_type=spec["controller_type"] or "",
+                controller_facts_by_type=factsets_for_form,
+                catalog_tables=catalog_tables,
+                assembly_identity=identity,
+                record_type_tables=record_tables_for_form,
+            )
+        )
+    assemblies = tuple(
+        discovered[name][0]
+        for name in sorted(discovered)
+        if name not in unavailable
+    )
+    return replace(
+        inputs,
+        winforms_resolutions=tuple(resolutions),
+        winforms_assemblies=assemblies,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="innova_reader.kg_build")
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--pillars", default="core")
+    parser.add_argument("--winforms-gac-version", default=None)
     parser.add_argument("--demo", action="store_true")
     args = parser.parse_args(argv)
 
@@ -3666,6 +4265,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             inputs = kg_sql_loader.load_graph_inputs_from_env(
                 pillars=requested_pillars
+            )
+        winforms_version = (
+            str(args.winforms_gac_version).strip()
+            if args.winforms_gac_version is not None
+            else ""
+        )
+        if winforms_version:
+            inputs = enrich_inputs_with_winforms_gac(
+                inputs, version=winforms_version
             )
         built_at = (
             datetime.now(timezone.utc)

@@ -465,6 +465,33 @@ DEVICE_ALARM_ERRORS_INVALID = {
         },
     },
 }
+PRODUCT_360_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 48,
+    "method": "tools/call",
+    "params": {
+        "name": "product_360",
+        "arguments": {"code": "SYN-RAW-001", "include_layouts": True},
+    },
+}
+PRODUCT_360_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 49,
+    "method": "tools/call",
+    "params": {
+        "name": "product_360",
+        "arguments": {"material_id": 9001},
+    },
+}
+REPORT_RUN_DISABLED = {
+    "jsonrpc": "2.0",
+    "id": 50,
+    "method": "tools/call",
+    "params": {
+        "name": "report_run",
+        "arguments": {"guiitem": 285, "lot": 5},
+    },
+}
 
 
 def _send(process, message):
@@ -566,6 +593,7 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_SYSTEM_LOGS", None)
     env.pop("INNOVA_INTEGRATION_LOGS", None)
     env.pop("INNOVA_ALARM_LOGS", None)
+    env.pop("INNOVA_REPORT_RUN", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
     graph_database = tmp_path / "demo-graph.sqlite"
@@ -600,6 +628,7 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "material_lookup",
             "order_lookup",
             "lot_lookup",
+            "product_360",
             "report_analyze",
             "lot_cross_report",
             "scale_incident_search",
@@ -617,6 +646,7 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "innova_graph_search",
             "innova_graph_neighbors",
             "innova_graph_impact",
+            "report_run",
         }
 
         _send(process, SEARCH)
@@ -987,6 +1017,24 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         )
         assert invalid_alarms["error"] == "invalid_only_active_alarms"
         assert set(invalid_alarms) == {"error", "detail"}
+
+        _send(process, PRODUCT_360_DEMO)
+        product = json.loads(
+            _reply(process, 48)["result"]["content"][0]["text"]
+        )
+        assert product["status"] == "ok"
+        assert product["demo"] is True
+        assert product["material"]["material"] == 9001
+        assert product["sections"]["packaging"]["returned_count"] == 2
+        assert product["sections"]["layouts"]["status"] == "available"
+        assert "layoutdata" not in json.dumps(product)
+
+        _send(process, REPORT_RUN_DISABLED)
+        report_run = json.loads(
+            _reply(process, 50)["result"]["content"][0]["text"]
+        )
+        assert report_run["error"] == "execution_disabled"
+        assert "INNOVA_REPORT_RUN=1" in report_run["detail"]
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
@@ -1006,6 +1054,7 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
     env.pop("INNOVA_GRAPH_DB", None)
+    env.pop("INNOVA_REPORT_RUN", None)
     process = subprocess.Popen(
         [sys.executable, "-B", "-m", "innova_reader"],
         cwd=ROOT,
@@ -1181,6 +1230,21 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert alarms["truncated"] is False
         assert "SENTINEL" not in json.dumps(alarms)
         assert "alarm log evidence" in alarms["warning"]
+
+        _send(process, PRODUCT_360_UNAVAILABLE)
+        product = json.loads(
+            _reply(process, 49)["result"]["content"][0]["text"]
+        )
+        assert product["error"] == "catalog_unavailable"
+        assert "INNOVA_SERVER" in product["detail"]
+        assert "SYN-RAW-001" not in json.dumps(product)
+
+        _send(process, REPORT_RUN_DISABLED)
+        report_run = json.loads(
+            _reply(process, 50)["result"]["content"][0]["text"]
+        )
+        assert report_run["error"] == "execution_disabled"
+        assert "INNOVA_REPORT_RUN=1" in report_run["detail"]
 
         assert list(tmp_path.glob("*.db")) == []
         assert list(tmp_path.glob("*.sqlite*")) == []

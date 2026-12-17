@@ -13,6 +13,12 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
+from .bounded_sql import (
+    BoundedQueryResult,
+    BoundedSqlError,
+    encoded_rows_byte_size,
+    execute_bounded_cursor,
+)
 from .catalog import Node
 from .device_status import SQL_INT_MAX, DeviceStatusError
 from .device_status_sql import read_device_status
@@ -32,7 +38,7 @@ from .incidents import (
     ScaleEvent,
     SourceUnavailable,
 )
-from . import observability, pivot_diagnostics
+from . import observability, pivot_diagnostics, report_runner
 from .observability import (
     AlarmEventRecord,
     DeviceAlarmErrorsRequest,
@@ -62,6 +68,15 @@ from .plant_lookups import (
     OrderRecord,
     PackagingLine,
 )
+from .product_360 import (
+    ChildFetchOutcome,
+    ContentSpecRecord,
+    CustomerOverrideRecord,
+    LayoutSummaryRecord,
+    MaterialCandidate,
+    Product360Request,
+    assemble_product_360,
+)
 from .sql_catalog import (
     SqlColumn,
     SqlRowCount,
@@ -77,6 +92,17 @@ CONNECTION_TIMEOUT = 15
 QUERY_TIMEOUT = 30
 SYSTEM_LOG_ERRORS_TIMEOUT = 15
 OBSERVABILITY_TIMEOUT = 15
+PRODUCT_360_QUERY_TIMEOUT = 3
+PRODUCT_360_MAX_CANDIDATES = 20
+PRODUCT_360_CANDIDATE_LIMIT = PRODUCT_360_MAX_CANDIDATES + 1
+_PRODUCT_360_CANDIDATE_READ_ROWS = PRODUCT_360_CANDIDATE_LIMIT + 1
+_PRODUCT_360_FIELD_PRECEDENCE = {
+    "code": 0,
+    "extcode": 1,
+    "custom_sapdescription1": 2,
+    "customer_extcode": 3,
+}
+PRODUCT_360_CHILD_MAX_BYTES = 64 * 1024
 _REGTIME_ID_TABLES = {
     "dbo.base_log": ("id", "regtime"),
     "dbo.itgr_wsstaging": ("id", "regtime"),
@@ -148,6 +174,12 @@ _ORDER = " ORDER BY n.parent, n.sequence, n.guinode"
 _MENU = _SELECT + " WHERE n.gui = 1" + _ORDER
 _MENU_INDEX = _SELECT_INDEX + " WHERE n.gui = 1" + _ORDER
 _FORM = _SELECT + " WHERE n.guiitem = ? AND n.guiitem IS NOT NULL" + _ORDER
+MAX_REPORT_DEFINITION_NODES = 50
+_FORM_DEFINITION_BOUNDED = _FORM.replace(
+    "SELECT n.guinode",
+    f"SELECT TOP ({MAX_REPORT_DEFINITION_NODES + 1}) n.guinode",
+    1,
+)
 _XML_CHUNK_SIZE = 200
 _LOOKUP_CHUNK_SIZE = 200
 MAX_ORDER_LINE_ROWS = 2000
@@ -173,6 +205,190 @@ _PACKAGING_SELECT = (
     " LEFT JOIN dbo.proc_materials AS pm ON pm.material = pl.packaging"
 )
 _PACKAGING_ORDER = " ORDER BY pl.parent, pl.sequence, pl.id"
+_PRODUCT_360_MATERIAL_COLUMNS = (
+    " m.material, m.code, m.name, m.shname, m.extcode, m.active,"
+    " m.systemtype, m.materialtype, mt.name AS materialtype_name, m.bom,"
+    " b.code AS bom_code, b.name AS bom_name,"
+    " m.pkweight, m.pieceweight, m.packsize, m.stacksize, m.palletpsize,"
+    " m.palletssize, m.pklength, m.pkwidth, m.pkheight, m.barcode,"
+    " m.itlabels, m.pklabels, m.stlabels, m.palabels, m.expire1, m.expire2,"
+    " m.expire3, m.modified,"
+    " m.itcontentspecs, m.pkcontentspecs,"
+    " m.itlayout, m.itlayout2, m.itlayout3, m.itlayout4, m.itlayout5,"
+    " m.itlayout6, m.itlayout7, m.itlayout8,"
+    " m.pklayout, m.pklayout2, m.pklayout3, m.pklayout4, m.pklayout5,"
+    " m.pklayout6, m.pklayout7, m.pklayout8,"
+    " m.stlayout, m.palayout"
+)
+_PRODUCT_360_MATERIAL_COLUMN_NAMES = (
+    "material",
+    "code",
+    "name",
+    "shname",
+    "extcode",
+    "active",
+    "systemtype",
+    "materialtype",
+    "materialtype_name",
+    "bom",
+    "bom_code",
+    "bom_name",
+    "pkweight",
+    "pieceweight",
+    "packsize",
+    "stacksize",
+    "palletpsize",
+    "palletssize",
+    "pklength",
+    "pkwidth",
+    "pkheight",
+    "barcode",
+    "itlabels",
+    "pklabels",
+    "stlabels",
+    "palabels",
+    "expire1",
+    "expire2",
+    "expire3",
+    "modified",
+    "itcontentspecs",
+    "pkcontentspecs",
+    "itlayout",
+    "itlayout2",
+    "itlayout3",
+    "itlayout4",
+    "itlayout5",
+    "itlayout6",
+    "itlayout7",
+    "itlayout8",
+    "pklayout",
+    "pklayout2",
+    "pklayout3",
+    "pklayout4",
+    "pklayout5",
+    "pklayout6",
+    "pklayout7",
+    "pklayout8",
+    "stlayout",
+    "palayout",
+)
+_PRODUCT_360_MATERIAL_FROM = (
+    " FROM dbo.proc_materials AS m WITH (NOLOCK)"
+    " LEFT JOIN dbo.proc_materialtypes AS mt WITH (NOLOCK)"
+    " ON mt.materialtype = m.materialtype"
+    " LEFT JOIN dbo.proc_boms AS b WITH (NOLOCK) ON b.bom = m.bom"
+)
+_PRODUCT_360_SAP_COLUMN_NAMES = _PRODUCT_360_MATERIAL_COLUMN_NAMES + (
+    "custom_sapdescription1",
+    "customer_extcode",
+)
+_PRODUCT_360_LAYOUT_FIELDS = (
+    ("itlayout", "item_layout"),
+    ("itlayout2", "item_layout"),
+    ("itlayout3", "item_layout"),
+    ("itlayout4", "item_layout"),
+    ("itlayout5", "item_layout"),
+    ("itlayout6", "item_layout"),
+    ("itlayout7", "item_layout"),
+    ("itlayout8", "item_layout"),
+    ("pklayout", "pack_layout"),
+    ("pklayout2", "pack_layout"),
+    ("pklayout3", "pack_layout"),
+    ("pklayout4", "pack_layout"),
+    ("pklayout5", "pack_layout"),
+    ("pklayout6", "pack_layout"),
+    ("pklayout7", "pack_layout"),
+    ("pklayout8", "pack_layout"),
+    ("stlayout", "stack_layout"),
+    ("palayout", "pallet_layout"),
+)
+_PRODUCT_360_CUSTOMER_LAYOUT_FIELDS = tuple(
+    (name, f"customer_{role}")
+    for name, role in _PRODUCT_360_LAYOUT_FIELDS
+)
+_PRODUCT_360_PACKAGING_COLUMNS = (
+    "pl.parent, pl.sequence, pl.packaging, pm.code, pm.name,"
+    " pl.[count], pl.custom_pkweight, pl.custom_istare, pm.pkweight"
+)
+_PRODUCT_360_PACKAGING_COLUMN_NAMES = (
+    "parent",
+    "sequence",
+    "packaging",
+    "code",
+    "name",
+    "count",
+    "custom_pkweight",
+    "custom_istare",
+    "pkweight",
+)
+_PRODUCT_360_PACKAGING_ORDER = " ORDER BY pl.parent, pl.sequence, pl.id"
+_PRODUCT_360_OVERRIDE_COLUMNS = (
+    "mc.id, mc.material, mc.customer, bc.code AS customer_code,"
+    " bc.name AS customer_name, mc.name, mc.active, mc.bom,"
+    " mc.custom_sapdescription1, mc.itcontentspecs, mc.pkcontentspecs,"
+    " mc.itlayout, mc.itlayout2, mc.itlayout3, mc.itlayout4, mc.itlayout5,"
+    " mc.itlayout6, mc.itlayout7, mc.itlayout8,"
+    " mc.pklayout, mc.pklayout2, mc.pklayout3, mc.pklayout4, mc.pklayout5,"
+    " mc.pklayout6, mc.pklayout7, mc.pklayout8,"
+    " mc.stlayout, mc.palayout"
+)
+_PRODUCT_360_OVERRIDE_COLUMN_NAMES = (
+    "id",
+    "material",
+    "customer",
+    "customer_code",
+    "customer_name",
+    "name",
+    "active",
+    "bom",
+    "custom_sapdescription1",
+    "itcontentspecs",
+    "pkcontentspecs",
+    "itlayout",
+    "itlayout2",
+    "itlayout3",
+    "itlayout4",
+    "itlayout5",
+    "itlayout6",
+    "itlayout7",
+    "itlayout8",
+    "pklayout",
+    "pklayout2",
+    "pklayout3",
+    "pklayout4",
+    "pklayout5",
+    "pklayout6",
+    "pklayout7",
+    "pklayout8",
+    "stlayout",
+    "palayout",
+)
+_PRODUCT_360_SPEC_COLUMNS = (
+    "cs.contentspec, cs.code, cs.name, cs.active, cs.nominalmin,"
+    " cs.nominalmax, cs.nominalfix, cs.nomunit, cs.cntmin, cs.cntmax,"
+    " cs.tare"
+)
+_PRODUCT_360_SPEC_COLUMN_NAMES = (
+    "contentspec",
+    "code",
+    "name",
+    "active",
+    "nominalmin",
+    "nominalmax",
+    "nominalfix",
+    "nomunit",
+    "cntmin",
+    "cntmax",
+    "tare",
+)
+_PRODUCT_360_LAYOUT_COLUMNS = "l.layout, l.code, l.name, l.active, l.mediatype"
+_PRODUCT_360_LAYOUT_COLUMN_NAMES = (
+    "layout",
+    "code",
+    "name",
+    "active",
+    "mediatype",
+)
 _ORDER_SELECT = (
     "SELECT o.[order], o.code, o.name, o.extcode, o.active, o.orderstatus,"
     " o.ordertype, o.priority, o.validfrom, o.validto, o.begtime, o.endtime,"
@@ -378,6 +594,135 @@ def _material_record(
         expire3=_json_value(row[28]),
         modified=_json_value(row[29]),
         packaging=packaging,
+    )
+
+
+def _product_360_row_dicts(
+    columns: Sequence[str], rows: Sequence[Sequence[Any]]
+) -> list[dict[str, Any]]:
+    names = [str(column).strip().lower() for column in columns]
+    return [dict(zip(names, row)) for row in rows]
+
+
+def _product_360_matches(value: Any, code: str | None) -> bool:
+    return (
+        isinstance(value, str)
+        and isinstance(code, str)
+        and value.casefold() == code.casefold()
+    )
+
+
+def _product_360_positive_id(value: Any) -> int | None:
+    parsed = _optional_cell_int(value)
+    if parsed is None or parsed < 1:
+        return None
+    return parsed
+
+
+def _product_360_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    return bool(value)
+
+
+def _product_360_collect_spec_ids(
+    values: Mapping[str, Any], target: list[int]
+) -> None:
+    for field_name in ("itcontentspecs", "pkcontentspecs"):
+        spec_id = _product_360_positive_id(values.get(field_name))
+        if spec_id is not None and spec_id not in target:
+            target.append(spec_id)
+
+
+def _product_360_collect_layout_roles(
+    values: Mapping[str, Any],
+    fields: Sequence[tuple[str, str]],
+    target: dict[int, list[str]],
+) -> None:
+    for field_name, role in fields:
+        layout_id = _product_360_positive_id(values.get(field_name))
+        if layout_id is None:
+            continue
+        roles = target.setdefault(layout_id, [])
+        if role not in roles:
+            roles.append(role)
+
+
+def _product_360_candidate(
+    values: Mapping[str, Any], matched_field: str
+) -> MaterialCandidate:
+    return MaterialCandidate(
+        material=_cell_int(values.get("material")),
+        code=_optional_cell_text(values.get("code")),
+        extcode=_optional_cell_text(values.get("extcode")),
+        name=_optional_cell_text(values.get("name")),
+        active=bool(values.get("active")),
+        matched_field=matched_field,
+    )
+
+
+def _product_360_material_record(values: Mapping[str, Any]) -> MaterialRecord:
+    row = tuple(
+        values.get(name) for name in _PRODUCT_360_MATERIAL_COLUMN_NAMES
+    )
+    return _material_record(row)
+
+
+def _product_360_query_by_ids(
+    cursor: Any,
+    build_statement: Callable[[str], str],
+    ids: Sequence[int],
+    *,
+    expected_columns: Sequence[str],
+    max_rows: int,
+    max_bytes: int,
+) -> BoundedQueryResult:
+    collected: list[tuple[Any, ...]] = []
+    columns: tuple[str, ...] = ()
+    truncated = False
+    reason: str | None = None
+    for chunk in _chunks(ids, _LOOKUP_CHUNK_SIZE):
+        remaining = max_rows + 1 - len(collected)
+        if remaining < 1:
+            truncated = True
+            reason = reason or "row_limit"
+            break
+        if collected:
+            remaining_bytes = (
+                max_bytes - encoded_rows_byte_size(collected) + 1
+            )
+        else:
+            remaining_bytes = max_bytes
+        if remaining_bytes < 1:
+            truncated = True
+            reason = reason or "byte_limit"
+            break
+        placeholders = ", ".join("?" for _ in chunk)
+        result = execute_bounded_cursor(
+            cursor,
+            build_statement(placeholders),
+            [remaining + 1, *chunk],
+            max_rows=remaining,
+            max_bytes=remaining_bytes,
+            expected_columns=expected_columns,
+        )
+        columns = result.columns
+        collected.extend(result.rows)
+        if result.truncated:
+            truncated = True
+            reason = result.truncation_reason
+            break
+    if len(collected) > max_rows:
+        collected = collected[:max_rows]
+        truncated = True
+        reason = reason or "row_limit"
+    return BoundedQueryResult(
+        columns=columns,
+        rows=tuple(collected),
+        returned_count=len(collected),
+        truncated=truncated,
+        truncation_reason=reason,
+        byte_size=encoded_rows_byte_size(collected),
     )
 
 
@@ -995,6 +1340,23 @@ class SqlCatalog:
             return []
         return self._fetch(_FORM, (int(guiitem),))
 
+    def form_definition_bounded(self, guiitem: int) -> list[Node]:
+        """Fetch at most 50 shared form definition rows for one guiitem, failing on overflow."""
+        if isinstance(guiitem, bool) or not isinstance(guiitem, int) or guiitem < 1:
+            raise ValueError("guiitem must be a positive integer")
+
+        def action(cursor: Any) -> list[Node]:
+            cursor.execute(_FORM_DEFINITION_BOUNDED, [guiitem])
+            rows = cursor.fetchmany(MAX_REPORT_DEFINITION_NODES + 1)
+            if len(rows) > MAX_REPORT_DEFINITION_NODES:
+                raise report_runner.ReportRunnerError(
+                    "definition_drift",
+                    "report definition exceeded bounded node limit",
+                )
+            return [_node(row) for row in rows]
+
+        return self._read(action)
+
     def _metadata(
         self,
         statement: str,
@@ -1160,6 +1522,486 @@ class SqlCatalog:
             return records, has_more
 
         return self._read(action)
+
+    def product_360(self, request: Product360Request) -> dict[str, Any]:
+        """Assemble one bounded Product 360 view with a 3-second timeout."""
+        if not isinstance(request, Product360Request):
+            raise ValueError("request must be a Product360Request")
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = PRODUCT_360_QUERY_TIMEOUT
+            with connection:
+                cursor = connection.cursor()
+                return self._product_360_with_cursor(cursor, request)
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
+
+    def _product_360_with_cursor(
+        self, cursor: Any, request: Product360Request
+    ) -> dict[str, Any]:
+        def material_query(
+            statement: str,
+            params: Sequence[Any],
+            expected_columns: Sequence[str],
+            max_rows: int,
+        ) -> BoundedQueryResult:
+            try:
+                return execute_bounded_cursor(
+                    cursor,
+                    statement,
+                    params,
+                    max_rows=max_rows,
+                    max_bytes=PRODUCT_360_CHILD_MAX_BYTES,
+                    expected_columns=expected_columns,
+                )
+            except BoundedSqlError as exc:
+                raise CatalogUnavailable(
+                    f"Innova catalog query failed ({exc.code})"
+                ) from None
+
+        candidates: list[MaterialCandidate] = []
+        resolved_values: dict[str, Any] | None = None
+        candidates_truncated = False
+
+        if request.material_id is not None:
+            statement = (
+                "SELECT TOP (?)"
+                + _PRODUCT_360_MATERIAL_COLUMNS
+                + _PRODUCT_360_MATERIAL_FROM
+                + " WHERE m.material = ?"
+                + " ORDER BY m.material"
+            )
+            result = material_query(
+                statement,
+                [2, request.material_id],
+                _PRODUCT_360_MATERIAL_COLUMN_NAMES,
+                1,
+            )
+            if (
+                result.returned_count == 0
+                and result.truncated
+                and result.truncation_reason == "byte_limit"
+            ):
+                raise CatalogUnavailable(
+                    "Product 360 root row exceeded payload byte limit"
+                )
+            for values in _product_360_row_dicts(result.columns, result.rows):
+                resolved_values = values
+                candidates = [
+                    _product_360_candidate(values, "material")
+                ]
+                break
+        else:
+            direct_statement = (
+                "SELECT TOP (?)"
+                + _PRODUCT_360_MATERIAL_COLUMNS
+                + _PRODUCT_360_MATERIAL_FROM
+                + " WHERE (m.code = ? OR m.extcode = ?)"
+                + " ORDER BY m.material"
+            )
+            direct_result = material_query(
+                direct_statement,
+                [
+                    PRODUCT_360_CANDIDATE_LIMIT,
+                    request.code,
+                    request.code,
+                ],
+                _PRODUCT_360_MATERIAL_COLUMN_NAMES,
+                _PRODUCT_360_CANDIDATE_READ_ROWS,
+            )
+            if (
+                direct_result.returned_count == 0
+                and direct_result.truncated
+                and direct_result.truncation_reason == "byte_limit"
+            ):
+                raise CatalogUnavailable(
+                    "Product 360 root row exceeded payload byte limit"
+                )
+
+            sap_statement = (
+                "SELECT TOP (?)"
+                + _PRODUCT_360_MATERIAL_COLUMNS
+                + ", ranked.custom_sapdescription1, ranked.customer_extcode"
+                + " FROM ("
+                + " SELECT mc.material,"
+                + " MIN(CASE WHEN mc.custom_sapdescription1 = ?"
+                + " THEN mc.custom_sapdescription1 END)"
+                + " AS custom_sapdescription1,"
+                + " MIN(CASE WHEN mc.extcode = ? THEN mc.extcode END)"
+                + " AS customer_extcode"
+                + " FROM dbo.proc_materialc AS mc WITH (NOLOCK)"
+                + " WHERE mc.custom_sapdescription1 = ? OR mc.extcode = ?"
+                + " GROUP BY mc.material"
+                + ") AS ranked"
+                + " INNER JOIN dbo.proc_materials AS m WITH (NOLOCK)"
+                + " ON m.material = ranked.material"
+                + " LEFT JOIN dbo.proc_materialtypes AS mt WITH (NOLOCK)"
+                + " ON mt.materialtype = m.materialtype"
+                + " LEFT JOIN dbo.proc_boms AS b WITH (NOLOCK)"
+                + " ON b.bom = m.bom"
+                + " ORDER BY m.material"
+            )
+            sap_result = material_query(
+                sap_statement,
+                [
+                    PRODUCT_360_CANDIDATE_LIMIT,
+                    request.code,
+                    request.code,
+                    request.code,
+                    request.code,
+                ],
+                _PRODUCT_360_SAP_COLUMN_NAMES,
+                _PRODUCT_360_CANDIDATE_READ_ROWS,
+            )
+            if (
+                sap_result.returned_count == 0
+                and sap_result.truncated
+                and sap_result.truncation_reason == "byte_limit"
+            ):
+                raise CatalogUnavailable(
+                    "Product 360 root row exceeded payload byte limit"
+                )
+
+            entries: dict[
+                int, tuple[MaterialCandidate, dict[str, Any]]
+            ] = {}
+
+            def add_entry(
+                values: Mapping[str, Any], matched_field: str
+            ) -> None:
+                material_key = _cell_int(
+                    values.get("material"), default=-1
+                )
+                candidate = _product_360_candidate(values, matched_field)
+                existing = entries.get(material_key)
+                if existing is None or _PRODUCT_360_FIELD_PRECEDENCE[
+                    matched_field
+                ] < _PRODUCT_360_FIELD_PRECEDENCE[
+                    existing[0].matched_field
+                ]:
+                    entries[material_key] = (candidate, dict(values))
+
+            for values in _product_360_row_dicts(
+                direct_result.columns, direct_result.rows
+            ):
+                matched_field = (
+                    "code"
+                    if _product_360_matches(values.get("code"), request.code)
+                    else "extcode"
+                )
+                add_entry(values, matched_field)
+
+            for values in _product_360_row_dicts(
+                sap_result.columns, sap_result.rows
+            ):
+                matched_field = (
+                    "custom_sapdescription1"
+                    if _product_360_matches(
+                        values.get("custom_sapdescription1"), request.code
+                    )
+                    else "customer_extcode"
+                )
+                add_entry(values, matched_field)
+
+            ordered_keys = sorted(entries)
+            candidates = [entries[key][0] for key in ordered_keys]
+            candidates_truncated = (
+                direct_result.truncated
+                or sap_result.truncated
+                or len(candidates) > PRODUCT_360_MAX_CANDIDATES
+            )
+            if len(candidates) > PRODUCT_360_MAX_CANDIDATES:
+                candidates = candidates[:PRODUCT_360_MAX_CANDIDATES]
+            if len(candidates) == 1 and not candidates_truncated:
+                resolved_values = entries[ordered_keys[0]][1]
+
+        if (
+            len(candidates) != 1
+            or resolved_values is None
+            or candidates_truncated
+        ):
+            return assemble_product_360(
+                request=request,
+                candidates=candidates,
+                candidates_truncated=candidates_truncated,
+                material=None,
+            )
+
+        material = _product_360_material_record(resolved_values)
+        spec_ids: list[int] = []
+        layout_roles: dict[int, list[str]] = {}
+        _product_360_collect_spec_ids(resolved_values, spec_ids)
+        _product_360_collect_layout_roles(
+            resolved_values,
+            _PRODUCT_360_LAYOUT_FIELDS,
+            layout_roles,
+        )
+
+        def run_child(
+            statement: str,
+            params: Sequence[Any],
+            expected_columns: Sequence[str],
+        ) -> BoundedQueryResult | None:
+            try:
+                return execute_bounded_cursor(
+                    cursor,
+                    statement,
+                    params,
+                    max_rows=request.max_children,
+                    max_bytes=PRODUCT_360_CHILD_MAX_BYTES,
+                    expected_columns=expected_columns,
+                )
+            except BoundedSqlError:
+                return None
+
+        def outcome(
+            result: BoundedQueryResult | None,
+            items: Sequence[Any],
+        ) -> ChildFetchOutcome:
+            if result is None:
+                return ChildFetchOutcome(status="unavailable")
+            item_tuple = tuple(items)
+            return ChildFetchOutcome(
+                status="available" if item_tuple else "empty",
+                items=item_tuple,
+                truncated=result.truncated,
+                truncation_reason=result.truncation_reason,
+                narrow_by=("max_children",) if result.truncated else (),
+            )
+
+        def fetch_packaging(
+            _material: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            statement = (
+                "SELECT TOP (?) "
+                + _PRODUCT_360_PACKAGING_COLUMNS
+                + " FROM dbo.proc_packagingl AS pl WITH (NOLOCK)"
+                + " LEFT JOIN dbo.proc_materials AS pm WITH (NOLOCK)"
+                + " ON pm.material = pl.packaging"
+                + " WHERE pl.parent = ?"
+                + _PRODUCT_360_PACKAGING_ORDER
+            )
+            result = run_child(
+                statement,
+                [request.max_children + 1, material.material],
+                _PRODUCT_360_PACKAGING_COLUMN_NAMES,
+            )
+            if result is None:
+                return ChildFetchOutcome(status="unavailable")
+            return outcome(
+                result,
+                [_packaging_line(row) for row in result.rows],
+            )
+
+        def fetch_customer_overrides(
+            _material: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            statement = (
+                "SELECT TOP (?) "
+                + _PRODUCT_360_OVERRIDE_COLUMNS
+                + " FROM dbo.proc_materialc AS mc WITH (NOLOCK)"
+                + " LEFT JOIN dbo.base_companies AS bc WITH (NOLOCK)"
+                + " ON bc.company = mc.customer"
+                + " WHERE mc.material = ?"
+            )
+            params: list[Any] = [
+                request.max_children + 1,
+                material.material,
+            ]
+            if request.customer_id is not None:
+                statement += " AND mc.customer = ?"
+                params.append(request.customer_id)
+            statement += " ORDER BY mc.customer, mc.id"
+            result = run_child(
+                statement, params, _PRODUCT_360_OVERRIDE_COLUMN_NAMES
+            )
+            if result is None:
+                return ChildFetchOutcome(status="unavailable")
+            records: list[CustomerOverrideRecord] = []
+            for values in _product_360_row_dicts(
+                result.columns, result.rows
+            ):
+                _product_360_collect_spec_ids(values, spec_ids)
+                _product_360_collect_layout_roles(
+                    values,
+                    _PRODUCT_360_CUSTOMER_LAYOUT_FIELDS,
+                    layout_roles,
+                )
+                records.append(
+                    CustomerOverrideRecord(
+                        record_id=_optional_cell_int(values.get("id")),
+                        material=_optional_cell_int(
+                            values.get("material")
+                        ),
+                        customer=_optional_cell_int(
+                            values.get("customer")
+                        ),
+                        customer_code=_optional_cell_text(
+                            values.get("customer_code")
+                        ),
+                        customer_name=_optional_cell_text(
+                            values.get("customer_name")
+                        ),
+                        name=_optional_cell_text(values.get("name")),
+                        active=_product_360_optional_bool(
+                            values.get("active")
+                        ),
+                        custom_sapdescription1=_optional_cell_text(
+                            values.get("custom_sapdescription1")
+                        ),
+                        item_content_spec=_optional_cell_int(
+                            values.get("itcontentspecs")
+                        ),
+                        pack_content_spec=_optional_cell_int(
+                            values.get("pkcontentspecs")
+                        ),
+                        layout_id=_optional_cell_int(
+                            values.get("itlayout")
+                        ),
+                        bom=_optional_cell_int(values.get("bom")),
+                    )
+                )
+            return outcome(result, records)
+
+        def fetch_content_specs(
+            _material: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            ids = sorted(spec_ids)
+            if not ids:
+                return ChildFetchOutcome(status="empty")
+
+            def build(placeholders: str) -> str:
+                return (
+                    "SELECT TOP (?) "
+                    + _PRODUCT_360_SPEC_COLUMNS
+                    + " FROM dbo.proc_contentspecs AS cs WITH (NOLOCK)"
+                    + f" WHERE cs.contentspec IN ({placeholders})"
+                    + " ORDER BY cs.contentspec"
+                )
+
+            try:
+                result = _product_360_query_by_ids(
+                    cursor,
+                    build,
+                    ids,
+                    expected_columns=_PRODUCT_360_SPEC_COLUMN_NAMES,
+                    max_rows=request.max_children,
+                    max_bytes=PRODUCT_360_CHILD_MAX_BYTES,
+                )
+            except BoundedSqlError:
+                return ChildFetchOutcome(status="unavailable")
+            records: list[ContentSpecRecord] = []
+            for values in _product_360_row_dicts(
+                result.columns, result.rows
+            ):
+                records.append(
+                    ContentSpecRecord(
+                        contentspec=_optional_cell_int(
+                            values.get("contentspec")
+                        ),
+                        code=_optional_cell_text(values.get("code")),
+                        name=_optional_cell_text(values.get("name")),
+                        active=_product_360_optional_bool(
+                            values.get("active")
+                        ),
+                        nominal_min=_optional_cell_text(
+                            values.get("nominalmin")
+                        ),
+                        nominal_max=_optional_cell_text(
+                            values.get("nominalmax")
+                        ),
+                        nominal_fix=_optional_cell_text(
+                            values.get("nominalfix")
+                        ),
+                        unit=_optional_cell_text(values.get("nomunit")),
+                        count_min=_optional_cell_int(
+                            values.get("cntmin")
+                        ),
+                        count_max=_optional_cell_int(
+                            values.get("cntmax")
+                        ),
+                        tare=_optional_cell_text(values.get("tare")),
+                    )
+                )
+            return outcome(result, records)
+
+        def fetch_layouts(
+            _material: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            ids = sorted(layout_roles)
+            if not ids:
+                return ChildFetchOutcome(status="empty")
+
+            def build(placeholders: str) -> str:
+                return (
+                    "SELECT TOP (?) "
+                    + _PRODUCT_360_LAYOUT_COLUMNS
+                    + " FROM dbo.proc_layouts AS l WITH (NOLOCK)"
+                    + f" WHERE l.layout IN ({placeholders})"
+                    + " ORDER BY l.layout"
+                )
+
+            try:
+                result = _product_360_query_by_ids(
+                    cursor,
+                    build,
+                    ids,
+                    expected_columns=_PRODUCT_360_LAYOUT_COLUMN_NAMES,
+                    max_rows=request.max_children,
+                    max_bytes=PRODUCT_360_CHILD_MAX_BYTES,
+                )
+            except BoundedSqlError:
+                return ChildFetchOutcome(status="unavailable")
+            records: list[LayoutSummaryRecord] = []
+            for values in _product_360_row_dicts(
+                result.columns, result.rows
+            ):
+                layout_id = _optional_cell_int(values.get("layout"))
+                roles = (
+                    layout_roles.get(layout_id, ())
+                    if layout_id is not None
+                    else ()
+                )
+                records.append(
+                    LayoutSummaryRecord(
+                        layout=layout_id,
+                        code=_optional_cell_text(values.get("code")),
+                        name=_optional_cell_text(values.get("name")),
+                        active=_product_360_optional_bool(
+                            values.get("active")
+                        ),
+                        media_type=_optional_cell_int(
+                            values.get("mediatype")
+                        ),
+                        role=(
+                            ",".join(dict.fromkeys(roles))
+                            if roles
+                            else None
+                        ),
+                    )
+                )
+            return outcome(result, records)
+
+        return assemble_product_360(
+            request=request,
+            candidates=candidates,
+            material=material,
+            fetch_packaging=fetch_packaging,
+            fetch_customer_overrides=fetch_customer_overrides,
+            fetch_content_specs=fetch_content_specs,
+            fetch_layouts=fetch_layouts,
+        )
 
     def order_lookup(
         self, request: OrderLookupRequest
@@ -1942,6 +2784,48 @@ class SqlCatalog:
             "device_records": device_records,
             "truncated": truncated,
         }
+
+    def execute_approved_report(
+        self, prepared: report_runner.PreparedReportRun
+    ) -> BoundedQueryResult:
+        """Run one prepared approved report variant with strict containment."""
+        if not isinstance(prepared, report_runner.PreparedReportRun):
+            raise ValueError("prepared must be a PreparedReportRun")
+        try:
+            import pyodbc
+        except ImportError:
+            raise CatalogUnavailable("pyodbc is not installed") from None
+        try:
+            connection = pyodbc.connect(
+                self._connection_string,
+                readonly=True,
+                timeout=CONNECTION_TIMEOUT,
+            )
+            connection.timeout = prepared.spec.query_timeout_seconds
+            with connection:
+                cursor = connection.cursor()
+                return execute_bounded_cursor(
+                    cursor,
+                    prepared.sql,
+                    prepared.params,
+                    max_rows=prepared.request.max_rows,
+                    max_bytes=prepared.spec.max_payload_bytes,
+                    expected_columns=prepared.spec.approved_output_columns,
+                )
+        except BoundedSqlError as exc:
+            if exc.code == "schema_mismatch":
+                raise report_runner.ReportRunnerError(
+                    "schema_mismatch",
+                    "query columns do not match the approved report schema",
+                ) from None
+            raise CatalogUnavailable(
+                f"Innova report query failed ({exc.code})"
+            ) from None
+        except pyodbc.Error as exc:
+            # Deliberately drops the message: it can echo the server or SQL.
+            raise CatalogUnavailable(
+                f"Innova catalog query failed ({type(exc).__name__})"
+            ) from None
 
     def execute_readonly(
         self,

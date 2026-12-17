@@ -11,6 +11,7 @@ no production data is embedded here.
 
 from __future__ import annotations
 
+import hashlib
 import html
 from dataclasses import replace
 from datetime import datetime
@@ -56,6 +57,15 @@ from .plant_lookups import (
     OrderLookupRequest,
     OrderRecord,
     PackagingLine,
+)
+from .product_360 import (
+    ChildFetchOutcome,
+    ContentSpecRecord,
+    CustomerOverrideRecord,
+    LayoutSummaryRecord,
+    MaterialCandidate,
+    Product360Request,
+    assemble_product_360,
 )
 from .sql_catalog import (
     SqlColumn,
@@ -559,6 +569,143 @@ _DEMO_MATERIALS: tuple[MaterialRecord, ...] = (
 
 _DEMO_MATERIALS_BY_ID = {
     record.material: record for record in _DEMO_MATERIALS
+}
+_DEMO_PRODUCT_360_MATERIALS: tuple[MaterialRecord, ...] = _DEMO_MATERIALS + (
+    _demo_material(
+        9006,
+        "SYN-DUP-001",
+        "Synthetic duplicate code material",
+        "Duplicate A",
+        "EXT-DUP-001",
+    ),
+    _demo_material(
+        9007,
+        "SYN-OTHER-001",
+        "Synthetic duplicate extcode material",
+        "Duplicate B",
+        "SYN-DUP-001",
+    ),
+)
+_DEMO_PRODUCT_360_MATERIALS_BY_ID = {
+    record.material: record for record in _DEMO_PRODUCT_360_MATERIALS
+}
+_DEMO_PRODUCT_360_OVERRIDES: tuple[CustomerOverrideRecord, ...] = (
+    CustomerOverrideRecord(
+        record_id=1,
+        material=9001,
+        customer=77,
+        customer_code="CUST-77",
+        customer_name="Synthetic customer 77",
+        name="Customer 77 frozen block",
+        active=True,
+        custom_sapdescription1="1411173",
+        item_content_spec=501,
+        pack_content_spec=502,
+        layout_id=601,
+        bom=9100,
+    ),
+    CustomerOverrideRecord(
+        record_id=2,
+        material=9001,
+        customer=88,
+        customer_code="CUST-88",
+        customer_name="Synthetic customer 88",
+        name="Customer 88 frozen block",
+        active=True,
+        custom_sapdescription1="SAP-88-DESC",
+        item_content_spec=501,
+        pack_content_spec=503,
+        layout_id=602,
+        bom=9100,
+    ),
+    CustomerOverrideRecord(
+        record_id=3,
+        material=9002,
+        customer=77,
+        customer_code="CUST-77",
+        customer_name="Synthetic customer 77",
+        name="Customer 77 chilled block",
+        active=False,
+        custom_sapdescription1="SAP-77-CHILLED",
+        item_content_spec=502,
+        pack_content_spec=None,
+        layout_id=602,
+        bom=None,
+    ),
+)
+_DEMO_PRODUCT_360_CONTENT_SPECS: dict[int, ContentSpecRecord] = {
+    501: ContentSpecRecord(
+        contentspec=501,
+        code="SPEC-501",
+        name="Net weight 10 kg range",
+        active=True,
+        nominal_min="9.5",
+        nominal_max="10.5",
+        nominal_fix=None,
+        unit="kg",
+        count_min=1,
+        count_max=20,
+        tare="0.05",
+    ),
+    502: ContentSpecRecord(
+        contentspec=502,
+        code="SPEC-502",
+        name="Piece count 6 units",
+        active=True,
+        nominal_min=None,
+        nominal_max=None,
+        nominal_fix="6",
+        unit="units",
+        count_min=6,
+        count_max=6,
+        tare="0.00",
+    ),
+    503: ContentSpecRecord(
+        contentspec=503,
+        code="SPEC-503",
+        name="Legacy net weight",
+        active=False,
+        nominal_min="19.5",
+        nominal_max="20.5",
+        nominal_fix=None,
+        unit="kg",
+        count_min=1,
+        count_max=10,
+        tare="0.10",
+    ),
+}
+_DEMO_PRODUCT_360_LAYOUTS: dict[int, LayoutSummaryRecord] = {
+    601: LayoutSummaryRecord(
+        layout=601,
+        code="LAY-601",
+        name="Synthetic item label",
+        active=True,
+        media_type=1,
+    ),
+    602: LayoutSummaryRecord(
+        layout=602,
+        code="LAY-602",
+        name="Synthetic pack label",
+        active=True,
+        media_type=1,
+    ),
+    603: LayoutSummaryRecord(
+        layout=603,
+        code="LAY-603",
+        name="Synthetic legacy label",
+        active=False,
+        media_type=2,
+    ),
+}
+_DEMO_PRODUCT_360_SPEC_LINKS: dict[int, tuple[int, ...]] = {
+    9001: (501, 502),
+    9002: (502,),
+    9004: (503,),
+}
+_DEMO_PRODUCT_360_LAYOUT_LINKS: dict[int, tuple[tuple[int, str], ...]] = {
+    9001: ((601, "item_layout"), (602, "pack_layout")),
+    9002: ((602, "pack_layout"),),
+    9004: ((603, "item_layout"),),
 }
 
 
@@ -1369,7 +1516,20 @@ def _payload_score(xmldata: str | None) -> tuple[bool, bool]:
 
 
 _DEMO_GRAPH_BUILT_AT = "2026-12-15T00:00:00+00:00"
-_DEMO_GRAPH_PILLARS = ("cosecha", "sap_packing", "scale", "integration")
+
+
+def _demo_wf_evidence_ref(role: str, table_id: str) -> str:
+    digest = hashlib.sha256(
+        f"demo|{role}|{table_id}".encode("ascii")
+    ).hexdigest()[:24]
+    return f"wf:{digest}"
+_DEMO_GRAPH_PILLARS = (
+    "cosecha",
+    "sap_packing",
+    "scale",
+    "integration",
+    "winforms",
+)
 
 
 def _build_demo_graph() -> tuple[
@@ -1418,6 +1578,44 @@ def _build_demo_graph() -> tuple[
             "table",
             "cosecha",
             "dbo.proc_lots",
+            "sys.tables",
+        ),
+        GraphNode(
+            "form:274",
+            "form",
+            "sap_packing",
+            "Órdenes de producción",
+            "dbo.base_guiitems",
+            code="TFrmProductionOrders",
+            attributes={
+                "binding_status": "resolved",
+                "binding_origin": "direct",
+                "primary_table": "dbo.proc_orders",
+                "detail_count": 1,
+                "lookup_count": 1,
+                "assembly_version": "5.9.4.0",
+                "binding_reasons": [],
+            },
+        ),
+        GraphNode(
+            "table:dbo.proc_orders",
+            "table",
+            "sap_packing",
+            "dbo.proc_orders",
+            "sys.tables",
+        ),
+        GraphNode(
+            "table:dbo.proc_orderl",
+            "table",
+            "sap_packing",
+            "dbo.proc_orderl",
+            "sys.tables",
+        ),
+        GraphNode(
+            "table:dbo.base_partners",
+            "table",
+            "sap_packing",
+            "dbo.base_partners",
             "sys.tables",
         ),
         GraphNode(
@@ -1537,6 +1735,35 @@ def _build_demo_graph() -> tuple[
             impact_reverse=True,
         ),
         GraphEdge(
+            "form:274",
+            "table:dbo.proc_orders",
+            "primary_table",
+            "static_parse",
+            "dependency",
+            _demo_wf_evidence_ref("primary", "dbo.proc_orders"),
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "form:274",
+            "table:dbo.proc_orderl",
+            "detail_table",
+            "static_parse",
+            "dependency",
+            _demo_wf_evidence_ref("detail", "dbo.proc_orderl"),
+            impact_reverse=True,
+            impact_forward=True,
+        ),
+        GraphEdge(
+            "form:274",
+            "table:dbo.base_partners",
+            "lookup_table",
+            "static_parse",
+            "reference",
+            _demo_wf_evidence_ref("lookup", "dbo.base_partners"),
+            path_allowed=False,
+        ),
+        GraphEdge(
             "unitop:104",
             "script:21",
             "executes_script",
@@ -1633,6 +1860,7 @@ def _build_demo_graph() -> tuple[
         source_hash=source_hash,
         pillars=_DEMO_GRAPH_PILLARS,
         demo=True,
+        schema_version=kg_model.ENRICHED_SCHEMA_VERSION,
     )
     return snapshot, nodes, edges
 
@@ -1850,6 +2078,199 @@ class DemoCatalog:
         visible = matches[start : start + request.page_size]
         has_more = start + len(visible) < len(matches)
         return visible, has_more
+
+    def product_360(self, request: Product360Request) -> dict[str, Any]:
+        if not isinstance(request, Product360Request):
+            raise ValueError("request must be a Product360Request")
+
+        def candidate(
+            record: MaterialRecord, matched_field: str
+        ) -> MaterialCandidate:
+            return MaterialCandidate(
+                material=(
+                    record.material
+                    if isinstance(record.material, int)
+                    else 0
+                ),
+                code=(
+                    record.code if isinstance(record.code, str) else None
+                ),
+                extcode=(
+                    record.extcode
+                    if isinstance(record.extcode, str)
+                    else None
+                ),
+                name=(
+                    record.name if isinstance(record.name, str) else None
+                ),
+                active=record.active,
+                matched_field=matched_field,
+            )
+
+        code = request.code or ""
+        candidates: list[MaterialCandidate] = []
+        material: MaterialRecord | None = None
+        field_precedence = {
+            "code": 0,
+            "extcode": 1,
+            "custom_sapdescription1": 2,
+            "customer_extcode": 3,
+        }
+        if request.material_id is not None:
+            for record in _DEMO_PRODUCT_360_MATERIALS:
+                if record.material == request.material_id:
+                    material = record
+                    candidates = [candidate(record, "material")]
+                    break
+        else:
+            entries: dict[
+                int, tuple[MaterialCandidate, MaterialRecord]
+            ] = {}
+
+            def add_entry(
+                record: MaterialRecord, matched_field: str
+            ) -> None:
+                key = (
+                    record.material
+                    if isinstance(record.material, int)
+                    else 0
+                )
+                item = candidate(record, matched_field)
+                existing = entries.get(key)
+                if existing is None or field_precedence[
+                    matched_field
+                ] < field_precedence[existing[0].matched_field]:
+                    entries[key] = (item, record)
+
+            for record in _DEMO_PRODUCT_360_MATERIALS:
+                if _matches_text(record.code, code):
+                    add_entry(record, "code")
+                elif _matches_text(record.extcode, code):
+                    add_entry(record, "extcode")
+            for override in _DEMO_PRODUCT_360_OVERRIDES:
+                if not _matches_text(override.custom_sapdescription1, code):
+                    continue
+                material_key = override.material
+                if material_key is None:
+                    continue
+                record = _DEMO_PRODUCT_360_MATERIALS_BY_ID.get(
+                    material_key
+                )
+                if record is None:
+                    continue
+                add_entry(record, "custom_sapdescription1")
+            ordered_keys = sorted(entries)
+            candidates = [entries[key][0] for key in ordered_keys]
+            if len(candidates) == 1:
+                material = entries[ordered_keys[0]][1]
+
+        if len(candidates) != 1 or material is None:
+            return assemble_product_360(
+                request=request,
+                candidates=candidates,
+                material=None,
+                demo=True,
+            )
+
+        def overrides_for(
+            record: MaterialRecord,
+        ) -> list[CustomerOverrideRecord]:
+            return [
+                override
+                for override in _DEMO_PRODUCT_360_OVERRIDES
+                if override.material == record.material
+                and (
+                    request.customer_id is None
+                    or override.customer == request.customer_id
+                )
+            ]
+
+        def child_outcome(items: Sequence[Any]) -> ChildFetchOutcome:
+            item_tuple = tuple(items)
+            if len(item_tuple) > request.max_children:
+                return ChildFetchOutcome(
+                    status="available",
+                    items=item_tuple[: request.max_children],
+                    truncated=True,
+                    truncation_reason="row_limit",
+                    narrow_by=("max_children",),
+                )
+            return ChildFetchOutcome(
+                status="available" if item_tuple else "empty",
+                items=item_tuple,
+            )
+
+        def fetch_packaging(
+            record: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            source = _DEMO_PRODUCT_360_MATERIALS_BY_ID.get(record.material)
+            return child_outcome(
+                source.packaging if source is not None else ()
+            )
+
+        def fetch_customer_overrides(
+            record: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            return child_outcome(overrides_for(record))
+
+        def fetch_content_specs(
+            record: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            spec_ids = list(
+                _DEMO_PRODUCT_360_SPEC_LINKS.get(record.material, ())
+            )
+            for override in overrides_for(record):
+                for spec_id in (
+                    override.item_content_spec,
+                    override.pack_content_spec,
+                ):
+                    if spec_id is not None and spec_id not in spec_ids:
+                        spec_ids.append(spec_id)
+            items = [
+                _DEMO_PRODUCT_360_CONTENT_SPECS[spec_id]
+                for spec_id in sorted(spec_ids)
+                if spec_id in _DEMO_PRODUCT_360_CONTENT_SPECS
+            ]
+            return child_outcome(items)
+
+        def fetch_layouts(
+            record: MaterialRecord, _request: Product360Request
+        ) -> ChildFetchOutcome:
+            roles: dict[int, list[str]] = {}
+            for layout_id, role in _DEMO_PRODUCT_360_LAYOUT_LINKS.get(
+                record.material, ()
+            ):
+                roles.setdefault(layout_id, []).append(role)
+            for override in overrides_for(record):
+                if override.layout_id is not None:
+                    roles.setdefault(override.layout_id, []).append(
+                        "customer_item_layout"
+                    )
+            items: list[LayoutSummaryRecord] = []
+            for layout_id in sorted(roles):
+                summary = _DEMO_PRODUCT_360_LAYOUTS.get(layout_id)
+                if summary is None:
+                    continue
+                items.append(
+                    replace(
+                        summary,
+                        role=",".join(
+                            dict.fromkeys(roles[layout_id])
+                        ),
+                    )
+                )
+            return child_outcome(items)
+
+        return assemble_product_360(
+            request=request,
+            candidates=candidates,
+            material=replace(material, packaging=()),
+            fetch_packaging=fetch_packaging,
+            fetch_customer_overrides=fetch_customer_overrides,
+            fetch_content_specs=fetch_content_specs,
+            fetch_layouts=fetch_layouts,
+            demo=True,
+        )
 
     def lots_by_ids(self, lot_ids: Sequence[int]) -> list[LotRecord]:
         wanted = _demo_positive_ids(lot_ids)
@@ -2200,3 +2621,6 @@ class DemoCatalog:
         raise CatalogUnavailable(
             "Historical Cosecha execution is unavailable in demo mode"
         )
+
+    def execute_approved_report(self, prepared) -> Any:
+        raise CatalogUnavailable("report_run is disabled in demo mode")
