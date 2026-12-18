@@ -32,7 +32,7 @@ from .incident_memory import (
     search_revisions,
 )
 from .incidents import PLANT_TIMEZONE, ScaleEvent
-from . import kg_model, kg_sqlite
+from . import kg_model, kg_sqlite, shifts
 from .kg_model import GraphEdge, GraphNode, GraphSnapshot
 from .observability import (
     AlarmEventRecord,
@@ -2519,6 +2519,9 @@ class DemoCatalog:
             for device in window[: request.max_rows]
         ]
         return records, has_more
+
+    def shift_schedule(self) -> dict[str, Any]:
+        return shifts.demo_shift_schedule_raw()
 
     def device_status_available(self) -> bool:
         return True

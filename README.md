@@ -6,7 +6,7 @@ Servidor MCP (`stdio`) de **solo lectura** para explorar, diagnosticar y consult
 
 ```mermaid
 flowchart TD
-    A["Agente LLM / Cliente MCP"] <-->|"JSON-RPC sobre stdio"| S["innova-reader (30 herramientas)"]
+    A["Agente LLM / Cliente MCP"] <-->|"JSON-RPC sobre stdio"| S["innova-reader (33 herramientas)"]
     S --> D["Dominio puro: validacion, hashes SHA-256, politicas y redaccion"]
     D -->|"--demo"| M["Datos sinteticos en memoria"]
     D -->|"SQL Server Read-Only"| SQL[("historico_magallanes (queries fijas + NOLOCK)")]
@@ -30,7 +30,7 @@ python -m venv .venv
 
 Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.exe` con los argumentos `["-B", "-m", "innova_reader"]` (o agregue `"--demo"` para pruebas sin base de datos).
 
-## Herramientas disponibles (30)
+## Herramientas disponibles (33)
 
 | Familia | Herramientas | Función principal |
 | :--- | :--- | :--- |
@@ -41,6 +41,8 @@ Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.ex
 | **Observabilidad e incidentes** | `innova_log_errors`, `integration_errors`, `device_alarm_errors`, `sap_packing_incidents`, `scale_incident_search`, `scale_incident_context`, `device_inventory`, `device_status` | Diagnóstico acotado de errores de WinUI/scripts (`base_log`), Web Services e importaciones (`itgr_*`), alarmas y fallas de dispositivos, rechazos SAP Packing e incidentes de balanzas con búsqueda binaria por PK (`id`). |
 | **Knowledge Graph (`1.2.0`)** | `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors`, `innova_graph_impact` | Índice estructural local en SQLite + FTS5 (menús, reportes, campos de reportes en `kg_report_fields`, tablas, scripts, layouts, integraciones, graders y enlaces estáticos de formularios WinForms del GAC) con análisis de impacto acotado y `traversal_degree`. |
 | **Memoria de incidentes (S9)** | `incident_memory_search`, `incident_memory_record` | Registro local SQLite append-only de precedentes confirmados por humanos mediante códigos estructurados y referencias `kg:<node_id>`. |
+| **Playbook operativo** | `playbook_search`, `playbook_record` | Rutas operativas locales en SQLite append-only con revisiones y decisiones humanas; son pistas locales que no prueban el estado de Innova ni autorizan ejecución SQL. `playbook_search` evalúa obsolescencia contra el snapshot del Knowledge Graph cuando está disponible. |
+| **Turnos y perfiles diarios** | `shift_schedule` | Lectura histórica acotada de turnos, perfiles diarios y secciones con ventanas horarias derivadas y perfiles por día de la semana; requiere verificación en Innova en vivo. |
 
 ## Variables de entorno y controles de activación
 
@@ -50,11 +52,13 @@ Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.ex
 | `INNOVA_GRAPH_DB` | Ruta absoluta al archivo `.sqlite` o manifiesto `current.json` del Knowledge Graph (lectura `?mode=ro&immutable=1`). |
 | `INNOVA_GRAPH_BUILD=1` | Habilita la construcción offline del Knowledge Graph desde CLI. |
 | `INNOVA_INCIDENT_MEMORY_DB`, `INNOVA_INCIDENT_MEMORY_WRITE=1` | Ruta del archivo SQLite de memoria de incidentes y permiso explícito para anexar revisiones. |
+| `INNOVA_PLAYBOOK_DB`, `INNOVA_PLAYBOOK_WRITE=1` | Ruta del archivo SQLite del playbook operativo append-only y permiso explícito para anexar revisiones; `playbook_record` exige `decided_by=human` para confirmar o rechazar rutas. |
 | `INNOVA_REPORT_RUN=1` | Habilita `report_run` para variantes aprobadas en registro (independiente de `cosecha_run`). |
 | `INNOVA_COSECHA_RUN=1`, `INNOVA_COSECHA_REVEAL_SQL=1` | Habilita `cosecha_run`/`lot_cross_report` y revelación explícita de SQL en `cosecha_definition`. |
 | `INNOVA_REPORT_REVEAL_SOURCE=1` | Permite revelar SQL y scripts IronPython bajo solicitud explícita en `report_pivot_inspect`. |
 | `INNOVA_SYSTEM_LOGS=1`, `INNOVA_INTEGRATION_LOGS=1`, `INNOVA_ALARM_LOGS=1` | Habilita `innova_log_errors`, `integration_errors` y `device_alarm_errors`. |
 | `INNOVA_SAP_PACKING=1`, `INNOVA_SCALE_LOGS=1`, `INNOVA_DEVICES=1`, `INNOVA_DEVICE_ADDRESSES=1` | Habilita diagnóstico SAP Packing, logs de balanzas, inventario/estado de dispositivos y exposición validada de IPv4. |
+| `INNOVA_SHIFTS=1` | Habilita la lectura histórica acotada de turnos, perfiles diarios y secciones en `shift_schedule`. |
 
 ## Construcción offline del Knowledge Graph (`1.2.0`)
 

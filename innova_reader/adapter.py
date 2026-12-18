@@ -38,7 +38,7 @@ from .incidents import (
     ScaleEvent,
     SourceUnavailable,
 )
-from . import observability, pivot_diagnostics, report_runner
+from . import observability, pivot_diagnostics, report_runner, shifts
 from .observability import (
     AlarmEventRecord,
     DeviceAlarmErrorsRequest,
@@ -2226,6 +2226,14 @@ class SqlCatalog:
         return self._read(
             lambda cursor: read_device_status(cursor, device_id)
         )
+
+    def shift_schedule(self) -> dict[str, Any]:
+        """Read bounded historical shift and day-profile configuration metadata."""
+        if not shifts.shifts_read_allowed():
+            raise CatalogUnavailable(
+                "Shift schedule reads require INNOVA_SHIFTS opt-in"
+            )
+        return self._read(shifts.fetch_shift_schedule_raw)
 
     def sap_packing_available(self) -> bool:
         """True only when historical SAP packing reads are opted in."""

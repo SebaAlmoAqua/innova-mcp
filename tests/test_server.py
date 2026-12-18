@@ -21,9 +21,12 @@ from innova_reader import (
     observability,
     plant_lookups,
     pivot_diagnostics,
+    playbook,
     product_360 as product_360_domain,
+    report_engine,
     sap_packing,
     scale_correlation,
+    shifts,
     sql_catalog,
 )
 from innova_reader.adapter import CatalogUnavailable, QueryResult
@@ -97,6 +100,9 @@ def test_lists_only_the_catalog_tools():
         "device_alarm_errors",
         "incident_memory_search",
         "incident_memory_record",
+        "playbook_search",
+        "playbook_record",
+        "shift_schedule",
         "innova_graph_status",
         "innova_graph_search",
         "innova_graph_neighbors",
@@ -219,6 +225,44 @@ def test_lists_only_the_catalog_tools():
         "error_code",
         "evidence_ref",
     }
+    assert set(tools["playbook_search"].input_schema["properties"]) == {
+        "term",
+        "context",
+        "route_kind",
+        "limit",
+    }
+    assert (
+        set(tools["playbook_search"].input_schema.get("required", [])) == set()
+    )
+    assert set(tools["playbook_record"].input_schema["properties"]) == {
+        "route_key",
+        "term_code",
+        "context_code",
+        "route_kind",
+        "target_ref",
+        "evidence_ref",
+        "status",
+        "target_field",
+        "verified_sql_sha256",
+        "verified_snapshot_id",
+        "decided_by",
+    }
+    assert set(tools["playbook_record"].input_schema["required"]) == {
+        "route_key",
+        "term_code",
+        "context_code",
+        "route_kind",
+        "target_ref",
+        "evidence_ref",
+    }
+    assert set(tools["shift_schedule"].input_schema["properties"]) == {
+        "section",
+        "dayprofile",
+        "include_inactive",
+    }
+    assert (
+        set(tools["shift_schedule"].input_schema.get("required", [])) == set()
+    )
     assert set(tools["sap_packing_incidents"].input_schema["properties"]) == {
         "start",
         "end",
@@ -6229,3 +6273,773 @@ def test_device_alarm_errors_historical_adapter_is_gated_and_parameterized(
         assert "usercommentid" not in lowered
         assert "l.info" not in lowered
         assert "d.address" not in lowered
+
+PLAYBOOK_RECORD_BASE = {
+    "route_key": "piezas_planta",
+    "term_code": "piezas_planta",
+    "context_code": "cosecha",
+    "route_kind": "report_column",
+    "target_ref": "kg:form:285",
+    "evidence_ref": "kg:form:285",
+}
+
+
+def test_playbook_search_demo_returns_synthetic_confirmed_routes():
+    payload = call("playbook_search", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["total"] == 3
+    assert payload["truncated"] is False
+    assert payload["warning"] == playbook.PLAYBOOK_WARNING
+    assert [item["route_key"] for item in payload["items"]] == [
+        "perfiles_dia",
+        "piezas_planta",
+        "turnos_planta",
+    ]
+    assert all(item["demo"] is True for item in payload["items"])
+    assert payload["items"][1]["target_field"] == "PiezasPlanta"
+
+    filtered = call("playbook_search", {"term": "turnos"})
+    assert [item["route_key"] for item in filtered["items"]] == [
+        "turnos_planta"
+    ]
+
+    limited = call("playbook_search", {"limit": 1})
+    assert len(limited["items"]) == 1
+    assert limited["total"] == 3
+    assert limited["truncated"] is True
+
+
+def test_playbook_record_demo_refuses_without_touching_disk(tmp_path, monkeypatch):
+    database = tmp_path / "demo-playbook.db"
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+
+    payload = call("playbook_record", PLAYBOOK_RECORD_BASE)
+
+    assert payload == {
+        "status": "source_unavailable",
+        "demo": True,
+        "revision": None,
+        "warning": playbook.PLAYBOOK_WARNING,
+    }
+    assert not database.exists()
+
+    search = call("playbook_search", {})
+    assert search["demo"] is True
+    assert not database.exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"term": ""},
+        {"term": "free text term"},
+        {"context": "free text context"},
+        {"route_kind": "raw_sql"},
+        {"limit": 0},
+        {"limit": playbook.MAX_SEARCH_LIMIT + 1},
+        {"limit": True},
+    ],
+)
+def test_playbook_search_validates_before_env_or_disk(monkeypatch, arguments):
+    from innova_reader.server import _Unconfigured
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("env or disk access must not happen")
+
+    monkeypatch.setattr(playbook, "configured_playbook_db_path", fail)
+
+    payload = counting_call(_Unconfigured(), "playbook_search", arguments)
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"route_key": "Piezas Planta"},
+        {"route_kind": "raw_sql"},
+        {"target_ref": "SELECT * FROM users"},
+        {"evidence_ref": "line1\nline2"},
+        {"status": "unknown"},
+        {"status": "confirmed"},
+        {"status": "confirmed", "decided_by": "agent"},
+        {"status": "rejected", "decided_by": "agent"},
+        {"verified_sql_sha256": "A" * 64},
+        {"verified_snapshot_id": 0},
+    ],
+)
+def test_playbook_record_validates_before_env_or_disk(monkeypatch, overrides):
+    from innova_reader.server import _Unconfigured
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("env or disk access must not happen")
+
+    monkeypatch.setattr(playbook, "configured_playbook_db_path", fail)
+    monkeypatch.setattr(playbook, "playbook_write_allowed", fail)
+    monkeypatch.setattr(playbook, "record_playbook_route", fail)
+
+    payload = counting_call(
+        _Unconfigured(),
+        "playbook_record",
+        {**PLAYBOOK_RECORD_BASE, **overrides},
+    )
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+
+
+def test_playbook_search_live_unavailable_without_db(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    source = _Unconfigured()
+    monkeypatch.delenv("INNOVA_PLAYBOOK_DB", raising=False)
+    unset = counting_call(source, "playbook_search", {})
+    assert unset["status"] == "source_unavailable"
+    assert unset["demo"] is False
+    assert unset["items"] == []
+    assert unset["total"] == 0
+    assert unset["truncated"] is False
+    assert unset["warning"] == playbook.PLAYBOOK_WARNING
+
+    missing = tmp_path / "missing" / "playbook.db"
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(missing))
+    absent = counting_call(source, "playbook_search", {})
+    assert absent["status"] == "source_unavailable"
+    assert absent["demo"] is False
+    assert absent["items"] == []
+    assert absent["warning"] == playbook.PLAYBOOK_WARNING
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", ":memory:")
+    invalid = counting_call(source, "playbook_search", {})
+    assert invalid["status"] == "source_unavailable"
+    assert invalid["demo"] is False
+    assert invalid["items"] == []
+
+
+def test_playbook_search_live_confirmed_routes_and_snapshot_staleness(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    playbook.record_playbook_route(
+        database,
+        route_key="piezas_planta",
+        term_code="piezas_planta",
+        context_code="cosecha",
+        route_kind="report_column",
+        target_ref="kg:form:285",
+        target_field="PiezasPlanta",
+        verified_sql_sha256="a" * 64,
+        verified_snapshot_id=2,
+        evidence_ref="kg:form:285",
+        status="confirmed",
+        decided_by="human",
+        write_allowed=True,
+    )
+    playbook.record_playbook_route(
+        database,
+        route_key="turnos_planta",
+        term_code="turnos_planta",
+        context_code="turnos",
+        route_kind="menu_node",
+        target_ref="kg:menu_node:470",
+        evidence_ref="kg:menu_node:470",
+        status="confirmed",
+        decided_by="human",
+        write_allowed=True,
+    )
+    snapshot, nodes, edges = _server_graph()
+    graph = tmp_path / "graph.sqlite"
+    kg_sqlite.write_snapshot(graph, snapshot, nodes, edges)
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(graph))
+
+    payload = counting_call(_Unconfigured(), "playbook_search", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["total"] == 2
+    assert payload["truncated"] is False
+    assert payload["warning"] == playbook.PLAYBOOK_WARNING
+    by_key = {item["route_key"]: item for item in payload["items"]}
+    assert list(by_key) == ["piezas_planta", "turnos_planta"]
+    assert by_key["piezas_planta"]["stale"] is True
+    assert by_key["piezas_planta"]["snapshot_status"] == "stale"
+    assert by_key["piezas_planta"]["verified_snapshot_id"] == 2
+    assert by_key["turnos_planta"]["stale"] is False
+    assert by_key["turnos_planta"]["snapshot_status"] == "unverified"
+    assert all(item["demo"] is False for item in payload["items"])
+
+    filtered = counting_call(
+        _Unconfigured(), "playbook_search", {"term": "piezas"}
+    )
+    assert [item["route_key"] for item in filtered["items"]] == [
+        "piezas_planta"
+    ]
+
+
+def test_playbook_search_degrades_when_kg_snapshot_unreadable(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    playbook.record_playbook_route(
+        database,
+        route_key="piezas_planta",
+        term_code="piezas_planta",
+        context_code="cosecha",
+        route_kind="report_column",
+        target_ref="kg:form:285",
+        verified_snapshot_id=1,
+        evidence_ref="kg:form:285",
+        status="confirmed",
+        decided_by="human",
+        write_allowed=True,
+    )
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv(
+        "INNOVA_GRAPH_DB", str(tmp_path / "missing-graph.sqlite")
+    )
+
+    payload = counting_call(_Unconfigured(), "playbook_search", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["items"][0]["snapshot_status"] == "unverified"
+    assert payload["items"][0]["stale"] is False
+
+
+def test_playbook_search_redacts_corrupted_database_errors(
+    tmp_path, monkeypatch
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "corrupted.db"
+    database.write_bytes(b"not a sqlite database secret detail")
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+
+    payload = counting_call(_Unconfigured(), "playbook_search", {})
+
+    assert payload == {
+        "status": "source_error",
+        "demo": False,
+        "items": [],
+        "total": 0,
+        "truncated": False,
+        "warning": playbook.PLAYBOOK_WARNING,
+    }
+    text = json.dumps(payload)
+    assert str(tmp_path) not in text
+    assert "not a sqlite database" not in text
+
+
+def test_playbook_record_refuses_without_write_opt_in(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    playbook.record_playbook_route(
+        database,
+        route_key="turnos_planta",
+        term_code="turnos_planta",
+        context_code="turnos",
+        route_kind="menu_node",
+        target_ref="kg:menu_node:470",
+        evidence_ref="kg:menu_node:470",
+        status="confirmed",
+        decided_by="human",
+        write_allowed=True,
+    )
+    before = database.read_bytes()
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.delenv("INNOVA_PLAYBOOK_WRITE", raising=False)
+    source = _Unconfigured()
+
+    payload = counting_call(source, "playbook_record", PLAYBOOK_RECORD_BASE)
+
+    assert payload == {
+        "status": "source_unavailable",
+        "demo": False,
+        "revision": None,
+        "warning": playbook.PLAYBOOK_WARNING,
+    }
+    assert database.read_bytes() == before
+    search = counting_call(source, "playbook_search", {})
+    assert [item["route_key"] for item in search["items"]] == [
+        "turnos_planta"
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "confirmed"},
+        {"status": "confirmed", "decided_by": "agent"},
+        {"status": "rejected"},
+        {"status": "rejected", "decided_by": "agent"},
+    ],
+)
+def test_playbook_record_requires_human_decision_before_disk(
+    tmp_path, monkeypatch, overrides
+):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+
+    payload = counting_call(
+        _Unconfigured(),
+        "playbook_record",
+        {**PLAYBOOK_RECORD_BASE, **overrides},
+    )
+
+    assert payload["error"] == "invalid_request"
+    assert set(payload) == {"error", "detail"}
+    assert not database.exists()
+
+
+def test_playbook_record_and_search_append_only_roundtrip(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+    source = _Unconfigured()
+
+    pending = counting_call(
+        source,
+        "playbook_record",
+        {**PLAYBOOK_RECORD_BASE, "status": "pending"},
+    )
+    assert pending["status"] == "recorded"
+    assert pending["demo"] is False
+    assert pending["route_key"] == "piezas_planta"
+    assert pending["route_status"] == "pending"
+    assert pending["revision"] == 1
+    assert pending["decided_by"] == "agent"
+    assert pending["warning"] == playbook.PLAYBOOK_WARNING
+    assert database.exists()
+
+    confirmed = counting_call(
+        source,
+        "playbook_record",
+        {
+            **PLAYBOOK_RECORD_BASE,
+            "status": "confirmed",
+            "target_field": "PiezasPlanta",
+            "verified_sql_sha256": "a" * 64,
+            "verified_snapshot_id": 1,
+            "decided_by": "human",
+        },
+    )
+    assert confirmed["status"] == "recorded"
+    assert confirmed["demo"] is False
+    assert confirmed["route_status"] == "confirmed"
+    assert confirmed["revision"] == 2
+    assert confirmed["decided_by"] == "human"
+
+    search = counting_call(source, "playbook_search", {})
+    assert search["status"] == "ok"
+    assert search["demo"] is False
+    assert [item["route_key"] for item in search["items"]] == [
+        "piezas_planta"
+    ]
+    item = search["items"][0]
+    assert item["revision"] == 2
+    assert item["route_status"] == "confirmed"
+    assert item["target_field"] == "PiezasPlanta"
+    assert item["verified_snapshot_id"] == 1
+    assert item["snapshot_status"] == "unverified"
+
+    connection = sqlite3.connect(str(database))
+    try:
+        revisions = connection.execute(
+            "SELECT revision, status FROM playbook_route_revisions "
+            "ORDER BY revision"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert revisions == [(1, "pending"), (2, "confirmed")]
+
+
+def test_playbook_record_redacts_storage_errors(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    directory = tmp_path / "secret-folder"
+    directory.mkdir()
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(directory))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+
+    payload = counting_call(_Unconfigured(), "playbook_record", PLAYBOOK_RECORD_BASE)
+
+    assert payload == {
+        "status": "source_error",
+        "demo": False,
+        "revision": None,
+        "warning": playbook.PLAYBOOK_WARNING,
+    }
+    assert str(tmp_path) not in json.dumps(payload)
+    assert "secret-folder" not in json.dumps(payload)
+
+
+def test_shift_schedule_demo_returns_windows_and_weekday_profiles():
+    payload = call("shift_schedule", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["truncated"] is False
+    assert payload["warning"] == shifts.SHIFTS_WARNING
+    assert {shift["name"] for shift in payload["shifts"]} == {
+        "Turno Dia",
+        "Turno Noche",
+    }
+    assert len(payload["day_profiles"]) == 2
+    day_window, night_window = payload["day_profiles"][0]["shift_windows"]
+    assert day_window["start_time"] == "07:00:00"
+    assert day_window["end_time"] == "19:00:00"
+    assert day_window["crosses_midnight"] is False
+    assert night_window["start_time"] == "19:00:00"
+    assert night_window["end_time"] == "07:00:00"
+    assert night_window["crosses_midnight"] is True
+    section = payload["sections"][0]
+    assert section["name"] == "Empaque"
+    assert section["weekday_profiles"]["monday"]["code"] == "LV"
+    assert section["weekday_profiles"]["saturday"]["code"] == "FS"
+
+    filtered = call("shift_schedule", {"section": "emp"})
+    assert [item["name"] for item in filtered["sections"]] == ["Empaque"]
+
+    by_profile = call("shift_schedule", {"dayprofile": "FS"})
+    assert [item["code"] for item in by_profile["day_profiles"]] == ["FS"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"section": "bad\x00code"},
+        {"section": "x" * 81},
+        {"dayprofile": "bad\ncode"},
+        {"dayprofile": "x" * 81},
+        {"include_inactive": "yes"},
+    ],
+)
+def test_shift_schedule_validates_before_source_read(
+    monkeypatch, arguments
+):
+    monkeypatch.setenv("INNOVA_SHIFTS", "1")
+    source = ShiftScheduleSource()
+
+    payload = counting_call(source, "shift_schedule", arguments)
+
+    assert payload["error"] == "invalid_filter"
+    assert set(payload) == {"error", "detail"}
+    assert source.calls == 0
+
+
+class ShiftScheduleSource:
+    """Source exposing only the shift_schedule seam."""
+
+    is_demo = False
+
+    def __init__(self, raw=None, error=None):
+        self.calls = 0
+        self.raw = raw if raw is not None else shifts.demo_shift_schedule_raw()
+        self.error = error
+
+    def shift_schedule(self):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.raw
+
+
+def test_shift_schedule_live_requires_opt_in_without_demo_fallback(
+    monkeypatch,
+):
+    from innova_reader.server import _Unconfigured
+
+    monkeypatch.delenv("INNOVA_SHIFTS", raising=False)
+    source = ShiftScheduleSource()
+
+    payload = counting_call(source, "shift_schedule", {})
+
+    assert payload == {
+        "status": "source_unavailable",
+        "demo": False,
+        "shifts": [],
+        "day_profiles": [],
+        "sections": [],
+        "truncated": False,
+        "warning": shifts.SHIFTS_WARNING,
+    }
+    assert source.calls == 0
+
+    monkeypatch.setenv("INNOVA_SHIFTS", "1")
+    unconfigured = counting_call(_Unconfigured(), "shift_schedule", {})
+    assert unconfigured["status"] == "source_unavailable"
+    assert unconfigured["demo"] is False
+    assert unconfigured["shifts"] == []
+
+
+class ShiftScheduleCursor:
+    """Fake read-only cursor serving the four fixed shift schedule queries."""
+
+    def __init__(self, raw):
+        self._tables = {
+            "shifts": [
+                (
+                    row["shift"],
+                    row["code"],
+                    row["name"],
+                    row["shname"],
+                    row["active"],
+                )
+                for row in raw.get("shifts", [])
+            ],
+            "dayprofiles": [
+                (
+                    row["dayprofile"],
+                    row["code"],
+                    row["name"],
+                    row["shname"],
+                    row["active"],
+                )
+                for row in raw.get("dayprofiles", [])
+            ],
+            "dayprofilel": [
+                (
+                    row["id"],
+                    row["dayprofile"],
+                    row["description"],
+                    row["starttime"],
+                    row["shift"],
+                    row["isstart"],
+                    row["isstop"],
+                    row["iswork"],
+                    row["ismanhour"],
+                    row["isbreak"],
+                    row["allowrec"],
+                )
+                for row in raw.get("dayprofilel", [])
+            ],
+            "sections": [
+                (
+                    row["section"],
+                    row["code"],
+                    row["name"],
+                    row["active"],
+                    row["department"],
+                    row.get("dayprofile1"),
+                    row.get("dayprofile2"),
+                    row.get("dayprofile3"),
+                    row.get("dayprofile4"),
+                    row.get("dayprofile5"),
+                    row.get("dayprofile6"),
+                    row.get("dayprofile7"),
+                )
+                for row in raw.get("sections", [])
+            ],
+        }
+        self._current_table = None
+        self._current_rows = []
+        self.executed = []
+        self.fetchmany_limits = []
+
+    def execute(self, statement, params=None):
+        self.executed.append((statement, list(params or [])))
+        for table in ("dayprofilel", "dayprofiles", "shifts", "sections"):
+            if f"dbo.proc_{table}" in statement:
+                self._current_table = table
+                self._current_rows = list(self._tables[table])
+                return
+        raise AssertionError(f"unexpected statement: {statement}")
+
+    @property
+    def description(self):
+        columns = {
+            "shifts": shifts.SHIFT_COLUMNS,
+            "dayprofiles": shifts.DAYPROFILE_COLUMNS,
+            "dayprofilel": shifts.DAYPROFILE_LINE_COLUMNS,
+            "sections": shifts.SECTION_COLUMNS,
+        }[self._current_table]
+        return [
+            (name, 0, None, None, None, None, None) for name in columns
+        ]
+
+    def fetchmany(self, size):
+        self.fetchmany_limits.append(size)
+        return self._current_rows[:size]
+
+    def fetchall(self):
+        raise AssertionError("fetchall must never be called")
+
+
+def _shift_raw_with_inactive():
+    raw = shifts.demo_shift_schedule_raw()
+    raw["shifts"].append(
+        {
+            "shift": 9,
+            "code": "OFF",
+            "name": "Inactive Shift",
+            "shname": "Off",
+            "active": False,
+        }
+    )
+    raw["dayprofiles"].append(
+        {
+            "dayprofile": 9,
+            "code": "OLD",
+            "name": "Old Profile",
+            "shname": "Old",
+            "active": False,
+        }
+    )
+    raw["sections"].append(
+        {
+            "section": 30,
+            "code": "OLD",
+            "name": "Inactive Section",
+            "active": False,
+            "department": 7,
+            "dayprofile1": 9,
+            "dayprofile2": 9,
+            "dayprofile3": 9,
+            "dayprofile4": 9,
+            "dayprofile5": 9,
+            "dayprofile6": None,
+            "dayprofile7": None,
+        }
+    )
+    return raw
+
+
+def test_shift_schedule_historical_adapter_reads_bounded_tables_and_filters(
+    monkeypatch,
+):
+    monkeypatch.setenv("INNOVA_SHIFTS", "1")
+    cursor = ShiftScheduleCursor(_shift_raw_with_inactive())
+    calls = install_fake_log_pyodbc(monkeypatch, cursor)
+    source = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    payload = counting_call(source, "shift_schedule", {})
+
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert payload["truncated"] is False
+    assert payload["warning"] == shifts.SHIFTS_WARNING
+    assert [shift["shift_id"] for shift in payload["shifts"]] == [1, 2]
+    assert [profile["dayprofile_id"] for profile in payload["day_profiles"]] == [
+        1,
+        2,
+    ]
+    assert [section["section_id"] for section in payload["sections"]] == [
+        10,
+        20,
+    ]
+    first_profile = payload["day_profiles"][0]
+    day_window, night_window = first_profile["shift_windows"]
+    assert day_window["start_time"] == "07:00:00"
+    assert day_window["end_time"] == "19:00:00"
+    assert night_window["start_time"] == "19:00:00"
+    assert night_window["end_time"] == "07:00:00"
+    assert night_window["crosses_midnight"] is True
+    assert payload["sections"][0]["weekday_profiles"]["monday"]["code"] == "LV"
+    assert payload["sections"][0]["weekday_profiles"]["saturday"]["code"] == "FS"
+    assert len(cursor.executed) == 4
+    assert all(params == [] for _statement, params in cursor.executed)
+    statements = [statement for statement, _params in cursor.executed]
+    assert "dbo.proc_shifts" in statements[0]
+    assert "dbo.proc_dayprofiles" in statements[1]
+    assert "dbo.proc_dayprofilel" in statements[2]
+    assert "dbo.proc_sections" in statements[3]
+    assert "WITH (NOLOCK)" in statements[0]
+    assert cursor.fetchmany_limits == [
+        shifts.MAX_SHIFTS_ROWS + 1,
+        shifts.MAX_DAYPROFILES_ROWS + 1,
+        shifts.MAX_DAYPROFILE_LINES_ROWS + 1,
+        shifts.MAX_SECTIONS_ROWS + 1,
+    ]
+    assert len(calls) == 1
+    assert calls[0][1]["readonly"] is True
+
+    filtered = counting_call(
+        source,
+        "shift_schedule",
+        {
+            "section": "emp",
+            "dayprofile": "LV",
+            "include_inactive": True,
+        },
+    )
+    assert [section["section_id"] for section in filtered["sections"]] == [10]
+    assert [profile["dayprofile_id"] for profile in filtered["day_profiles"]] == [
+        1
+    ]
+    assert [shift["shift_id"] for shift in filtered["shifts"]] == [1, 2, 9]
+
+    inactive = counting_call(
+        source, "shift_schedule", {"include_inactive": True}
+    )
+    assert [shift["shift_id"] for shift in inactive["shifts"]] == [1, 2, 9]
+    assert [profile["dayprofile_id"] for profile in inactive["day_profiles"]] == [
+        1,
+        2,
+        9,
+    ]
+    assert [section["section_id"] for section in inactive["sections"]] == [
+        10,
+        20,
+        30,
+    ]
+
+
+def test_shift_schedule_historical_adapter_unavailable_without_opt_in(
+    monkeypatch,
+):
+    monkeypatch.delenv("INNOVA_SHIFTS", raising=False)
+    cursor = ShiftScheduleCursor(shifts.demo_shift_schedule_raw())
+    calls = install_fake_log_pyodbc(monkeypatch, cursor)
+
+    payload = counting_call(
+        adapter.SqlCatalog("DRIVER={x};SERVER=s"), "shift_schedule", {}
+    )
+
+    assert payload["status"] == "source_unavailable"
+    assert payload["demo"] is False
+    assert payload["shifts"] == []
+    assert calls == []
+    assert cursor.executed == []
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (TimeoutError("secret host RAW detail"), "source_timeout"),
+        (RuntimeError("secret host RAW detail"), "source_error"),
+    ],
+)
+def test_shift_schedule_source_errors_are_redacted(
+    monkeypatch, error, status
+):
+    monkeypatch.setenv("INNOVA_SHIFTS", "1")
+    source = ShiftScheduleSource(error=error)
+
+    payload = counting_call(source, "shift_schedule", {})
+
+    assert payload["status"] == status
+    assert payload["demo"] is False
+    assert payload["shifts"] == []
+    assert payload["warning"] == shifts.SHIFTS_WARNING
+    assert "secret host" not in json.dumps(payload)

@@ -492,6 +492,74 @@ REPORT_RUN_DISABLED = {
         "arguments": {"guiitem": 285, "lot": 5},
     },
 }
+PLAYBOOK_SEARCH_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 51,
+    "method": "tools/call",
+    "params": {
+        "name": "playbook_search",
+        "arguments": {"term": "turnos"},
+    },
+}
+PLAYBOOK_RECORD_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 52,
+    "method": "tools/call",
+    "params": {
+        "name": "playbook_record",
+        "arguments": {
+            "route_key": "demo_route",
+            "term_code": "turnos",
+            "context_code": "general",
+            "route_kind": "menu_node",
+            "target_ref": "kg:menu_node:470",
+            "evidence_ref": "kg:menu_node:470",
+        },
+    },
+}
+PLAYBOOK_SEARCH_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 53,
+    "method": "tools/call",
+    "params": {"name": "playbook_search", "arguments": {}},
+}
+PLAYBOOK_RECORD_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 54,
+    "method": "tools/call",
+    "params": {
+        "name": "playbook_record",
+        "arguments": {
+            "route_key": "live_route",
+            "term_code": "turnos",
+            "context_code": "general",
+            "route_kind": "menu_node",
+            "target_ref": "kg:menu_node:470",
+            "evidence_ref": "kg:menu_node:470",
+        },
+    },
+}
+SHIFT_SCHEDULE_DEMO = {
+    "jsonrpc": "2.0",
+    "id": 55,
+    "method": "tools/call",
+    "params": {"name": "shift_schedule", "arguments": {}},
+}
+SHIFT_SCHEDULE_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 56,
+    "method": "tools/call",
+    "params": {
+        "name": "shift_schedule",
+        "arguments": {"section": "x" * 81},
+    },
+}
+SHIFT_SCHEDULE_UNAVAILABLE = {
+    "jsonrpc": "2.0",
+    "id": 57,
+    "method": "tools/call",
+    "params": {"name": "shift_schedule", "arguments": {}},
+}
 
 
 def _send(process, message):
@@ -582,6 +650,7 @@ def test_reply_timeout_is_bounded_and_process_is_cleaned_up():
 
 def test_stdio_server_serves_the_demo_catalog(tmp_path):
     memory_database = tmp_path / "demo-memory.db"
+    playbook_database = tmp_path / "demo-playbook.db"
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("INNOVA_SERVER", None)
     env.pop("INNOVA_COSECHA_RUN", None)
@@ -594,8 +663,11 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
     env.pop("INNOVA_INTEGRATION_LOGS", None)
     env.pop("INNOVA_ALARM_LOGS", None)
     env.pop("INNOVA_REPORT_RUN", None)
+    env.pop("INNOVA_SHIFTS", None)
     env["INNOVA_INCIDENT_MEMORY_DB"] = str(memory_database)
     env["INNOVA_INCIDENT_MEMORY_WRITE"] = "1"
+    env["INNOVA_PLAYBOOK_DB"] = str(playbook_database)
+    env["INNOVA_PLAYBOOK_WRITE"] = "1"
     graph_database = tmp_path / "demo-graph.sqlite"
     env["INNOVA_GRAPH_DB"] = str(graph_database)
     process = subprocess.Popen(
@@ -642,6 +714,9 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "device_alarm_errors",
             "incident_memory_search",
             "incident_memory_record",
+            "playbook_search",
+            "playbook_record",
+            "shift_schedule",
             "innova_graph_status",
             "innova_graph_search",
             "innova_graph_neighbors",
@@ -838,6 +913,52 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert refused["revision"] is None
         assert "historical precedent only" in refused["warning"]
         assert not memory_database.exists()
+
+        _send(process, PLAYBOOK_SEARCH_DEMO)
+        routes = json.loads(
+            _reply(process, 51)["result"]["content"][0]["text"]
+        )
+        assert routes["status"] == "ok"
+        assert routes["demo"] is True
+        assert [item["route_key"] for item in routes["items"]] == [
+            "turnos_planta"
+        ]
+        assert "local operational routing hints only" in routes["warning"]
+
+        _send(process, PLAYBOOK_RECORD_DEMO)
+        refused_playbook = json.loads(
+            _reply(process, 52)["result"]["content"][0]["text"]
+        )
+        assert refused_playbook["status"] == "source_unavailable"
+        assert refused_playbook["demo"] is True
+        assert refused_playbook["revision"] is None
+        assert "local operational routing hints only" in refused_playbook["warning"]
+        assert not playbook_database.exists()
+
+        _send(process, SHIFT_SCHEDULE_DEMO)
+        schedule = json.loads(
+            _reply(process, 55)["result"]["content"][0]["text"]
+        )
+        assert schedule["status"] == "ok"
+        assert schedule["demo"] is True
+        assert {shift["name"] for shift in schedule["shifts"]} == {
+            "Turno Dia",
+            "Turno Noche",
+        }
+        assert schedule["day_profiles"][0]["shift_windows"][1][
+            "crosses_midnight"
+        ] is True
+        assert schedule["sections"][0]["weekday_profiles"]["monday"][
+            "code"
+        ] == "LV"
+        assert "historical configuration metadata" in schedule["warning"]
+
+        _send(process, SHIFT_SCHEDULE_INVALID)
+        invalid_schedule = json.loads(
+            _reply(process, 56)["result"]["content"][0]["text"]
+        )
+        assert invalid_schedule["error"] == "invalid_filter"
+        assert set(invalid_schedule) == {"error", "detail"}
 
         _send(process, INNOVA_GRAPH_STATUS_DEMO)
         graph = json.loads(
@@ -1053,6 +1174,9 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
     env.pop("INNOVA_ALARM_LOGS", None)
     env.pop("INNOVA_INCIDENT_MEMORY_DB", None)
     env.pop("INNOVA_INCIDENT_MEMORY_WRITE", None)
+    env.pop("INNOVA_PLAYBOOK_DB", None)
+    env.pop("INNOVA_PLAYBOOK_WRITE", None)
+    env.pop("INNOVA_SHIFTS", None)
     env.pop("INNOVA_GRAPH_DB", None)
     env.pop("INNOVA_REPORT_RUN", None)
     process = subprocess.Popen(
@@ -1138,6 +1262,45 @@ def test_stdio_server_reports_scale_source_unavailable_without_demo_fallback(
         assert memory_record["demo"] is False
         assert memory_record["revision"] is None
         assert "historical precedent only" in memory_record["warning"]
+
+        _send(process, PLAYBOOK_SEARCH_UNAVAILABLE)
+        playbook_search = json.loads(
+            _reply(process, 53)["result"]["content"][0]["text"]
+        )
+        assert playbook_search["status"] == "source_unavailable"
+        assert playbook_search["demo"] is False
+        assert playbook_search["items"] == []
+        assert playbook_search["total"] == 0
+        assert playbook_search["truncated"] is False
+        assert (
+            "local operational routing hints only"
+            in playbook_search["warning"]
+        )
+        assert "turnos_planta" not in json.dumps(playbook_search)
+
+        _send(process, PLAYBOOK_RECORD_UNAVAILABLE)
+        playbook_record = json.loads(
+            _reply(process, 54)["result"]["content"][0]["text"]
+        )
+        assert playbook_record["status"] == "source_unavailable"
+        assert playbook_record["demo"] is False
+        assert playbook_record["revision"] is None
+        assert (
+            "local operational routing hints only" in playbook_record["warning"]
+        )
+
+        _send(process, SHIFT_SCHEDULE_UNAVAILABLE)
+        schedule = json.loads(
+            _reply(process, 57)["result"]["content"][0]["text"]
+        )
+        assert schedule["status"] == "source_unavailable"
+        assert schedule["demo"] is False
+        assert schedule["shifts"] == []
+        assert schedule["day_profiles"] == []
+        assert schedule["sections"] == []
+        assert schedule["truncated"] is False
+        assert "historical configuration metadata" in schedule["warning"]
+        assert "Turno Dia" not in json.dumps(schedule)
 
         _send(process, INNOVA_GRAPH_STATUS_UNAVAILABLE)
         graph = json.loads(
