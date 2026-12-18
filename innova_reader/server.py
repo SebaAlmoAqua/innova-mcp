@@ -529,10 +529,16 @@ def build_server(source: Source) -> MCPServer:
                 )
             except cosecha.CosechaDefinitionError as exc:
                 return {"error": exc.code, "detail": str(exc)}
+            spec = report_runner.APPROVED_EXECUTION_SPECS.get(
+                cosecha.COSECHA_GUIITEM
+            )
             return cosecha.definition_metadata(
                 definition,
                 include_sql=include_sql,
                 exposure_allowed=cosecha.sql_disclosure_allowed(),
+                approved_output_columns=(
+                    spec.approved_output_columns if spec is not None else None
+                ),
             )
 
         return safe(inspect)
@@ -901,8 +907,21 @@ def build_server(source: Source) -> MCPServer:
                 )
             except report_engine.ReportEngineError as exc:
                 return {"error": exc.code, "detail": str(exc)}
+            spec = report_runner.APPROVED_EXECUTION_SPECS.get(target)
+            approved_columns = (
+                spec.approved_output_columns
+                if (
+                    spec is not None
+                    and analysis.approved_variant is not None
+                    and analysis.optimization_status == "verified_available"
+                    and analysis.sql_sha256 == spec.approved_source_sha256
+                )
+                else None
+            )
             return report_engine.analysis_view(
-                analysis, nodes=[node.guinode for node in resolved_nodes]
+                analysis,
+                nodes=[node.guinode for node in resolved_nodes],
+                approved_output_columns=approved_columns,
             )
 
         return safe(resolve)
@@ -1877,6 +1896,7 @@ def build_server(source: Source) -> MCPServer:
             "source_hash": status["source_hash"],
             "node_count": status["node_count"],
             "edge_count": status["edge_count"],
+            "report_field_count": status["report_field_count"],
             "counts_by_kind": status["counts_by_kind"],
             "counts_by_subsystem": status["counts_by_subsystem"],
             "pillars": status["pillars"],
@@ -1930,7 +1950,9 @@ def build_server(source: Source) -> MCPServer:
         stale_warning = kg_model.GRAPH_STALE_WARNING
         if bool(getattr(source, "is_demo", False)):
             snapshot, nodes, _ = demo_graph_data()
-            result = kg_query.search_graph_nodes(nodes, request)
+            result = kg_query.search_graph_nodes(
+                nodes, request, report_fields=snapshot.report_fields
+            )
             return {
                 "status": result["status"],
                 "demo": True,

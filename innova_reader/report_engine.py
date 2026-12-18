@@ -15,12 +15,16 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import catalog, cosecha
+from . import catalog, cosecha, kg_model
 from .catalog import Node
+
+MAX_OUTPUT_COLUMNS = 100
+_PRIVACY_DENY_TABLE_NAMES = frozenset({"base_employees", "base_groupmembers"})
 
 
 class ReportEngineError(ValueError):
@@ -89,11 +93,6 @@ _WRITE_KEYWORD_PATTERN = re.compile(
 )
 _SELECT_INTO_PATTERN = re.compile(r"\bSELECT\b[\s\S]*?\bINTO\b", re.IGNORECASE)
 _PLACEHOLDER_PATTERN = re.compile(r"\{(\d+)\}")
-_IDENTIFIER_TOKEN = r"(?:\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)"
-_TABLE_PATTERN = re.compile(
-    rf"\b(?:FROM|JOIN)\s+({_IDENTIFIER_TOKEN}(?:\.{_IDENTIFIER_TOKEN})?)",
-    re.IGNORECASE,
-)
 _CLAUSE_PATTERN = re.compile(
     r"\b(?:WHERE|ON)\b(.*?)(?=\b(?:WHERE|ON|JOIN|INNER|LEFT|RIGHT|FULL|CROSS"
     r"|GROUP\s+BY|ORDER\s+BY|HAVING|UNION|OPTION)\b|$)",
@@ -114,9 +113,511 @@ _GROUP_BY_PATTERN = re.compile(r"\bGROUP\s+BY\b", re.IGNORECASE)
 _ORDER_BY_PATTERN = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 
 
+def sql_sha256(sql_text: str) -> str:
+    """Return the raw UTF-8 SHA-256 hex digest for a SQL statement."""
+    return hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class SelectColumn:
+    """One extracted projection item from a top-level SELECT list."""
+
+    name: str | None
+    kind: str  # "alias" | "column" | "wildcard" | "unknown"
+
+
+@dataclass(frozen=True)
+class SelectColumnExtraction:
+    """Pure static projection summary for a top-level SELECT statement."""
+
+    columns: tuple[SelectColumn, ...]
+    has_wildcard: bool
+    has_ambiguous: bool
+
+    @property
+    def column_names(self) -> tuple[str, ...]:
+        """Ordered unique resolved column names excluding wildcards/unknowns."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for col in self.columns:
+            if col.name is None:
+                continue
+            key = col.name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(col.name)
+        return tuple(ordered)
+
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_ALNUM_CHUNK_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def tokenize_search_field(text: str) -> str:
+    """Build NFKD-folded, punctuation- and CamelCase-expanded search tokens."""
+    if not isinstance(text, str) or not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text.replace("\u00a0", " "))
+    folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for chunk in _ALNUM_CHUNK_RE.findall(folded):
+        whole = chunk.lower()
+        if whole not in seen:
+            seen.add(whole)
+            tokens.append(whole)
+        parts = _CAMEL_BOUNDARY_RE.split(chunk)
+        if len(parts) > 1:
+            for part in parts:
+                lowered = part.lower()
+                if lowered and lowered not in seen:
+                    seen.add(lowered)
+                    tokens.append(lowered)
+    return " ".join(tokens)
+
+
+@dataclass(frozen=True)
+class _SqlToken:
+    kind: str  # word | bracket | dquote | squote | number | punct | op
+    text: str
+    value: str
+    upper: str
+
+
+_SELECT_STOP_WORDS = frozenset(
+    {
+        "FROM",
+        "INTO",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "FOR",
+        "OPTION",
+    }
+)
+_ALIAS_FORBIDDEN_WORDS = frozenset(
+    {
+        "END",
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "THEN",
+        "ELSE",
+        "WHEN",
+        "CASE",
+        "OVER",
+        "ASC",
+        "DESC",
+        "COLLATE",
+        "AS",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "UNION",
+        "JOIN",
+        "ON",
+        "BY",
+    }
+)
+_NON_EXPR_END_WORDS = frozenset(
+    {
+        "AND",
+        "OR",
+        "NOT",
+        "AS",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "OVER",
+        "COLLATE",
+        "DISTINCT",
+        "ALL",
+        "CAST",
+        "CONVERT",
+        "FROM",
+        "BY",
+        "ON",
+    }
+)
+_NON_COLUMN_WORDS = frozenset(
+    {"NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_USER"}
+)
+
+
+def _tokenize_sql_for_select(sql: str) -> tuple[list[_SqlToken], bool]:
+    tokens: list[_SqlToken] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        ch = sql[index]
+        if ch.isspace():
+            index += 1
+            continue
+        if ch == "-" and index + 1 < length and sql[index + 1] == "-":
+            newline = sql.find("\n", index + 2)
+            index = length if newline < 0 else newline + 1
+            continue
+        if ch == "/" and index + 1 < length and sql[index + 1] == "*":
+            depth = 1
+            cursor = index + 2
+            while cursor < length and depth > 0:
+                if (
+                    sql[cursor] == "/"
+                    and cursor + 1 < length
+                    and sql[cursor + 1] == "*"
+                ):
+                    depth += 1
+                    cursor += 2
+                    continue
+                if (
+                    sql[cursor] == "*"
+                    and cursor + 1 < length
+                    and sql[cursor + 1] == "/"
+                ):
+                    depth -= 1
+                    cursor += 2
+                    continue
+                cursor += 1
+            if depth > 0:
+                return [], True
+            index = cursor
+            continue
+        if ch in ("[", '"', "'") or (
+            ch in ("N", "n") and index + 1 < length and sql[index + 1] == "'"
+        ):
+            if ch in ("N", "n"):
+                quote = "'"
+                kind = "squote"
+                start = index + 2
+            elif ch == "[":
+                quote = "]"
+                kind = "bracket"
+                start = index + 1
+            elif ch == '"':
+                quote = '"'
+                kind = "dquote"
+                start = index + 1
+            else:
+                quote = "'"
+                kind = "squote"
+                start = index + 1
+            cursor = start
+            pieces: list[str] = []
+            closed = False
+            while cursor < length:
+                if sql[cursor] == quote:
+                    if cursor + 1 < length and sql[cursor + 1] == quote:
+                        pieces.append(quote)
+                        cursor += 2
+                        continue
+                    closed = True
+                    cursor += 1
+                    break
+                pieces.append(sql[cursor])
+                cursor += 1
+            if not closed:
+                return [], True
+            raw_text = sql[index:cursor]
+            val = "".join(pieces).replace("\u00a0", " ")
+            tokens.append(_SqlToken(kind, raw_text, val, val.upper()))
+            index = cursor
+            continue
+        if ch in ("(", ")", ",", ".", "*", ";", "="):
+            tokens.append(_SqlToken("punct", ch, ch, ch))
+            index += 1
+            continue
+        if ch.isdigit():
+            cursor = index + 1
+            while cursor < length and (sql[cursor].isdigit() or sql[cursor] == "."):
+                cursor += 1
+            raw_num = sql[index:cursor]
+            tokens.append(_SqlToken("number", raw_num, raw_num, raw_num))
+            index = cursor
+            continue
+        if ch.isalpha() or ch in ("_", "@", "#", "$"):
+            cursor = index + 1
+            while cursor < length and (
+                sql[cursor].isalnum() or sql[cursor] in ("_", "@", "#", "$")
+            ):
+                cursor += 1
+            word = sql[index:cursor]
+            tokens.append(_SqlToken("word", word, word, word.upper()))
+            index = cursor
+            continue
+        tokens.append(_SqlToken("op", ch, ch, ch))
+        index += 1
+    return tokens, False
+
+
+def _skip_balanced_parens(tokens: Sequence[_SqlToken], index: int) -> int:
+    if index >= len(tokens) or tokens[index].text != "(":
+        return index
+    depth = 1
+    cursor = index + 1
+    while cursor < len(tokens) and depth > 0:
+        if tokens[cursor].text == "(":
+            depth += 1
+        elif tokens[cursor].text == ")":
+            depth -= 1
+        cursor += 1
+    return cursor
+
+
+def _is_alias_token(token: _SqlToken) -> bool:
+    if token.kind in ("bracket", "dquote", "squote"):
+        return bool(token.value.strip())
+    if token.kind == "word":
+        return token.upper not in _ALIAS_FORBIDDEN_WORDS
+    return False
+
+
+def _is_identifier_part(token: _SqlToken) -> bool:
+    if token.kind in ("bracket", "dquote"):
+        return bool(token.value.strip())
+    if token.kind == "word":
+        return token.upper not in _NON_COLUMN_WORDS and token.upper not in _ALIAS_FORBIDDEN_WORDS
+    return False
+
+
+def _is_wildcard_item(item: Sequence[_SqlToken]) -> bool:
+    if len(item) == 1 and item[0].text == "*":
+        return True
+    if len(item) >= 3 and item[-1].text == "*" and item[-2].text == ".":
+        prefix = item[:-2]
+        if len(prefix) % 2 == 1:
+            for idx, tok in enumerate(prefix):
+                if idx % 2 == 0 and not _is_identifier_part(tok):
+                    return False
+                if idx % 2 == 1 and tok.text != ".":
+                    return False
+            return True
+    return False
+
+
+def _is_qualified_column(item: Sequence[_SqlToken]) -> str | None:
+    if not item or len(item) % 2 == 0:
+        return None
+    for idx, tok in enumerate(item):
+        if idx % 2 == 0 and not _is_identifier_part(tok):
+            return None
+        if idx % 2 == 1 and tok.text != ".":
+            return None
+    last = item[-1].value.strip()
+    return last or None
+
+
+def _can_end_expression(token: _SqlToken) -> bool:
+    if token.text == ")":
+        return True
+    if token.kind in ("bracket", "dquote", "squote", "number"):
+        return True
+    if token.kind == "word":
+        return token.upper == "END" or token.upper not in _NON_EXPR_END_WORDS
+    return False
+
+
+def _classify_projection_item(item: Sequence[_SqlToken]) -> SelectColumn:
+    if not item:
+        return SelectColumn(name=None, kind="unknown")
+    if _is_wildcard_item(item):
+        return SelectColumn(name=None, kind="wildcard")
+    # T-SQL `alias = expression` assignment syntax.
+    if len(item) >= 3 and item[1].text == "=" and _is_alias_token(item[0]):
+        alias = item[0].value.strip()
+        if alias:
+            return SelectColumn(name=alias, kind="alias")
+    # Explicit `... AS alias` at the top level.
+    if (
+        len(item) >= 3
+        and item[-2].kind == "word"
+        and item[-2].upper == "AS"
+        and _is_alias_token(item[-1])
+    ):
+        alias = item[-1].value.strip()
+        if alias:
+            return SelectColumn(name=alias, kind="alias")
+    # Simple or qualified column reference (`col` or `t.col`).
+    qualified = _is_qualified_column(item)
+    if qualified is not None:
+        return SelectColumn(name=qualified, kind="column")
+    # Implicit trailing alias (`COUNT(*) cajas`, `SUM(x) [Peso Real]`, `t.a b`).
+    if (
+        len(item) >= 2
+        and _is_alias_token(item[-1])
+        and _can_end_expression(item[-2])
+    ):
+        alias = item[-1].value.strip()
+        if alias:
+            return SelectColumn(name=alias, kind="alias")
+    return SelectColumn(name=None, kind="unknown")
+
+
+def extract_select_columns(sql_text: str) -> SelectColumnExtraction:
+    """Statically extract output column names from a top-level T-SQL SELECT."""
+    if not isinstance(sql_text, str) or not sql_text.strip():
+        return SelectColumnExtraction(
+            columns=(), has_wildcard=False, has_ambiguous=False
+        )
+    tokens, malformed = _tokenize_sql_for_select(sql_text)
+    if malformed or not tokens:
+        return SelectColumnExtraction(
+            columns=(), has_wildcard=False, has_ambiguous=malformed
+        )
+
+    index = 0
+    length = len(tokens)
+    while index < length and tokens[index].text == ";":
+        index += 1
+
+    # Skip optional CTE block: WITH name [(cols)] AS (...), ...
+    if index < length and tokens[index].kind == "word" and tokens[index].upper == "WITH":
+        index += 1
+        while index < length:
+            if tokens[index].kind not in ("word", "bracket", "dquote"):
+                break
+            index += 1
+            if index < length and tokens[index].text == "(":
+                index = _skip_balanced_parens(tokens, index)
+            if (
+                index >= length
+                or tokens[index].kind != "word"
+                or tokens[index].upper != "AS"
+            ):
+                return SelectColumnExtraction(
+                    columns=(), has_wildcard=False, has_ambiguous=True
+                )
+            index += 1
+            if index >= length or tokens[index].text != "(":
+                return SelectColumnExtraction(
+                    columns=(), has_wildcard=False, has_ambiguous=True
+                )
+            index = _skip_balanced_parens(tokens, index)
+            if index < length and tokens[index].text == ",":
+                index += 1
+                continue
+            break
+
+    # Unwrap a leading parenthesized first branch: `(SELECT ...) UNION ...`
+    if (
+        index + 1 < length
+        and tokens[index].text == "("
+        and tokens[index + 1].kind == "word"
+        and tokens[index + 1].upper == "SELECT"
+    ):
+        index += 1
+
+    if (
+        index >= length
+        or tokens[index].kind != "word"
+        or tokens[index].upper != "SELECT"
+    ):
+        return SelectColumnExtraction(
+            columns=(), has_wildcard=False, has_ambiguous=False
+        )
+    index += 1
+
+    # Skip SELECT modifiers: DISTINCT, ALL, TOP n / TOP (n) [PERCENT] [WITH TIES].
+    while index < length and tokens[index].kind == "word":
+        upper = tokens[index].upper
+        if upper in ("DISTINCT", "ALL"):
+            index += 1
+            continue
+        if upper == "TOP":
+            index += 1
+            if index < length and tokens[index].text == "(":
+                index = _skip_balanced_parens(tokens, index)
+            elif index < length and tokens[index].kind in ("number", "word"):
+                index += 1
+            if (
+                index < length
+                and tokens[index].kind == "word"
+                and tokens[index].upper == "PERCENT"
+            ):
+                index += 1
+            if (
+                index + 1 < length
+                and tokens[index].kind == "word"
+                and tokens[index].upper == "WITH"
+                and tokens[index + 1].kind == "word"
+                and tokens[index + 1].upper == "TIES"
+            ):
+                index += 2
+            continue
+        break
+
+    # Collect projection items until top-level clause boundary.
+    items: list[list[_SqlToken]] = []
+    current: list[_SqlToken] = []
+    paren_depth = 0
+    case_depth = 0
+    while index < length:
+        tok = tokens[index]
+        if paren_depth == 0 and case_depth == 0:
+            if tok.text in (";", ")"):
+                break
+            if tok.kind == "word" and tok.upper in _SELECT_STOP_WORDS:
+                break
+            if tok.text == ",":
+                items.append(current)
+                current = []
+                index += 1
+                continue
+        if tok.text == "(":
+            paren_depth += 1
+        elif tok.text == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif paren_depth == 0 and tok.kind == "word":
+            if tok.upper == "CASE":
+                case_depth += 1
+            elif tok.upper == "END" and case_depth > 0:
+                case_depth -= 1
+        current.append(tok)
+        index += 1
+
+    if current or items:
+        items.append(current)
+
+    columns: list[SelectColumn] = []
+    has_wildcard = False
+    has_ambiguous = False
+    for item in items:
+        classified = _classify_projection_item(item)
+        columns.append(classified)
+        if classified.kind == "wildcard":
+            has_wildcard = True
+        elif classified.kind == "unknown":
+            has_ambiguous = True
+
+    return SelectColumnExtraction(
+        columns=tuple(columns),
+        has_wildcard=has_wildcard,
+        has_ambiguous=has_ambiguous,
+    )
+
+
 @dataclass(frozen=True)
 class _ScannedSql:
     code: str
+    code_without_brackets: str
     uncommented: str
     comments: tuple[str, ...]
     unclosed_comment: bool
@@ -126,6 +627,7 @@ class _ScannedSql:
 def _scan_sql(sql: str) -> _ScannedSql:
     """Build code-only and comment-free views without altering offsets."""
     code_chars = list(sql)
+    no_bracket_chars = list(sql)
     uncomment_chars = list(sql)
     comments: list[str] = []
     unclosed_comment = False
@@ -138,6 +640,7 @@ def _scan_sql(sql: str) -> _ScannedSql:
             if sql[position] == "\n":
                 continue
             code_chars[position] = " "
+            no_bracket_chars[position] = " "
             uncomment_chars[position] = " "
 
     def blank_literal(start: int, end: int) -> None:
@@ -145,6 +648,13 @@ def _scan_sql(sql: str) -> _ScannedSql:
             if sql[position] == "\n":
                 continue
             code_chars[position] = " "
+            no_bracket_chars[position] = " "
+
+    def blank_bracket(start: int, end: int) -> None:
+        for position in range(start, end):
+            if sql[position] == "\n":
+                continue
+            no_bracket_chars[position] = " "
 
     while index < length:
         char = sql[index]
@@ -200,15 +710,19 @@ def _scan_sql(sql: str) -> _ScannedSql:
                 blank_literal(index, length)
                 break
             end = cursor + 1
-            # Preserve identifiers for dependency extraction, but skip their contents.
+            # Preserve identifiers for dependency extraction, but skip their
+            # contents when checking write keywords.
             if char == "'":
                 blank_literal(index, end)
+            else:
+                blank_bracket(index, end)
             index = end
             continue
         index += 1
 
     return _ScannedSql(
         code="".join(code_chars),
+        code_without_brackets="".join(no_bracket_chars),
         uncommented="".join(uncomment_chars),
         comments=tuple(comments),
         unclosed_comment=unclosed_comment,
@@ -302,7 +816,7 @@ def extract_report_from_nodes(
     return ExtractedReport(
         guiitem=guiitem,
         sql=sql,
-        sql_sha256=hashlib.sha256(sql.encode("utf-8")).hexdigest(),
+        sql_sha256=sql_sha256(sql),
         sql_length=len(sql),
         filters=tuple(filters),
         node_count=payload_nodes,
@@ -336,12 +850,204 @@ def _cte_names(code: str) -> set[str]:
     return names
 
 
+_FROM_LIST_STOP_WORDS = frozenset(
+    {
+        "WHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "OUTER",
+        "NATURAL",
+        "APPLY",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "OPTION",
+        "FOR",
+        "SET",
+        "VALUES",
+        "ON",
+        "USING",
+        "WITH",
+        "SELECT",
+        "INTO",
+        "FROM",
+        "PIVOT",
+        "UNPIVOT",
+        "TABLESAMPLE",
+    }
+)
+
+
+def normalize_table_leaf_name(raw_table: str) -> str:
+    """Return the normalized leaf table identifier stripped of SQL quoting."""
+    if not isinstance(raw_table, str):
+        return ""
+    cleaned = raw_table.replace("\u00a0", " ").strip()
+    if not cleaned:
+        return ""
+    tokens, _ = _tokenize_sql_for_select(cleaned)
+    ident_parts = [
+        tok.value.strip()
+        for tok in tokens
+        if tok.kind in ("word", "bracket", "dquote") and tok.value.strip()
+    ]
+    if ident_parts:
+        return ident_parts[-1].lower()
+    raw_leaf = cleaned.rsplit(".", 1)[-1].strip().strip('[]"').strip()
+    return raw_leaf.lower()
+
+
+def is_privacy_deny_table(raw_table: str) -> bool:
+    """Return True when a table reference targets a privacy-denied table."""
+    return normalize_table_leaf_name(raw_table) in _PRIVACY_DENY_TABLE_NAMES
+
+
+def _skip_balanced_parens(tokens: Sequence[_SqlToken], start: int) -> int:
+    if start >= len(tokens) or tokens[start].kind != "punct" or tokens[start].value != "(":
+        return start
+    depth = 1
+    cursor = start + 1
+    while cursor < len(tokens) and depth > 0:
+        if tokens[cursor].kind == "punct":
+            if tokens[cursor].value == "(":
+                depth += 1
+            elif tokens[cursor].value == ")":
+                depth -= 1
+        cursor += 1
+    return cursor
+
+
+def _read_token_table_chain(
+    tokens: Sequence[_SqlToken], start: int
+) -> tuple[list[str] | None, int]:
+    if start >= len(tokens):
+        return None, start
+    tok = tokens[start]
+    if tok.kind not in ("word", "bracket", "dquote"):
+        return None, start
+    first = tok.value.strip()
+    if not first or first.startswith(("#", "@")):
+        return None, start
+    if tok.kind == "word" and tok.upper in _FROM_LIST_STOP_WORDS:
+        return None, start
+    parts = [first]
+    cursor = start + 1
+    while (
+        cursor < len(tokens)
+        and tokens[cursor].kind == "punct"
+        and tokens[cursor].value == "."
+        and len(parts) < 4
+    ):
+        cursor += 1
+        if (
+            cursor < len(tokens)
+            and tokens[cursor].kind == "punct"
+            and tokens[cursor].value == "."
+        ):
+            parts.append("")
+            continue
+        if cursor < len(tokens) and tokens[cursor].kind in (
+            "word",
+            "bracket",
+            "dquote",
+        ):
+            nxt = tokens[cursor].value.strip()
+            if nxt and not nxt.startswith(("#", "@")):
+                parts.append(nxt)
+                cursor += 1
+                continue
+        break
+    return parts, cursor
+
+
+def extract_sql_table_chains(sql_text: str) -> list[list[str]]:
+    """Extract dotted table identifier chains from FROM (incl. comma joins) and JOIN."""
+    if not isinstance(sql_text, str) or not sql_text.strip():
+        return []
+    tokens, _ = _tokenize_sql_for_select(sql_text)
+    if not tokens:
+        return []
+    chains: list[list[str]] = []
+    count = len(tokens)
+    for index, tok in enumerate(tokens):
+        if tok.kind != "word":
+            continue
+        if tok.upper == "JOIN":
+            parts, _ = _read_token_table_chain(tokens, index + 1)
+            if parts:
+                chains.append(parts)
+            continue
+        if tok.upper != "FROM":
+            continue
+        cursor = index + 1
+        while cursor < count:
+            if tokens[cursor].kind == "punct" and tokens[cursor].value == "(":
+                cursor = _skip_balanced_parens(tokens, cursor)
+            else:
+                parts, next_cursor = _read_token_table_chain(tokens, cursor)
+                if not parts:
+                    break
+                chains.append(parts)
+                cursor = next_cursor
+            # Optional alias: AS <ident> or <ident> (excluding clause stop words)
+            if (
+                cursor < count
+                and tokens[cursor].kind == "word"
+                and tokens[cursor].upper == "AS"
+            ):
+                cursor += 1
+                if cursor < count and tokens[cursor].kind in (
+                    "word",
+                    "bracket",
+                    "dquote",
+                ):
+                    cursor += 1
+            elif cursor < count and tokens[cursor].kind in (
+                "word",
+                "bracket",
+                "dquote",
+            ):
+                if not (
+                    tokens[cursor].kind == "word"
+                    and tokens[cursor].upper in _FROM_LIST_STOP_WORDS
+                ):
+                    cursor += 1
+            # Optional table hints: WITH (NOLOCK, ...)
+            while (
+                cursor + 1 < count
+                and tokens[cursor].kind == "word"
+                and tokens[cursor].upper == "WITH"
+                and tokens[cursor + 1].kind == "punct"
+                and tokens[cursor + 1].value == "("
+            ):
+                cursor = _skip_balanced_parens(tokens, cursor + 1)
+            if (
+                cursor < count
+                and tokens[cursor].kind == "punct"
+                and tokens[cursor].value == ","
+            ):
+                cursor += 1
+                continue
+            break
+    return chains
+
+
 def _extract_tables(code: str) -> tuple[str, ...]:
     ctes = _cte_names(code)
     tables: set[str] = set()
-    for match in _TABLE_PATTERN.finditer(code):
-        normalized = match.group(1).replace("[", "").replace("]", "")
-        if normalized.lower() in ctes:
+    for parts in extract_sql_table_chains(code):
+        non_empty = [part for part in parts if part]
+        if not non_empty:
+            continue
+        normalized = ".".join(non_empty)
+        if len(non_empty) == 1 and normalized.lower() in ctes:
             continue
         tables.add(normalized)
     return tuple(sorted(tables))
@@ -358,6 +1064,33 @@ def _sorted_placeholders(tokens: set[str]) -> tuple[str, ...]:
     return tuple(sorted(tokens, key=lambda token: (int(token[1:-1]), token)))
 
 
+def _extract_sanitized_output_columns(
+    sql: str, tables: Sequence[str]
+) -> tuple[tuple[str, ...], bool, bool]:
+    for table in tables:
+        if is_privacy_deny_table(table):
+            return (), False, False
+    extraction = extract_select_columns(sql)
+    sanitized: list[str] = []
+    for name in extraction.column_names:
+        cleaned = name.replace("\u00a0", " ").strip()
+        if not cleaned:
+            continue
+        try:
+            safe_name = kg_model.validate_safe_text(
+                "output_column", cleaned, max_length=200
+            )
+        except kg_model.KnowledgeGraphValidationError:
+            continue
+        sanitized.append(safe_name)
+    truncated = len(sanitized) > MAX_OUTPUT_COLUMNS
+    return (
+        tuple(sanitized[:MAX_OUTPUT_COLUMNS]),
+        extraction.has_wildcard,
+        truncated,
+    )
+
+
 def analyze_report_sql(
     sql: str,
     *,
@@ -368,7 +1101,8 @@ def analyze_report_sql(
     """Statically analyze one raw SQL definition without executing it."""
     scanned = _scan_sql(sql)
     code = scanned.code
-    raw_digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    keyword_code = scanned.code_without_brackets
+    raw_digest = sql_sha256(sql)
 
     token_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", code)
     first_token = token_match.group(1).upper() if token_match else ""
@@ -376,9 +1110,9 @@ def analyze_report_sql(
 
     semicolon_count = code.count(";")
     write_keywords: set[str] = set()
-    for match in _WRITE_KEYWORD_PATTERN.finditer(code):
+    for match in _WRITE_KEYWORD_PATTERN.finditer(keyword_code):
         write_keywords.add(match.group(1).upper())
-    if _SELECT_INTO_PATTERN.search(code):
+    if _SELECT_INTO_PATTERN.search(keyword_code):
         write_keywords.add("INTO")
     sorted_write_keywords = tuple(sorted(write_keywords))
 
@@ -400,6 +1134,11 @@ def analyze_report_sql(
         _LEADING_WILDCARD_PATTERN.search(scanned.uncommented)
     )
     tables = _extract_tables(code)
+    (
+        output_columns,
+        output_columns_has_wildcard,
+        output_columns_truncated,
+    ) = _extract_sanitized_output_columns(sql, tables)
 
     readonly_eligible = (
         statement_kind == "select"
@@ -560,6 +1299,9 @@ def analyze_report_sql(
         optimization_status=optimization_status,
         drift_detected=drift_detected,
         approved_variant=variant,
+        output_columns=output_columns,
+        output_columns_has_wildcard=output_columns_has_wildcard,
+        output_columns_truncated=output_columns_truncated,
     )
 
 
@@ -590,6 +1332,9 @@ class ReportAnalysis:
     optimization_status: str
     drift_detected: bool
     approved_variant: ApprovedVariant | None
+    output_columns: tuple[str, ...] = ()
+    output_columns_has_wildcard: bool = False
+    output_columns_truncated: bool = False
 
     @property
     def metrics(self) -> dict[str, Any]:
@@ -605,11 +1350,14 @@ class ReportAnalysis:
 
 
 def analysis_view(
-    analysis: ReportAnalysis, *, nodes: Sequence[int] = ()
+    analysis: ReportAnalysis,
+    *,
+    nodes: Sequence[int] = (),
+    approved_output_columns: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Project an analysis to a JSON-safe dict that never carries raw SQL."""
     variant = analysis.approved_variant
-    return {
+    payload: dict[str, Any] = {
         "guiitem": analysis.guiitem,
         "sql_sha256": analysis.sql_sha256,
         "sql_length": analysis.sql_length,
@@ -621,6 +1369,9 @@ def analysis_view(
         "active_placeholders": list(analysis.active_placeholders),
         "commented_placeholders": analysis.commented_placeholders,
         "tables": list(analysis.tables),
+        "output_columns": list(analysis.output_columns),
+        "output_columns_has_wildcard": analysis.output_columns_has_wildcard,
+        "output_columns_truncated": analysis.output_columns_truncated,
         "filters": [
             {
                 "param_name": item.param_name,
@@ -656,6 +1407,9 @@ def analysis_view(
         "nodes": list(nodes),
         "sql_included": False,
     }
+    if approved_output_columns is not None:
+        payload["approved_output_columns"] = list(approved_output_columns)
+    return payload
 
 
 class _MissingValue:

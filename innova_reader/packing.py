@@ -8,7 +8,6 @@ Nothing here executes SQL, touches I/O, or includes statement text in errors.
 
 from __future__ import annotations
 
-import hashlib
 import re
 from datetime import datetime, timedelta
 from typing import Any, Iterable
@@ -18,6 +17,7 @@ from .report_engine import (
     ReportEngineError,
     _scan_sql,
     extract_report_from_nodes,
+    sql_sha256,
 )
 
 PACKING_GUIITEM = 463
@@ -97,7 +97,7 @@ def _validate_request(
 
 def _verify_definition(nodes: Iterable[Node]) -> str:
     extracted = extract_report_from_nodes(nodes, guiitem=PACKING_GUIITEM)
-    raw_digest = hashlib.sha256(extracted.sql.encode("utf-8")).hexdigest()
+    raw_digest = sql_sha256(extracted.sql)
     if (
         extracted.sql_sha256 != PACKING_SQL_SHA256
         or raw_digest != PACKING_SQL_SHA256

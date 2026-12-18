@@ -22,7 +22,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import kg_forms, kg_gac, kg_model, kg_pe, kg_sqlite
+from . import (
+    kg_forms,
+    kg_gac,
+    kg_model,
+    kg_pe,
+    kg_sqlite,
+    pivot_diagnostics,
+    report_engine,
+)
 from .kg_model import (
     CoreGraphInputs,
     ENRICHED_SCHEMA_VERSION,
@@ -31,6 +39,8 @@ from .kg_model import (
     GraphSnapshot,
     KnowledgeGraphError,
     KnowledgeGraphValidationError,
+    REPORT_FIELDS_SCHEMA_VERSION,
+    ReportField,
     SCHEMA_VERSION,
     build_snapshot_metadata,
     compute_source_hash,
@@ -58,6 +68,9 @@ _WINFORMS_EDGE_SPECS = {
     "lookup": ("lookup_table", "reference", False, False, False),
 }
 _MAX_BINDING_REASONS = 16
+_PRIVACY_DENY_TABLE_NAMES = frozenset(
+    table.rsplit(".", 1)[-1].lower() for table in kg_forms.PRIVACY_DENY_TABLES
+)
 
 
 def parse_pillars(raw: str | Sequence[str]) -> tuple[str, ...]:
@@ -308,62 +321,6 @@ def _mask_sql(sql_text: str) -> str:
     return "".join(out)
 
 
-def _skip_spaces(text: str, index: int) -> int:
-    while index < len(text) and text[index].isspace():
-        index += 1
-    return index
-
-
-def _read_ident_part(text: str, index: int) -> tuple[str | None, int]:
-    if index >= len(text):
-        return None, index
-    if text[index] == "[":
-        end = text.find("]", index + 1)
-        if end == -1:
-            return None, index
-        return text[index + 1 : end].strip(), end + 1
-    match = _SQL_IDENT_RE.match(text, index)
-    if match is None:
-        return None, index
-    return match.group(0), match.end()
-
-
-def _parse_table_chain(text: str, index: int) -> list[str] | None:
-    index = _skip_spaces(text, index)
-    if index >= len(text) or text[index] in "(@#":
-        return None
-    part, index = _read_ident_part(text, index)
-    if part is None or not part:
-        return None
-    if part.startswith("#") or part.startswith("@"):
-        return None
-    parts = [part]
-    while True:
-        probe = _skip_spaces(text, index)
-        if probe >= len(text) or text[probe] != ".":
-            break
-        index = probe + 1
-        probe = _skip_spaces(text, index)
-        if probe < len(text) and text[probe] == ".":
-            parts.append("")
-            index = probe + 1
-            probe = _skip_spaces(text, index)
-            if probe >= len(text) or text[probe] in "(@#":
-                break
-            part, index = _read_ident_part(text, probe)
-            if part is None or not part:
-                break
-            parts.append(part)
-            continue
-        if probe >= len(text) or text[probe] in "(@#":
-            break
-        part, index = _read_ident_part(text, probe)
-        if part is None or not part:
-            break
-        parts.append(part)
-    return parts
-
-
 def extract_sql_table_refs(
     sql_text: str, known_local_tables: set[str]
 ) -> tuple[set[str], set[str], set[str]]:
@@ -386,8 +343,7 @@ def extract_sql_table_refs(
     local: set[str] = set()
     external: set[str] = set()
     unresolved: set[str] = set()
-    for match in re.finditer(r"\b(?:FROM|JOIN)\b", masked, re.IGNORECASE):
-        parts = _parse_table_chain(masked, match.end())
+    for parts in report_engine.extract_sql_table_chains(masked):
         if not parts:
             continue
         lowered = [part.lower() for part in parts]
@@ -780,6 +736,7 @@ class _GraphAssembler:
             inputs.winforms_resolutions or inputs.winforms_assemblies
         )
         self._applied_winforms_forms: set[str] = set()
+        self._report_fields: dict[tuple[str, str, str], ReportField] = {}
 
     def add_node(
         self,
@@ -993,12 +950,117 @@ class _GraphAssembler:
                     "dependency",
                     impact_reverse=True,
                 )
-        digest = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()[:64]
+        digest = report_engine.sql_sha256(sql_text)
         return {
             "has_sql": True,
             "sql_sha256": digest,
             "sql_table_count": len(local) + len(external) + len(unresolved),
         }
+
+    def _references_privacy_deny_table(self, sql_text: str) -> bool:
+        if not isinstance(sql_text, str) or not sql_text.strip():
+            return False
+        local, external, unresolved = extract_sql_table_refs(
+            sql_text, self.known_local_tables
+        )
+        for ref in local | external | unresolved:
+            if report_engine.is_privacy_deny_table(ref):
+                return True
+        return False
+
+    def _add_report_field(
+        self,
+        form_node_id: str,
+        raw_name: Any,
+        source: str,
+        raw_caption: Any = None,
+    ) -> None:
+        if not isinstance(raw_name, str):
+            return
+        cleaned_name = raw_name.replace("\u00a0", " ").strip()
+        if not cleaned_name:
+            return
+        try:
+            field_name = validate_safe_text(
+                "field_name", cleaned_name, max_length=200
+            )
+        except KnowledgeGraphValidationError:
+            return
+
+        caption: str | None = None
+        if isinstance(raw_caption, str):
+            cleaned_caption = raw_caption.replace("\u00a0", " ").strip()
+            if cleaned_caption:
+                try:
+                    caption = validate_safe_text(
+                        "caption", cleaned_caption, max_length=200
+                    )
+                except KnowledgeGraphValidationError:
+                    caption = None
+
+        merged_tokens: list[str] = []
+        seen_tokens: set[str] = set()
+        for piece in (field_name, caption):
+            if not piece:
+                continue
+            for token in report_engine.tokenize_search_field(piece).split():
+                if token not in seen_tokens:
+                    seen_tokens.add(token)
+                    merged_tokens.append(token)
+        search_tokens = " ".join(merged_tokens)[:512]
+        try:
+            rf = ReportField(
+                form_node_id,
+                field_name,
+                source,
+                search_tokens,
+                caption=caption,
+            )
+        except KnowledgeGraphValidationError:
+            return
+
+        key = (form_node_id, source, field_name.casefold())
+        existing = self._report_fields.get(key)
+        if existing is None or (existing.caption is None and rf.caption is not None):
+            self._report_fields[key] = rf
+
+    def _index_form_report_fields(
+        self, form_node_id: str, xml_meta: Mapping[str, Any]
+    ) -> None:
+        sql_statements = xml_meta.get("sql_statements") or ()
+        if sql_statements and self._references_privacy_deny_table(
+            "\n".join(sql_statements)
+        ):
+            return
+        for sql in sql_statements:
+            extraction = report_engine.extract_select_columns(sql)
+            for col_name in extraction.column_names:
+                self._add_report_field(form_node_id, col_name, "sql_select")
+        for col_name in xml_meta.get("pivot_columns") or ():
+            self._add_report_field(form_node_id, col_name, "pivot_grid")
+        for field_name, caption in xml_meta.get("layout_fields") or ():
+            self._add_report_field(
+                form_node_id, field_name, "layout_field", caption
+            )
+        for filt in xml_meta.get("filters") or ():
+            if not isinstance(filt, Mapping):
+                continue
+            param = filt.get("param_name")
+            table = filt.get("table_name")
+            col = filt.get("column_name")
+            if not (
+                isinstance(param, str)
+                and isinstance(table, str)
+                and isinstance(col, str)
+            ):
+                continue
+            if report_engine.is_privacy_deny_table(table):
+                continue
+            self._add_report_field(
+                form_node_id,
+                f"{param}:{table}.{col}",
+                "report_filter",
+            )
 
     def create_tables(self) -> None:
         table_rows: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -1272,19 +1334,18 @@ class _GraphAssembler:
                 row.get("displayname"),
                 code_value,
             )
-            sql_pieces: list[str] = []
             xmldata = row.get("xmldata")
-            if isinstance(xmldata, str) and xmldata.strip():
-                try:
-                    root = safe_parse_xml(xmldata)
-                except KnowledgeGraphValidationError:
-                    root = None
-                if root is not None:
-                    for element in root.iter():
-                        if _local_tag(element.tag) == "sql":
-                            text = "".join(element.itertext()).strip()
-                            if text:
-                                sql_pieces.append(text)
+            xml_meta = (
+                pivot_diagnostics.extract_report_xml_fields(xmldata)
+                if isinstance(xmldata, str) and xmldata.strip()
+                else {
+                    "sql_statements": [],
+                    "pivot_columns": [],
+                    "layout_fields": [],
+                    "filters": [],
+                }
+            )
+            sql_pieces = list(xml_meta["sql_statements"])
             self.add_node(
                 node_id,
                 "form",
@@ -1303,6 +1364,7 @@ class _GraphAssembler:
                 )
                 if analysis:
                     self._merge_attributes(node_id, analysis)
+            self._index_form_report_fields(node_id, xml_meta)
             form_ids.add(node_id)
             assembly_ref = _row_pk(
                 row,
@@ -3798,17 +3860,40 @@ class _GraphAssembler:
                 for edge in sorted_edges
             ],
         }
+        sorted_report_fields = tuple(
+            sorted(
+                self._report_fields.values(),
+                key=lambda rf: (
+                    rf.form_node_id,
+                    rf.source,
+                    rf.field_name.casefold(),
+                    rf.field_name,
+                ),
+            )
+        )
+        if sorted_report_fields:
+            payload["report_fields"] = [
+                [
+                    rf.form_node_id,
+                    rf.field_name,
+                    rf.caption,
+                    rf.source,
+                    rf.search_tokens,
+                ]
+                for rf in sorted_report_fields
+            ]
         if self.winforms_enabled:
             payload["winforms_assemblies"] = _normalize_winforms_assemblies(
                 self.inputs.winforms_assemblies
             )
         source_hash = compute_source_hash(payload)
         if schema_version is None:
-            schema_version = (
-                ENRICHED_SCHEMA_VERSION
-                if self.winforms_enabled
-                else SCHEMA_VERSION
-            )
+            if sorted_report_fields:
+                schema_version = REPORT_FIELDS_SCHEMA_VERSION
+            elif self.winforms_enabled:
+                schema_version = ENRICHED_SCHEMA_VERSION
+            else:
+                schema_version = SCHEMA_VERSION
         snapshot = build_snapshot_metadata(
             sorted_nodes,
             sorted_edges,
@@ -3817,6 +3902,7 @@ class _GraphAssembler:
             pillars=normalized_pillars,
             demo=False,
             schema_version=schema_version,
+            report_fields=sorted_report_fields,
         )
         return snapshot, sorted_nodes, sorted_edges
 
@@ -4300,6 +4386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pillars": list(snapshot.pillars),
         "node_count": snapshot.node_count,
         "edge_count": snapshot.edge_count,
+        "report_field_count": snapshot.report_field_count,
         "counts_by_kind": dict(snapshot.counts_by_kind or {}),
         "counts_by_subsystem": dict(snapshot.counts_by_subsystem or {}),
     }

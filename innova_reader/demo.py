@@ -1598,6 +1598,14 @@ def _build_demo_graph() -> tuple[
             },
         ),
         GraphNode(
+            "form:474",
+            "form",
+            "sap_packing",
+            "Reporte PivotGrid Sintético",
+            "dbo.base_guiitems",
+            code="TFrmPivotReport",
+        ),
+        GraphNode(
             "table:dbo.proc_orders",
             "table",
             "sap_packing",
@@ -1735,6 +1743,15 @@ def _build_demo_graph() -> tuple[
             impact_reverse=True,
         ),
         GraphEdge(
+            "form:474",
+            "table:dbo.proc_orderl",
+            "reads",
+            "static_parse",
+            "dependency",
+            "demo_pivot_form_orderl",
+            impact_reverse=True,
+        ),
+        GraphEdge(
             "form:274",
             "table:dbo.proc_orders",
             "primary_table",
@@ -1845,12 +1862,86 @@ def _build_demo_graph() -> tuple[
             "demo_packs_column",
         ),
     )
+    report_fields = (
+        kg_model.ReportField(
+            "form:285",
+            "PiezasPlanta",
+            "sql_select",
+            "piezasplanta piezas planta",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "PiezasPlanta",
+            "layout_field",
+            "piezasplanta piezas planta",
+            caption="Piezas Planta",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "KilosRW",
+            "sql_select",
+            "kilosrw kilos rw",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "KilosCalibrado",
+            "sql_select",
+            "kiloscalibrado kilos calibrado",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "FechaCreaciónLote",
+            "sql_select",
+            "fechacreacionlote fecha creacion lote",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "lot:l.lot",
+            "report_filter",
+            "lot l",
+        ),
+        kg_model.ReportField(
+            "form:285",
+            "regtime:r.Fecha",
+            "report_filter",
+            "regtime r fecha",
+        ),
+        kg_model.ReportField(
+            "form:474",
+            "peso",
+            "pivot_grid",
+            "peso",
+        ),
+        kg_model.ReportField(
+            "form:474",
+            "costo",
+            "pivot_grid",
+            "costo",
+        ),
+        kg_model.ReportField(
+            "form:474",
+            "peso",
+            "layout_field",
+            "peso real",
+            caption="Peso Real",
+        ),
+        kg_model.ReportField(
+            "form:474",
+            "regtime:p.regtime",
+            "report_filter",
+            "regtime p",
+        ),
+    )
     source_hash = kg_model.compute_source_hash(
         {
             "demo": True,
             "pillars": list(_DEMO_GRAPH_PILLARS),
             "nodes": [node.node_id for node in nodes],
             "edges": [edge.evidence_ref for edge in edges],
+            "report_fields": [
+                [rf.form_node_id, rf.field_name, rf.caption, rf.source]
+                for rf in report_fields
+            ],
         }
     )
     snapshot = kg_model.build_snapshot_metadata(
@@ -1860,7 +1951,8 @@ def _build_demo_graph() -> tuple[
         source_hash=source_hash,
         pillars=_DEMO_GRAPH_PILLARS,
         demo=True,
-        schema_version=kg_model.ENRICHED_SCHEMA_VERSION,
+        schema_version=kg_model.REPORT_FIELDS_SCHEMA_VERSION,
+        report_fields=report_fields,
     )
     return snapshot, nodes, edges
 
@@ -1887,6 +1979,7 @@ def demo_graph_status() -> dict[str, Any]:
         "source_hash": snapshot.source_hash,
         "node_count": snapshot.node_count,
         "edge_count": snapshot.edge_count,
+        "report_field_count": snapshot.report_field_count,
         "counts_by_kind": dict(snapshot.counts_by_kind or {}),
         "counts_by_subsystem": dict(snapshot.counts_by_subsystem or {}),
         "pillars": list(snapshot.pillars),

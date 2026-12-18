@@ -42,30 +42,7 @@ _ERROR_CODES = frozenset(
         "execution_failed",
     }
 )
-_APPROVED_COSECHA_OUTPUT_COLUMNS = (
-    "FechaCreaciónLote",
-    "Tipo MMPP",
-    "TipoOrigen",
-    "Origen",
-    "Lote",
-    "lot",
-    "Centro",
-    "Jaulas",
-    "F5s",
-    "Dueño MMPP",
-    "Productor",
-    "Especie",
-    "PiezasPlanta",
-    "KilosRW",
-    "PPRW",
-    "PiezasCalibrado",
-    "Kilos_Calibrado",
-    "Pp_Cali.",
-    "Dif.Piezas",
-    "%DifPiezas",
-    "%R_Calibrado",
-    "GuiasCentroCultivo",
-)
+_APPROVED_COSECHA_OUTPUT_COLUMNS = cosecha.APPROVED_COSECHA_OUTPUT_COLUMNS
 
 
 class ReportRunnerError(ValueError):

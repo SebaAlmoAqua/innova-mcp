@@ -8,7 +8,6 @@ Nothing here executes SQL or logs the statement.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -36,6 +35,30 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _EXPECTED_FILTERS = (
     ("lot", "l", "lot"),
     ("regtime", "r", "Fecha"),
+)
+APPROVED_COSECHA_OUTPUT_COLUMNS = (
+    "FechaCreaciónLote",
+    "Tipo MMPP",
+    "TipoOrigen",
+    "Origen",
+    "Lote",
+    "lot",
+    "Centro",
+    "Jaulas",
+    "F5s",
+    "Dueño MMPP",
+    "Productor",
+    "Especie",
+    "PiezasPlanta",
+    "KilosRW",
+    "PPRW",
+    "PiezasCalibrado",
+    "Kilos_Calibrado",
+    "Pp_Cali.",
+    "Dif.Piezas",
+    "%DifPiezas",
+    "%R_Calibrado",
+    "GuiasCentroCultivo",
 )
 _FILTER_FIELDS = {
     "paramname": "param_name",
@@ -170,7 +193,9 @@ def parse_verified_definition(xmldata: str | None) -> CosechaDefinition:
         raise CosechaDefinitionError(
             "malformed_definition", "Cosecha Sql element is empty"
         )
-    digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    from .report_engine import sql_sha256
+
+    digest = sql_sha256(sql)
     if digest != COSECHA_SQL_SHA256:
         raise CosechaDefinitionError(
             "definition_drift",
@@ -361,7 +386,9 @@ def prepare_verified_query(
     definition: CosechaDefinition, request: CosechaQueryRequest
 ) -> PreparedCosechaQuery:
     """Bind validated filters into the verified template using placeholders."""
-    raw_digest = hashlib.sha256(definition.sql.encode("utf-8")).hexdigest()
+    from .report_engine import sql_sha256
+
+    raw_digest = sql_sha256(definition.sql)
     if definition.sql_sha256 != COSECHA_SQL_SHA256 or raw_digest != COSECHA_SQL_SHA256:
         raise CosechaDefinitionError(
             "definition_drift",
@@ -433,8 +460,14 @@ def definition_metadata(
     *,
     include_sql: bool = False,
     exposure_allowed: bool = False,
+    approved_output_columns: Iterable[str] | None = None,
 ) -> dict:
     """Return safe metadata, revealing SQL only with both local controls."""
+    columns = (
+        APPROVED_COSECHA_OUTPUT_COLUMNS
+        if approved_output_columns is None
+        else tuple(approved_output_columns)
+    )
     payload = {
         "guiitem": COSECHA_GUIITEM,
         "sql_sha256": definition.sql_sha256,
@@ -447,6 +480,7 @@ def definition_metadata(
             }
             for item in definition.filters
         ],
+        "approved_output_columns": list(columns),
         "sql_included": False,
     }
     if include_sql:

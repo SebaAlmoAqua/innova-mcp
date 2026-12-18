@@ -25,6 +25,7 @@ from innova_reader.kg_model import (
     NODE_ID_MAX_LENGTH,
     NODE_KINDS,
     NODE_TIERS,
+    REPORT_FIELDS_SCHEMA_VERSION,
     SCHEMA_VERSION,
     SCRIPT_KINDS,
     GraphEdge,
@@ -753,7 +754,9 @@ def test_demo_graph_data_and_status_are_deterministic_and_safe():
     assert first["status"] == "ok"
     assert first["demo"] is True
     assert first["snapshot_id"] == 1
-    assert first["schema_version"] == ENRICHED_SCHEMA_VERSION
+    assert first["schema_version"] == REPORT_FIELDS_SCHEMA_VERSION
+    assert first["report_field_count"] == snapshot.report_field_count
+    assert first["report_field_count"] > 0
     assert first["builder_version"] == BUILDER_VERSION
     assert first["source_hash"] == snapshot.source_hash
     assert first["node_count"] == snapshot.node_count

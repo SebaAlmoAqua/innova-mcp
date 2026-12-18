@@ -325,7 +325,7 @@ def test_default_registry_pins_cosecha_and_detects_synthetic_drift():
 
 
 def test_analysis_view_never_includes_raw_sql_text():
-    sql = "SELECT synthetic_secret_column FROM synthetic_secret_table WHERE x = 1"
+    sql = "SELECT synthetic_secret_column FROM synthetic_secret_table WHERE secret_pred = 'secret_val'"
     extracted = extract_report_from_nodes([node(55, payload(sql))], guiitem=55)
     analysis = analyze_report_sql(
         extracted.sql, guiitem=55, filters=extracted.filters
@@ -334,12 +334,15 @@ def test_analysis_view_never_includes_raw_sql_text():
 
     blob = json.dumps(view)
     assert sql not in blob
-    assert "synthetic_secret_column" not in blob
+    assert "SELECT" not in blob
+    assert "secret_pred" not in blob
+    assert "secret_val" not in blob
     assert "sql" not in view
     assert view["guiitem"] == 55
     assert view["nodes"] == [101, 202]
     assert view["sql_sha256"] == digest(sql)
     assert view["tables"] == ["synthetic_secret_table"]
+    assert view["output_columns"] == ["synthetic_secret_column"]
     assert view["optimization_status"] == "original_only"
 
 
@@ -748,3 +751,235 @@ def test_absent_key_on_both_sides_is_not_a_match():
     rows = [{"value": 1}]
     with pytest.raises(ReportEngineError, match="missing key"):
         compare_result_sets(rows, rows, key_columns=("lot",))
+
+
+def test_sql_sha256_matches_raw_utf8_and_is_consistent_across_modules():
+    from innova_reader import kg_build, kg_model, pivot_diagnostics
+
+    sql = "\n  SELECT l.lot AS Lote, r.PiezasPlanta FROM dbo.proc_lots AS l  \n"
+    expected = digest(sql)
+    xml_payload = payload(sql, (("lot", "l", "lot"),))
+    report_node = node(777, xml_payload, guinode=901)
+
+    assert engine.sql_sha256(sql) == expected
+
+    extracted = extract_report_from_nodes([report_node], guiitem=777)
+    assert extracted.sql_sha256 == expected
+
+    analyzed = analyze_report_sql(sql, guiitem=777)
+    assert analyzed.sql_sha256 == expected
+
+    inspected = pivot_diagnostics.inspect_pivot_report(
+        [report_node], guiitem=777
+    )
+    assert inspected["sql_sha256"] == expected
+    assert inspected["sql"]["sql_sha256"] == expected
+
+    _snapshot, nodes, _edges = kg_build.build_core_graph(
+        kg_model.CoreGraphInputs(
+            tables=({"table": "dbo.proc_lots", "approx_rows": 10},),
+            guiitems=(
+                {
+                    "guiitem": 777,
+                    "name": "Synthetic Report",
+                    "controllerextclass": "TFrmSynthetic",
+                    "xmldata": xml_payload,
+                },
+            ),
+        ),
+        built_at="2026-04-01T00:00:00Z",
+    )
+    form_node = next(n for n in nodes if n.node_id == "form:777")
+    assert form_node.attributes["sql_sha256"] == expected
+
+
+def test_bracket_quoted_write_keywords_do_not_trigger_false_positives():
+    sql = (
+        "SELECT [Delete] AS DeletedFlag, [Update], [Drop]]Table] AS SafeCol, "
+        "[Into], [Exec] AS RunMode "
+        "FROM dbo.proc_packs AS p"
+    )
+    analysis = analyze_report_sql(sql, guiitem=55)
+
+    assert analysis.write_keywords == ()
+    assert analysis.readonly_eligible is True
+    assert analysis.tables == ("dbo.proc_packs",)
+    assert "write_keyword_detected" not in {f.code for f in analysis.findings}
+
+    real_delete = analyze_report_sql(
+        "DELETE FROM [dbo].[proc_packs] WHERE [Delete] = 1", guiitem=55
+    )
+    assert "DELETE" in real_delete.write_keywords
+    assert real_delete.readonly_eligible is False
+
+    real_select_into = analyze_report_sql(
+        "SELECT [Into] INTO [dbo].[tmp_packs] FROM dbo.proc_packs", guiitem=55
+    )
+    assert "INTO" in real_select_into.write_keywords
+    assert real_select_into.readonly_eligible is False
+
+
+def test_extract_select_columns_handles_aliases_qualified_ctes_and_union():
+    sql = (
+        ";WITH cte_base AS (SELECT a, b FROM dbo.source_a), "
+        "cte_extra (x) AS (SELECT x FROM dbo.source_b) "
+        "SELECT DISTINCT TOP (25) PERCENT WITH TIES "
+        "t.PiezasPlanta, "
+        "l.lot AS Lote, "
+        "CASE WHEN p.weight > 0 THEN p.weight ELSE 0 END AS [Peso Etiqueta], "
+        'SUM(p.nominal) AS "Peso Nominal", '
+        "AVG(p.weight) AS 'Peso Promedio', "
+        "COUNT(*) cajas, "
+        "SUM(p.pieces) [Total Piezas], "
+        "[Dueño MMPP] = MAX(o.name), "
+        "p.[Pp_Cali.], "
+        "r.[%DifPiezas], "
+        "r.FechaCreaciónLote, "
+        "(SELECT MAX(z.code) FROM dbo.other AS z) AS SubMax "
+        "FROM cte_base AS t "
+        "JOIN dbo.proc_packs AS p ON p.id = t.a "
+        "UNION ALL "
+        "SELECT 1 AS SecondBranchOnly, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 "
+        "FROM cte_extra"
+    )
+    extracted = engine.extract_select_columns(sql)
+
+    assert extracted.has_wildcard is False
+    assert extracted.has_ambiguous is False
+    assert extracted.column_names == (
+        "PiezasPlanta",
+        "Lote",
+        "Peso Etiqueta",
+        "Peso Nominal",
+        "Peso Promedio",
+        "cajas",
+        "Total Piezas",
+        "Dueño MMPP",
+        "Pp_Cali.",
+        "%DifPiezas",
+        "FechaCreaciónLote",
+        "SubMax",
+    )
+    assert "SecondBranchOnly" not in extracted.column_names
+
+
+def test_extract_select_columns_flags_wildcards_and_unaliased_expressions():
+    sql = (
+        "SELECT TOP 10 *, p.*, l.lot, SUM(p.weight), a + b, "
+        "CASE WHEN p.x = 1 THEN 1 ELSE 0 END, 42, 'literal', "
+        "p.weight\u00a0AS\u00a0[Peso\u00a0Neto] "
+        "-- trailing comment\n"
+        "/* nested /* comment */ */ "
+        "FROM dbo.proc_packs AS p"
+    )
+    extracted = engine.extract_select_columns(sql)
+
+    assert extracted.has_wildcard is True
+    assert extracted.has_ambiguous is True
+    assert extracted.column_names == ("lot", "Peso Neto")
+    kinds = [col.kind for col in extracted.columns]
+    assert kinds.count("wildcard") == 2
+    assert kinds.count("unknown") == 5
+    assert kinds.count("column") == 1
+    assert kinds.count("alias") == 1
+
+
+def test_extract_select_columns_handles_escaped_brackets_and_non_select():
+    escaped = engine.extract_select_columns(
+        "SELECT p.val AS [A]]B] FROM dbo.proc_packs AS p"
+    )
+    assert escaped.column_names == ("A]B",)
+    assert escaped.has_wildcard is False
+    assert escaped.has_ambiguous is False
+
+    non_select = engine.extract_select_columns("EXEC dbo.sp_run")
+    assert non_select.columns == ()
+    assert non_select.column_names == ()
+    assert non_select.has_wildcard is False
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("PiezasPlanta", "piezasplanta piezas planta"),
+        ("%DifPiezas", "difpiezas dif piezas"),
+        ("Kilos_Calibrado", "kilos calibrado"),
+        ("KilosRW", "kilosrw kilos rw"),
+        ("FechaCreaciónLote", "fechacreacionlote fecha creacion lote"),
+        ("Dueño MMPP", "dueno mmpp"),
+        ("Pp_Cali.", "pp cali"),
+        ("Peso\u00a0Etiqueta", "peso etiqueta"),
+    ],
+)
+def test_tokenize_search_field_splits_camelcase_punctuation_and_accents(
+    raw, expected
+):
+    assert engine.tokenize_search_field(raw) == expected
+
+
+def test_analysis_view_exposes_sanitized_output_columns_wildcard_and_truncation():
+    sql = (
+        "SELECT *, l.lot AS Lote, r.PiezasPlanta, "
+        "r.x AS [password=secret123], r.y AS [10.0.0.1] "
+        "FROM dbo.proc_lots AS l WHERE secret_filter = 'hidden_token_999'"
+    )
+    analysis = analyze_report_sql(sql, guiitem=55)
+    view = analysis_view(
+        analysis,
+        nodes=(101,),
+        approved_output_columns=("Lote", "PiezasPlanta"),
+    )
+
+    assert view["output_columns"] == ["Lote", "PiezasPlanta"]
+    assert view["output_columns_has_wildcard"] is True
+    assert view["output_columns_truncated"] is False
+    assert view["approved_output_columns"] == ["Lote", "PiezasPlanta"]
+    assert view["sql_included"] is False
+    blob = json.dumps(view)
+    assert "password=secret123" not in blob
+    assert "10.0.0.1" not in blob
+    assert "hidden_token_999" not in blob
+    assert "WHERE" not in blob
+
+    # Suppress output_columns when SQL references PRIVACY_DENY_TABLES.
+    denied_analysis = analyze_report_sql(
+        "SELECT e.FullName, e.Salary FROM dbo.base_employees AS e", guiitem=56
+    )
+    denied_view = analysis_view(denied_analysis)
+    assert denied_view["output_columns"] == []
+    assert "FullName" not in json.dumps(denied_view)
+    assert "Salary" not in json.dumps(denied_view)
+
+    # Truncates large column projections cleanly.
+    wide_cols = ", ".join(f"t.col_{i:03d}" for i in range(1, 115))
+    wide_analysis = analyze_report_sql(
+        f"SELECT {wide_cols} FROM dbo.proc_packs AS t", guiitem=57
+    )
+    wide_view = analysis_view(wide_analysis)
+    assert len(wide_view["output_columns"]) == 100
+    assert wide_view["output_columns_truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT e.FullName AS EmployeeName, e.Salary FROM dbo.proc_packs p, dbo.base_employees e",
+        "SELECT e.FullName AS EmployeeName, e.Salary FROM dbo.proc_packs p WITH (NOLOCK), dbo.base_groupmembers gm",
+        "SELECT e.FullName AS Name, e.Salary FROM historico_magallanes.dbo.base_employees e",
+        "SELECT e.FullName AS Name, e.Salary FROM [historico_magallanes].[dbo].[base_employees] e",
+        'SELECT e.FullName AS Name, e.Salary FROM "dbo"."base_employees" e',
+        "SELECT e.FullName AS Name, e.Salary FROM[dbo].[base_employees] e",
+    ],
+)
+def test_privacy_deny_tables_suppress_output_columns_across_join_and_identifier_forms(
+    sql,
+):
+    analysis = analyze_report_sql(sql, guiitem=58)
+    view = analysis_view(analysis)
+
+    assert analysis.output_columns == ()
+    assert view["output_columns"] == []
+    blob = json.dumps(view)
+    assert "EmployeeName" not in blob
+    assert "Salary" not in blob
+    assert "Name" not in blob

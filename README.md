@@ -10,7 +10,7 @@ flowchart TD
     S --> D["Dominio puro: validacion, hashes SHA-256, politicas y redaccion"]
     D -->|"--demo"| M["Datos sinteticos en memoria"]
     D -->|"SQL Server Read-Only"| SQL[("historico_magallanes (queries fijas + NOLOCK)")]
-    D -->|"INNOVA_GRAPH_DB"| KG[("Knowledge Graph SQLite 1.1.0 (FTS5 + GAC)")]
+    D -->|"INNOVA_GRAPH_DB"| KG[("Knowledge Graph SQLite 1.2.0 (FTS5 + GAC + campos)")]
     D -->|"INNOVA_INCIDENT_MEMORY_DB"| MEM[("Incident Memory SQLite S9 (append-only)")]
 ```
 
@@ -34,12 +34,12 @@ Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.ex
 
 | Familia | Herramientas | Función principal |
 | :--- | :--- | :--- |
-| **Menú y reportes** | `menu_list`, `menu_search`, `form_lookup`, `report_analyze`, `report_pivot_inspect`, `cosecha_definition` | Navega el árbol de menús, detecta `guiitem` compartidos antes de editar, analiza SQL embebido (SHA-256, tablas, filtros) e inspecciona `GridColumns` y `ScriptSetup` de PivotGrid. |
+| **Menú y reportes** | `menu_list`, `menu_search`, `form_lookup`, `report_analyze`, `report_pivot_inspect`, `cosecha_definition` | Navega el árbol de menús, detecta `guiitem` compartidos antes de editar, analiza SQL embebido (SHA-256, tablas, filtros, `output_columns` y `approved_output_columns` sin revelar SQL) e inspecciona `GridColumns` y `ScriptSetup` de PivotGrid. |
 | **Ejecución controlada** | `report_run`, `cosecha_run`, `lot_cross_report` | Ejecuta únicamente variantes aprobadas por registro con cuatro compuertas de seguridad (opt-in independiente, integridad SHA-256, predicados acotados y contención `fetchmany`/timeout/bytes). |
 | **Producto y maestros** | `product_360`, `material_lookup`, `order_lookup`, `lot_lookup` | Ficha 360 de producto (material, BOM, packaging, parámetros por cliente `proc_materialc`, especificaciones de contenido `proc_contentspecs` y metadatos de etiquetas `proc_layouts`), órdenes y lotes. |
 | **Esquema SQL** | `sql_tables`, `sql_columns`, `sql_count` | Metadatos paginados de tablas, columnas y conteos aproximados desde `sys.partitions`. |
 | **Observabilidad e incidentes** | `innova_log_errors`, `integration_errors`, `device_alarm_errors`, `sap_packing_incidents`, `scale_incident_search`, `scale_incident_context`, `device_inventory`, `device_status` | Diagnóstico acotado de errores de WinUI/scripts (`base_log`), Web Services e importaciones (`itgr_*`), alarmas y fallas de dispositivos, rechazos SAP Packing e incidentes de balanzas con búsqueda binaria por PK (`id`). |
-| **Knowledge Graph (`1.1.0`)** | `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors`, `innova_graph_impact` | Índice estructural local en SQLite + FTS5 (menús, reportes, tablas, scripts, layouts, integraciones, graders y enlaces estáticos de formularios WinForms del GAC) con análisis de impacto acotado y `traversal_degree`. |
+| **Knowledge Graph (`1.2.0`)** | `innova_graph_status`, `innova_graph_search`, `innova_graph_neighbors`, `innova_graph_impact` | Índice estructural local en SQLite + FTS5 (menús, reportes, campos de reportes en `kg_report_fields`, tablas, scripts, layouts, integraciones, graders y enlaces estáticos de formularios WinForms del GAC) con análisis de impacto acotado y `traversal_degree`. |
 | **Memoria de incidentes (S9)** | `incident_memory_search`, `incident_memory_record` | Registro local SQLite append-only de precedentes confirmados por humanos mediante códigos estructurados y referencias `kg:<node_id>`. |
 
 ## Variables de entorno y controles de activación
@@ -56,7 +56,7 @@ Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.ex
 | `INNOVA_SYSTEM_LOGS=1`, `INNOVA_INTEGRATION_LOGS=1`, `INNOVA_ALARM_LOGS=1` | Habilita `innova_log_errors`, `integration_errors` y `device_alarm_errors`. |
 | `INNOVA_SAP_PACKING=1`, `INNOVA_SCALE_LOGS=1`, `INNOVA_DEVICES=1`, `INNOVA_DEVICE_ADDRESSES=1` | Habilita diagnóstico SAP Packing, logs de balanzas, inventario/estado de dispositivos y exposición validada de IPv4. |
 
-## Construcción offline del Knowledge Graph (`1.1.0`)
+## Construcción offline del Knowledge Graph (`1.2.0`)
 
 ```powershell
 $env:INNOVA_GRAPH_BUILD = "1"
@@ -68,7 +68,7 @@ $env:INNOVA_GRAPH_BUILD = "1"
 
 - Genera un archivo `.sqlite` inmutable (`journal_mode=DELETE`) y actualiza `current.json` de forma atómica tras validar `PRAGMA quick_check`.
 - El parámetro `--winforms-gac-version` extrae metadatos PE/CLI e IL en Python puro desde las rutas confiables del GAC de Windows sin cargar el CLR ni ejecutar binarios de Innova.
-- Mantiene compatibilidad de lectura con snapshots `1.0.0` y `1.1.0`, y suprime antes de publicar tablas sensibles como `dbo.base_employees` y `dbo.base_groupmembers`.
+- Mantiene compatibilidad de lectura con snapshots `1.0.0`, `1.1.0` y `1.2.0`, indexa campos sanitizados de reportes (`sql_select`, `pivot_grid`, `layout_field`, `report_filter`) y suprime antes de publicar tablas sensibles como `dbo.base_employees` y `dbo.base_groupmembers`.
 
 ## Límites de seguridad y privacidad
 

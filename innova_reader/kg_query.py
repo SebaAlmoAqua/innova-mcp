@@ -18,6 +18,7 @@ from .kg_model import (
     KnowledgeGraphValidationError,
     NODE_KINDS,
     NODE_TIERS,
+    ReportField,
     normalize_search_text,
     to_incident_evidence_ref,
 )
@@ -26,7 +27,14 @@ DEFAULT_SEARCH_PAGE_SIZE = 25
 MAX_SEARCH_PAGE_SIZE = 100
 MAX_QUERY_LENGTH = 128
 MAX_QUERY_TOKENS = 12
+MAX_MATCHED_FIELDS = 10
 TIER_RANK = {"core": 0, "layout": 1, "column": 2}
+_FIELD_SOURCE_RANK = {
+    "sql_select": 0,
+    "pivot_grid": 1,
+    "layout_field": 2,
+    "report_filter": 3,
+}
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SUBSYSTEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -268,13 +276,55 @@ def _filtered_nodes(
     return filtered
 
 
+def format_matched_fields(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = MAX_MATCHED_FIELDS,
+) -> list[dict[str, Any]]:
+    """Deduplicate, sort and bound matched report field summaries per hit."""
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in entries:
+        name = entry.get("name") or entry.get("field_name")
+        source = entry.get("source")
+        caption = entry.get("caption")
+        if not isinstance(name, str) or not name or not isinstance(source, str):
+            continue
+        key = (name.casefold(), source)
+        record: dict[str, Any] = {"name": name, "source": source}
+        if isinstance(caption, str) and caption and caption != name:
+            record["caption"] = caption
+        existing = deduped.get(key)
+        if existing is None or (
+            "caption" not in existing and "caption" in record
+        ):
+            deduped[key] = record
+    ordered = sorted(
+        deduped.values(),
+        key=lambda item: (
+            _FIELD_SOURCE_RANK.get(item["source"], 99),
+            item["name"].casefold(),
+            item["name"],
+        ),
+    )
+    return ordered[:limit]
+
+
 def _paginate(
     matches: list[GraphNode],
     request: GraphSearchRequest,
+    *,
+    matched_fields_by_node: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     start = (request.page - 1) * request.page_size
     visible = matches[start : start + request.page_size]
-    items = [node_to_summary(node) for node in visible]
+    items: list[dict[str, Any]] = []
+    for node in visible:
+        summary = node_to_summary(node)
+        if matched_fields_by_node:
+            fields = matched_fields_by_node.get(node.node_id)
+            if fields:
+                summary["matched_fields"] = format_matched_fields(fields)
+        items.append(summary)
     return {
         "status": "ok" if items else "no_matching_evidence",
         "items": items,
@@ -287,9 +337,12 @@ def _paginate(
 
 
 def search_graph_nodes(
-    nodes: Sequence[GraphNode], request: GraphSearchRequest
+    nodes: Sequence[GraphNode],
+    request: GraphSearchRequest,
+    *,
+    report_fields: Sequence[ReportField] = (),
 ) -> dict[str, Any]:
-    """Search in-memory graph nodes deterministically."""
+    """Search in-memory graph nodes and optional report fields deterministically."""
     if not isinstance(request, GraphSearchRequest):
         raise KnowledgeGraphValidationError(
             "request must be a GraphSearchRequest"
@@ -307,9 +360,15 @@ def search_graph_nodes(
         )
         return _paginate(ranked, request)
 
+    fields_by_form: dict[str, list[ReportField]] = {}
+    for rf in report_fields:
+        if isinstance(rf, ReportField):
+            fields_by_form.setdefault(rf.form_node_id, []).append(rf)
+
     q_lower = request.query.lower()
     tokens = tokenize_search_query(request.query)
     scored: list[tuple[tuple[Any, ...], GraphNode]] = []
+    matched_fields_by_node: dict[str, list[dict[str, Any]]] = {}
     for node in filtered:
         exact = node.node_id.lower() == q_lower or (
             node.code is not None
@@ -319,8 +378,22 @@ def search_graph_nodes(
         token_match = bool(tokens) and all(
             token in search_text for token in tokens
         )
-        if not exact and not token_match:
+        field_matches: list[dict[str, Any]] = []
+        if tokens and node.node_id in fields_by_form:
+            for rf in fields_by_form[node.node_id]:
+                rf_tokens = set(rf.search_tokens.split())
+                if all(token in rf_tokens for token in tokens):
+                    entry: dict[str, Any] = {
+                        "name": rf.field_name,
+                        "source": rf.source,
+                    }
+                    if rf.caption is not None:
+                        entry["caption"] = rf.caption
+                    field_matches.append(entry)
+        if not exact and not token_match and not field_matches:
             continue
+        if field_matches:
+            matched_fields_by_node[node.node_id] = field_matches
         key = (
             0 if exact else 1,
             TIER_RANK[node.tier],
@@ -331,4 +404,6 @@ def search_graph_nodes(
         scored.append((key, node))
     scored.sort(key=lambda item: item[0])
     ranked = [node for _, node in scored]
-    return _paginate(ranked, request)
+    return _paginate(
+        ranked, request, matched_fields_by_node=matched_fields_by_node
+    )
