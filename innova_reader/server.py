@@ -47,11 +47,13 @@ from . import (
     observability,
     plant_lookups,
     pivot_diagnostics,
+    playbook,
     product_360 as product_360_domain,
     report_engine,
     report_runner,
     sap_packing,
     scale_correlation,
+    shifts,
     sql_catalog,
 )
 from .adapter import (
@@ -196,6 +198,23 @@ INSTRUCTIONS = (
     "decided_by=human for confirmed or rejected decisions. Both tools warn "
     "that prior incident memory is historical precedent only, never proof of "
     "current root cause. "
+    "playbook_search reads local append-only SQLite operational routing hints "
+    "from INNOVA_PLAYBOOK_DB (latest human-confirmed revisions, with snapshot "
+    "staleness when INNOVA_GRAPH_DB is readable) and never creates the file; "
+    "outside --demo unset, invalid or missing sources return "
+    "source_unavailable with demo=false without demo fallback. playbook_record "
+    "requires both INNOVA_PLAYBOOK_DB and truthy INNOVA_PLAYBOOK_WRITE, "
+    "refuses writes in --demo, and requires decided_by=human for confirmed or "
+    "rejected decisions. Routes are local routing hints only and never prove "
+    "live Innova state or authorize SQL execution. "
+    "shift_schedule reads bounded historical shift and day-profile "
+    "configuration metadata from dbo.proc_shifts, dbo.proc_dayprofiles, "
+    "dbo.proc_dayprofilel and dbo.proc_sections; historical reads require "
+    "INNOVA_SHIFTS opt-in and otherwise return source_unavailable with "
+    "demo=false without demo fallback. In --demo it returns synthetic "
+    "schedules marked demo=true. Output derives contiguous 24-hour shift "
+    "windows and weekday section profiles and must be verified in live Innova "
+    "before operational decisions. "
     "innova_graph_status reads read-only status of the local derived Innova "
     "Knowledge Graph snapshot from INNOVA_GRAPH_DB (local absolute SQLite file "
     "or current.json pointer manifest); it is strictly read-only and never "
@@ -431,6 +450,33 @@ class _Unconfigured:
         self, request: observability.DeviceAlarmErrorsRequest
     ) -> dict[str, Any]:
         raise CatalogUnavailable(self._detail)
+
+    def shift_schedule(self) -> dict[str, Any]:
+        raise CatalogUnavailable(self._detail)
+
+
+def _current_kg_snapshot_id() -> int | None:
+    """Return the current local graph snapshot id, or None when unreadable."""
+    try:
+        path = kg_model.resolve_graph_path()
+    except Exception:
+        return None
+    if path is None:
+        return None
+    try:
+        status = kg_sqlite.read_graph_status(path)
+    except Exception:
+        return None
+    if not isinstance(status, Mapping):
+        return None
+    snapshot_id = status.get("snapshot_id")
+    if (
+        isinstance(snapshot_id, bool)
+        or not isinstance(snapshot_id, int)
+        or snapshot_id < 1
+    ):
+        return None
+    return snapshot_id
 
 
 def build_server(source: Source) -> MCPServer:
@@ -1846,6 +1892,230 @@ def build_server(source: Source) -> MCPServer:
             "revision": incident_memory.revision_to_dict(revision),
             "warning": warning,
         }
+
+    @server.tool(
+        description=(
+            "Search local append-only SQLite operational routing playbook for "
+            "latest human-confirmed routes by optional normalized term, "
+            "context or route_kind; limit is 1-50, default 20. Read-only and "
+            "never creates the database file. Outside --demo requires "
+            "INNOVA_PLAYBOOK_DB and returns source_unavailable without demo "
+            "fallback when unset, invalid, missing or lacking the schema "
+            "table. When a readable INNOVA_GRAPH_DB snapshot exists, routes "
+            "are compared against its snapshot_id for staleness. In --demo "
+            "returns deterministic synthetic confirmed routes marked "
+            "demo=true without touching INNOVA_PLAYBOOK_DB. Routes are local "
+            "operational routing hints only and never prove live Innova state "
+            "or authorize SQL execution."
+        )
+    )
+    def playbook_search(
+        term: str | None = None,
+        context: str | None = None,
+        route_kind: str | None = None,
+        limit: _ToolInt = playbook.DEFAULT_SEARCH_LIMIT,
+    ) -> dict:
+        try:
+            validated = playbook.validate_search_request(
+                term=term,
+                context=context,
+                route_kind=route_kind,
+                limit=limit,
+            )
+        except playbook.PlaybookValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = playbook.PLAYBOOK_WARNING
+        demo = bool(getattr(source, "is_demo", False))
+
+        if demo:
+            try:
+                return playbook.search_demo_playbook_routes(**validated)
+            except playbook.PlaybookValidationError as exc:
+                return {"error": "invalid_request", "detail": str(exc)}
+
+        def unavailable(status: str) -> dict:
+            return {
+                "status": status,
+                "demo": False,
+                "items": [],
+                "total": 0,
+                "truncated": False,
+                "warning": warning,
+            }
+
+        try:
+            db_path = playbook.configured_playbook_db_path()
+        except playbook.PlaybookValidationError:
+            db_path = None
+        if db_path is None:
+            return unavailable("source_unavailable")
+        try:
+            result = playbook.search_playbook_routes(
+                db_path,
+                **validated,
+                current_snapshot_id=_current_kg_snapshot_id(),
+            )
+        except playbook.PlaybookValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+        except Exception:
+            return unavailable("source_error")
+        if result is None:
+            return unavailable("source_unavailable")
+        payload = dict(result)
+        payload["demo"] = False
+        return payload
+
+    @server.tool(
+        description=(
+            "Append one pending route revision or human-confirmed/rejected "
+            "decision to local append-only SQLite operational routing "
+            "playbook. Requires BOTH INNOVA_PLAYBOOK_DB and truthy "
+            "INNOVA_PLAYBOOK_WRITE; always refuses writes in --demo with "
+            "source_unavailable and demo=true and never touches disk. "
+            "confirmed/rejected require decided_by=human. Routes are local "
+            "operational routing hints only and never prove live Innova state "
+            "or authorize SQL execution."
+        )
+    )
+    def playbook_record(
+        route_key: str,
+        term_code: str,
+        context_code: str,
+        route_kind: str,
+        target_ref: str,
+        evidence_ref: str,
+        status: str = "pending",
+        target_field: str | None = None,
+        verified_sql_sha256: str | None = None,
+        verified_snapshot_id: _ToolInt | None = None,
+        decided_by: str | None = None,
+    ) -> dict:
+        try:
+            validated = playbook.validate_record_request(
+                route_key=route_key,
+                term_code=term_code,
+                context_code=context_code,
+                route_kind=route_kind,
+                target_ref=target_ref,
+                evidence_ref=evidence_ref,
+                status=status,
+                target_field=target_field,
+                verified_sql_sha256=verified_sql_sha256,
+                verified_snapshot_id=verified_snapshot_id,
+                decided_by=decided_by,
+            )
+        except playbook.PlaybookValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+
+        warning = playbook.PLAYBOOK_WARNING
+        demo = bool(getattr(source, "is_demo", False))
+
+        def unavailable(*, demo_value: bool) -> dict:
+            return {
+                "status": "source_unavailable",
+                "demo": demo_value,
+                "revision": None,
+                "warning": warning,
+            }
+
+        if demo:
+            return unavailable(demo_value=True)
+
+        try:
+            db_path = playbook.configured_playbook_db_path()
+        except playbook.PlaybookValidationError:
+            db_path = None
+        if db_path is None or not playbook.playbook_write_allowed():
+            return unavailable(demo_value=False)
+
+        try:
+            result = playbook.record_playbook_route(
+                db_path, **validated, write_allowed=True
+            )
+        except playbook.PlaybookValidationError as exc:
+            return {"error": "invalid_request", "detail": str(exc)}
+        except Exception:
+            return {
+                "status": "source_error",
+                "demo": False,
+                "revision": None,
+                "warning": warning,
+            }
+        payload = dict(result)
+        payload["demo"] = False
+        return payload
+
+    @server.tool(
+        description=(
+            "Read bounded historical shift and day-profile configuration "
+            "metadata from dbo.proc_shifts, dbo.proc_dayprofiles, "
+            "dbo.proc_dayprofilel and dbo.proc_sections with optional section "
+            "or dayprofile filter and include_inactive (default false). "
+            "Historical reads require INNOVA_SHIFTS opt-in; otherwise returns "
+            "source_unavailable with demo=false and never falls back to demo. "
+            "In --demo returns synthetic schedules marked demo=true. Output "
+            "derives contiguous 24-hour shift windows and weekday section "
+            "profiles; schedules are historical configuration metadata and "
+            "must be verified in live Innova before operational decisions."
+        )
+    )
+    def shift_schedule(
+        section: str | None = None,
+        dayprofile: str | None = None,
+        include_inactive: _ToolBool = False,
+    ) -> dict:
+        try:
+            request = shifts.parse_shift_schedule_request(
+                section=section,
+                dayprofile=dayprofile,
+                include_inactive=include_inactive,
+            )
+        except shifts.ShiftScheduleValidationError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+
+        demo = bool(getattr(source, "is_demo", False))
+
+        def failure(status: str, demo_value: bool) -> dict:
+            return {
+                "status": status,
+                "demo": demo_value,
+                "shifts": [],
+                "day_profiles": [],
+                "sections": [],
+                "truncated": False,
+                "warning": shifts.SHIFTS_WARNING,
+            }
+
+        if demo:
+            try:
+                raw = source.shift_schedule()
+                return shifts.build_shift_schedule_payload(
+                    raw, request=request, demo=True
+                )
+            except Exception:
+                return failure("source_error", True)
+
+        if not shifts.shifts_read_allowed():
+            return failure("source_unavailable", False)
+        reader = getattr(source, "shift_schedule", None)
+        if not callable(reader):
+            return failure("source_unavailable", False)
+        try:
+            raw = reader()
+            if not isinstance(raw, Mapping):
+                return failure("source_error", False)
+            return shifts.build_shift_schedule_payload(
+                raw, request=request, demo=False
+            )
+        except TimeoutError:
+            return failure("source_timeout", False)
+        except CatalogUnavailable:
+            return failure("source_unavailable", False)
+        except shifts.ShiftScheduleValidationError:
+            return failure("source_error", False)
+        except Exception:
+            return failure("source_error", False)
 
     @server.tool(
         description=(
