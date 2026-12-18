@@ -237,7 +237,10 @@ def write_direct(path: Path, snapshot, nodes, edges) -> Path:
 
 
 def test_schema_versions_one_dot_zero_and_one_dot_one_roundtrip():
-    assert kg_model.READABLE_SCHEMA_VERSIONS == frozenset({"1.0.0", "1.1.0"})
+    assert kg_model.READABLE_SCHEMA_VERSIONS == frozenset(
+        {"1.0.0", "1.1.0", "1.2.0"}
+    )
+    assert kg_model.REPORT_FIELDS_SCHEMA_VERSION == "1.2.0"
     assert kg_model.ENRICHED_SCHEMA_VERSION == "1.1.0"
     assert kg_model.SCHEMA_VERSION == "1.0.0"
 

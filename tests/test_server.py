@@ -1652,6 +1652,66 @@ def test_report_analyze_tool_returns_filters_tables_and_findings():
     assert sql not in json.dumps(payload)
 
 
+def test_report_analyze_and_cosecha_definition_expose_discovery_columns_without_sql(
+    monkeypatch,
+):
+    from dataclasses import replace
+    from innova_reader import report_engine, report_runner
+
+    approve_synthetic(monkeypatch)
+    monkeypatch.delenv(cosecha.SQL_DISCLOSURE_ENV, raising=False)
+    source = CosechaSource()
+
+    # Drifted guiitem 285 must NOT advertise approved_output_columns.
+    drifted_285 = counting_call(source, "report_analyze", {"guiitem": 285})
+    assert drifted_285["optimization_status"] == "drift_detected"
+    assert drifted_285["output_columns"] == ["lot", "Fecha"]
+    assert "approved_output_columns" not in drifted_285
+    assert drifted_285["sql_included"] is False
+
+    # Verified guiitem 285 exposes approved_output_columns without revealing SQL.
+    verified_variant = replace(
+        report_engine.DEFAULT_APPROVED_VARIANTS[285],
+        approved_source_sha256=SYNTHETIC_SHA,
+    )
+    verified_spec = replace(
+        report_runner.APPROVED_EXECUTION_SPECS[285],
+        approved_source_sha256=SYNTHETIC_SHA,
+    )
+    monkeypatch.setitem(
+        report_engine.DEFAULT_APPROVED_VARIANTS, 285, verified_variant
+    )
+    monkeypatch.setitem(
+        report_runner.APPROVED_EXECUTION_SPECS, 285, verified_spec
+    )
+
+    analyzed_285 = counting_call(source, "report_analyze", {"guiitem": 285})
+    assert analyzed_285["optimization_status"] == "verified_available"
+    assert analyzed_285["output_columns"] == ["lot", "Fecha"]
+    assert analyzed_285["output_columns_has_wildcard"] is False
+    assert analyzed_285["output_columns_truncated"] is False
+    assert analyzed_285["approved_output_columns"] == list(
+        verified_spec.approved_output_columns
+    )
+    assert analyzed_285["sql_included"] is False
+    assert "sql" not in analyzed_285
+    assert SYNTHETIC_SQL not in json.dumps(analyzed_285)
+    assert "WHERE x < 2" not in json.dumps(analyzed_285)
+
+    cosecha_meta = counting_call(source, "cosecha_definition", {})
+    assert cosecha_meta["approved_output_columns"] == list(
+        verified_spec.approved_output_columns
+    )
+    assert cosecha_meta["sql_included"] is False
+    assert "sql" not in cosecha_meta
+    assert SYNTHETIC_SQL not in json.dumps(cosecha_meta)
+
+    unapproved_report = call("report_analyze", {"guiitem": 9010})
+    assert "output_columns" in unapproved_report
+    assert "approved_output_columns" not in unapproved_report
+    assert unapproved_report["sql_included"] is False
+
+
 class CrossSource(CosechaSource):
     """Cosecha source with bounded lot and order helpers."""
 
@@ -4047,7 +4107,9 @@ def test_innova_graph_status_demo_is_deterministic_and_ignores_env(
         assert first["status"] == "ok"
         assert first["demo"] is True
         assert first["snapshot_id"] == 1
-        assert first["schema_version"] == kg_model.ENRICHED_SCHEMA_VERSION
+        assert first["schema_version"] == kg_model.REPORT_FIELDS_SCHEMA_VERSION
+        assert first["report_field_count"] == snapshot.report_field_count
+        assert first["report_field_count"] > 0
         assert first["node_count"] == snapshot.node_count
         assert first["edge_count"] == snapshot.edge_count
         assert first["counts_by_kind"] == snapshot.counts_by_kind
@@ -4167,6 +4229,7 @@ def test_innova_graph_status_reads_direct_sqlite_and_manifest(
         "source_hash": snapshot.source_hash,
         "node_count": 4,
         "edge_count": 3,
+        "report_field_count": 0,
         "counts_by_kind": snapshot.counts_by_kind,
         "counts_by_subsystem": snapshot.counts_by_subsystem,
         "pillars": ["cosecha"],

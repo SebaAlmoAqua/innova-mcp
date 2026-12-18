@@ -530,3 +530,16 @@ def test_prepare_verified_query_accepts_leading_comment_before_select(monkeypatc
 def test_prepare_verified_query_rejects_only_commented_placeholder(monkeypatch):
     sql = "SELECT 1 AS one --1=1{0}\n"
     prepare_expect_error(monkeypatch, sql, "malformed_definition")
+
+
+def test_definition_metadata_exposes_approved_output_columns_without_sql(approved):
+    definition = cosecha.parse_verified_definition(synthetic_payload())
+    metadata = cosecha.definition_metadata(definition)
+
+    assert "approved_output_columns" in metadata
+    assert "PiezasPlanta" in metadata["approved_output_columns"]
+    assert "KilosRW" in metadata["approved_output_columns"]
+    assert "%DifPiezas" in metadata["approved_output_columns"]
+    assert metadata["sql_included"] is False
+    assert "sql" not in metadata
+    assert SYNTHETIC_SQL not in json.dumps(metadata)

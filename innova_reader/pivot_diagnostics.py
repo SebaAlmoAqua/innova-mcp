@@ -425,6 +425,58 @@ def _extract_sql_raw(documents: Sequence[ET.Element]) -> str | None:
     return None
 
 
+def extract_report_xml_fields(xmldata: object) -> dict[str, Any]:
+    """Extract SQL statements and PivotGrid/layout/filter field names safely.
+
+    Uses hardened XML parsing that rejects DTD/ENTITY declarations and bounded
+    nesting/element limits. Never returns raw scripts or raw XML payloads;
+    returns empty collections on invalid XML so offline indexing stays resilient.
+    """
+    empty: dict[str, Any] = {
+        "sql_statements": [],
+        "pivot_columns": [],
+        "layout_fields": [],
+        "filters": [],
+    }
+    if not isinstance(xmldata, str) or not xmldata.strip():
+        return empty
+    try:
+        documents = _parse_xml_documents(xmldata)
+    except _InvalidXml:
+        return empty
+    if not documents:
+        return empty
+
+    sql_statements: list[str] = []
+    seen_sql: set[str] = set()
+    for element in _iter_named(documents, "Sql"):
+        raw = "".join(element.itertext())
+        if raw.strip() and raw not in seen_sql:
+            seen_sql.add(raw)
+            sql_statements.append(raw)
+
+    pivot_columns: list[str] = []
+    seen_pivot: set[str] = set()
+    for setup in _iter_named(documents, "PivotGridFieldSetup"):
+        col = _scope_text(setup, "PivotGridColumnName")
+        if col and col.casefold() not in seen_pivot:
+            seen_pivot.add(col.casefold())
+            pivot_columns.append(col)
+
+    layout_fields = [
+        (item["field_name"], item["caption"])
+        for item in _extract_layout_fields(documents)
+        if isinstance(item.get("field_name"), str) and item["field_name"]
+    ]
+    filters = _extract_filters(documents)
+    return {
+        "sql_statements": sql_statements,
+        "pivot_columns": pivot_columns,
+        "layout_fields": layout_fields,
+        "filters": filters,
+    }
+
+
 def _extract_filters(documents: Sequence[ET.Element]) -> list[dict[str, str]]:
     filters: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -916,7 +968,7 @@ def inspect_pivot_report(
     tables = _extract_tables(raw_sql)
     sql_length = len(raw_sql) if raw_sql is not None else 0
     sql_sha256 = (
-        hashlib.sha256(raw_sql.encode("utf-8")).hexdigest()
+        report_engine.sql_sha256(raw_sql)
         if raw_sql is not None
         else None
     )

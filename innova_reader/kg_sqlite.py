@@ -27,6 +27,8 @@ from .kg_model import (
     KnowledgeGraphValidationError,
     NON_TRAVERSABLE_HUB_REL_TYPES,
     READABLE_SCHEMA_VERSIONS,
+    REPORT_FIELDS_SCHEMA_VERSION,
+    ReportField,
     SCHEMA_VERSION,
     canonical_json,
 )
@@ -102,6 +104,28 @@ _FTS_SQL = (
     "CREATE VIRTUAL TABLE kg_nodes_fts USING fts5("
     "node_id, code, name, kind, subsystem, search_text, "
     "content='kg_nodes', content_rowid='node_pk', "
+    "tokenize='unicode61 remove_diacritics 2')"
+)
+
+_REPORT_FIELDS_SCHEMA_SQL = """
+CREATE TABLE kg_report_fields (
+    field_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+    form_node_id TEXT NOT NULL REFERENCES kg_nodes(node_id),
+    field_name TEXT NOT NULL,
+    caption TEXT,
+    source TEXT NOT NULL CHECK (
+        source IN ('sql_select', 'pivot_grid', 'layout_field', 'report_filter')
+    ),
+    search_tokens TEXT NOT NULL,
+    UNIQUE(form_node_id, field_name, source)
+);
+CREATE INDEX idx_kg_report_fields_form ON kg_report_fields(form_node_id);
+"""
+
+_REPORT_FIELDS_FTS_SQL = (
+    "CREATE VIRTUAL TABLE kg_report_fields_fts USING fts5("
+    "form_node_id, field_name, caption, source, search_tokens, "
+    "content='kg_report_fields', content_rowid='field_pk', "
     "tokenize='unicode61 remove_diacritics 2')"
 )
 
@@ -224,12 +248,24 @@ def write_snapshot(
     snapshot: GraphSnapshot,
     nodes: Sequence[GraphNode],
     edges: Sequence[GraphEdge],
+    *,
+    report_fields: Sequence[ReportField] | None = None,
 ) -> Path:
     target = _validate_local_path(target_path)
     if not isinstance(snapshot, GraphSnapshot):
         raise KnowledgeGraphValidationError("snapshot must be a GraphSnapshot")
     node_tuple = tuple(nodes)
     edge_tuple = tuple(edges)
+    report_field_tuple = (
+        tuple(snapshot.report_fields)
+        if report_fields is None
+        else tuple(report_fields)
+    )
+    for rf in report_field_tuple:
+        if not isinstance(rf, ReportField):
+            raise KnowledgeGraphValidationError(
+                "report_fields must contain ReportField instances"
+            )
     if (
         len(node_tuple) != snapshot.node_count
         or len(edge_tuple) != snapshot.edge_count
@@ -244,6 +280,11 @@ def write_snapshot(
     parent = target.parent
     if not parent.is_dir():
         raise KnowledgeGraphValidationError("graph directory does not exist")
+
+    include_report_fields_table = bool(
+        snapshot.schema_version == REPORT_FIELDS_SCHEMA_VERSION
+        or report_field_tuple
+    )
 
     descriptor, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=str(parent)
@@ -260,6 +301,10 @@ def write_snapshot(
         fts_enabled = fts5_supported()
         if fts_enabled:
             connection.execute(_FTS_SQL)
+        if include_report_fields_table:
+            connection.executescript(_REPORT_FIELDS_SCHEMA_SQL)
+            if fts_enabled:
+                connection.execute(_REPORT_FIELDS_FTS_SQL)
         pillars = list(snapshot.pillars)
         counts_by_kind = dict(snapshot.counts_by_kind or {})
         counts_by_subsystem = dict(snapshot.counts_by_subsystem or {})
@@ -324,10 +369,31 @@ def write_snapshot(
                     for edge in edge_tuple
                 ],
             )
+            if include_report_fields_table and report_field_tuple:
+                connection.executemany(
+                    "INSERT INTO kg_report_fields ("
+                    "form_node_id, field_name, caption, source, search_tokens"
+                    ") VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (
+                            rf.form_node_id,
+                            rf.field_name,
+                            rf.caption,
+                            rf.source,
+                            rf.search_tokens,
+                        )
+                        for rf in report_field_tuple
+                    ],
+                )
             if fts_enabled:
                 connection.execute(
                     "INSERT INTO kg_nodes_fts(kg_nodes_fts) VALUES('rebuild')"
                 )
+                if include_report_fields_table:
+                    connection.execute(
+                        "INSERT INTO kg_report_fields_fts("
+                        "kg_report_fields_fts) VALUES('rebuild')"
+                    )
         quick_check = connection.execute("PRAGMA quick_check").fetchone()
         if quick_check is None or quick_check[0] != "ok":
             raise KnowledgeGraphError("graph database integrity check failed")
@@ -498,6 +564,11 @@ def _read_status_from_connection(
                 or value < 0
             ):
                 raise KnowledgeGraphError("graph snapshot metadata is invalid")
+    report_field_count = 0
+    if "kg_report_fields" in tables:
+        report_field_count = connection.execute(
+            "SELECT COUNT(*) FROM kg_report_fields"
+        ).fetchone()[0]
     return {
         "snapshot_id": 1,
         "schema_version": row["schema_version"],
@@ -507,6 +578,7 @@ def _read_status_from_connection(
         "demo": bool(row["demo"]),
         "node_count": actual_node_count,
         "edge_count": actual_edge_count,
+        "report_field_count": report_field_count,
         "counts_by_kind": counts_by_kind,
         "counts_by_subsystem": counts_by_subsystem,
         "pillars": pillars,
@@ -669,6 +741,74 @@ def _search_from_connection(
                         record["_bm25_rank"] = 0.0
                         records[record["node_pk"]] = record
 
+            table_names = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "kg_report_fields" in table_names:
+                if "kg_report_fields_fts" in table_names and status["fts5_available"]:
+                    fts5_used = True
+                    rf_clauses = ["kg_report_fields_fts MATCH ?"] + filter_clauses
+                    rf_params: list[Any] = [expression, *filter_params]
+                    rf_rows = connection.execute(
+                        f"SELECT {_NODE_COLUMNS}, "
+                        "rf.field_name AS rf_field_name, "
+                        "rf.caption AS rf_caption, "
+                        "rf.source AS rf_source, "
+                        "bm25(kg_report_fields_fts) AS rf_bm25_rank "
+                        "FROM kg_report_fields_fts "
+                        "JOIN kg_report_fields AS rf ON rf.field_pk = kg_report_fields_fts.rowid "
+                        "JOIN kg_nodes AS n ON n.node_id = rf.form_node_id "
+                        f"WHERE {' AND '.join(rf_clauses)}",
+                        rf_params,
+                    ).fetchall()
+                else:
+                    rf_like_clauses = [
+                        "(' ' || rf.search_tokens || ' ') LIKE ? ESCAPE '\\'"
+                        for _ in tokens
+                    ]
+                    rf_like_params = [
+                        f"% {kg_query.escape_like_token(token)} %"
+                        for token in tokens
+                    ]
+                    rf_clauses = rf_like_clauses + filter_clauses
+                    rf_params = rf_like_params + filter_params
+                    rf_rows = connection.execute(
+                        f"SELECT {_NODE_COLUMNS}, "
+                        "rf.field_name AS rf_field_name, "
+                        "rf.caption AS rf_caption, "
+                        "rf.source AS rf_source, "
+                        "0.0 AS rf_bm25_rank "
+                        "FROM kg_report_fields AS rf "
+                        "JOIN kg_nodes AS n ON n.node_id = rf.form_node_id "
+                        f"WHERE {' AND '.join(rf_clauses)}",
+                        rf_params,
+                    ).fetchall()
+                for row in rf_rows:
+                    record = dict(row)
+                    field_entry: dict[str, Any] = {
+                        "name": record.pop("rf_field_name"),
+                        "source": record.pop("rf_source"),
+                    }
+                    rf_caption = record.pop("rf_caption", None)
+                    if rf_caption is not None:
+                        field_entry["caption"] = rf_caption
+                    rf_rank = record.pop("rf_bm25_rank", 0.0)
+                    if rf_rank is None:
+                        rf_rank = 0.0
+                    existing = records.get(record["node_pk"])
+                    if existing is not None:
+                        existing.setdefault("_matched_fields", []).append(field_entry)
+                        if rf_rank < existing["_bm25_rank"]:
+                            existing["_bm25_rank"] = rf_rank
+                    else:
+                        record["_exact"] = False
+                        record["_bm25_rank"] = rf_rank
+                        record["_matched_fields"] = [field_entry]
+                        records[record["node_pk"]] = record
+
         ranked_records = sorted(
             records.values(),
             key=lambda row: (
@@ -684,7 +824,13 @@ def _search_from_connection(
 
     start = (request.page - 1) * request.page_size
     visible = ranked_rows[start : start + request.page_size]
-    items = [kg_query.row_to_summary(row) for row in visible]
+    items: list[dict[str, Any]] = []
+    for row in visible:
+        summary = kg_query.row_to_summary(row)
+        matched = row.get("_matched_fields")
+        if matched:
+            summary["matched_fields"] = kg_query.format_matched_fields(matched)
+        items.append(summary)
     return {
         "status": "ok" if items else "no_matching_evidence",
         "snapshot_id": status["snapshot_id"],

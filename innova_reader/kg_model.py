@@ -21,7 +21,13 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
 ENRICHED_SCHEMA_VERSION = "1.1.0"
-READABLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, ENRICHED_SCHEMA_VERSION})
+REPORT_FIELDS_SCHEMA_VERSION = "1.2.0"
+READABLE_SCHEMA_VERSIONS = frozenset(
+    {SCHEMA_VERSION, ENRICHED_SCHEMA_VERSION, REPORT_FIELDS_SCHEMA_VERSION}
+)
+REPORT_FIELD_SOURCES = frozenset(
+    {"sql_select", "pivot_grid", "layout_field", "report_filter"}
+)
 BUILDER_VERSION = "0.1.0"
 GRAPH_DB_ENV = "INNOVA_GRAPH_DB"
 GRAPH_WARNING = (
@@ -519,6 +525,48 @@ class GraphEdge:
 
 
 @dataclass(frozen=True)
+class ReportField:
+    """One sanitized report field/column indexed for form discovery."""
+
+    form_node_id: str
+    field_name: str
+    source: str
+    search_tokens: str
+    _: KW_ONLY
+    caption: str | None = None
+
+    def __post_init__(self) -> None:
+        form_node_id = validate_node_id(self.form_node_id)
+        if not form_node_id.startswith("form:"):
+            raise KnowledgeGraphValidationError(
+                "form_node_id must reference a form node"
+            )
+        field_name = validate_safe_text(
+            "field_name", self.field_name, max_length=200
+        )
+        if (
+            not isinstance(self.source, str)
+            or self.source not in REPORT_FIELD_SOURCES
+        ):
+            raise KnowledgeGraphValidationError(
+                "source is not an allowed report field source"
+            )
+        caption = _validate_optional_code(
+            "caption", self.caption, max_length=200, allow_none=True
+        )
+        search_tokens = validate_safe_text(
+            "search_tokens",
+            self.search_tokens,
+            max_length=512,
+            allow_empty=True,
+        )
+        object.__setattr__(self, "form_node_id", form_node_id)
+        object.__setattr__(self, "field_name", field_name)
+        object.__setattr__(self, "caption", caption)
+        object.__setattr__(self, "search_tokens", search_tokens)
+
+
+@dataclass(frozen=True)
 class GraphSnapshot:
     schema_version: str
     builder_version: str
@@ -531,6 +579,8 @@ class GraphSnapshot:
     edge_count: int = 0
     counts_by_kind: Mapping[str, int] | None = None
     counts_by_subsystem: Mapping[str, int] | None = None
+    report_fields: Sequence[ReportField] = field(default=(), repr=False)
+    report_field_count: int | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -570,6 +620,28 @@ class GraphSnapshot:
         counts_by_subsystem = _validate_count_map(
             "counts_by_subsystem", self.counts_by_subsystem
         )
+        if isinstance(self.report_fields, (str, bytes)) or not isinstance(
+            self.report_fields, Sequence
+        ):
+            raise KnowledgeGraphValidationError(
+                "report_fields must be a sequence of ReportField instances"
+            )
+        report_fields = tuple(self.report_fields)
+        for rf in report_fields:
+            if not isinstance(rf, ReportField):
+                raise KnowledgeGraphValidationError(
+                    "report_fields must contain ReportField instances"
+                )
+        if self.report_field_count is None:
+            report_field_count = len(report_fields)
+        else:
+            report_field_count = _require_non_negative_int(
+                "report_field_count", self.report_field_count
+            )
+            if report_fields and report_field_count != len(report_fields):
+                raise KnowledgeGraphValidationError(
+                    "report_field_count does not match report_fields length"
+                )
         object.__setattr__(self, "built_at", built_at)
         object.__setattr__(self, "demo", demo)
         object.__setattr__(self, "pillars", pillars)
@@ -577,6 +649,8 @@ class GraphSnapshot:
         object.__setattr__(self, "edge_count", edge_count)
         object.__setattr__(self, "counts_by_kind", counts_by_kind)
         object.__setattr__(self, "counts_by_subsystem", counts_by_subsystem)
+        object.__setattr__(self, "report_fields", report_fields)
+        object.__setattr__(self, "report_field_count", report_field_count)
 
 
 def compute_source_hash(snapshot_inputs: Mapping[str, Any]) -> str:
@@ -594,9 +668,11 @@ def build_snapshot_metadata(
     demo: bool = False,
     schema_version: str = SCHEMA_VERSION,
     builder_version: str = BUILDER_VERSION,
+    report_fields: Sequence[ReportField] = (),
 ) -> GraphSnapshot:
     node_tuple = tuple(nodes)
     edge_tuple = tuple(edges)
+    report_field_tuple = tuple(report_fields)
     node_ids: set[str] = set()
     counts_by_kind: dict[str, int] = {}
     counts_by_subsystem: dict[str, int] = {}
@@ -621,6 +697,15 @@ def build_snapshot_metadata(
             raise KnowledgeGraphValidationError(
                 "edge endpoints must exist in the node set"
             )
+    for rf in report_field_tuple:
+        if not isinstance(rf, ReportField):
+            raise KnowledgeGraphValidationError(
+                "report_fields must contain ReportField instances"
+            )
+        if rf.form_node_id not in node_ids:
+            raise KnowledgeGraphValidationError(
+                "report field form_node_id must exist in the node set"
+            )
     return GraphSnapshot(
         schema_version=schema_version,
         builder_version=builder_version,
@@ -632,6 +717,8 @@ def build_snapshot_metadata(
         edge_count=len(edge_tuple),
         counts_by_kind=dict(sorted(counts_by_kind.items())),
         counts_by_subsystem=dict(sorted(counts_by_subsystem.items())),
+        report_fields=report_field_tuple,
+        report_field_count=len(report_field_tuple),
     )
 
 
