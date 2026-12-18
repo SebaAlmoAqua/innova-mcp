@@ -1,6 +1,15 @@
-# Innova Reader MCP (`v1.0.0`)
+# Innova Reader MCP (`v1.1.0`)
 
 Servidor MCP (`stdio`) de **solo lectura** para explorar, diagnosticar y consultar la réplica histórica de Innova (`historico_magallanes`) sin abrir el cliente de escritorio ni exponer SQL arbitrario.
+
+## Novedades v1.1.0
+
+- **Knowledge Graph esquema `1.2.0`:** nuevos `kg_report_fields` y su índice `kg_report_fields_fts` sobre columnas de salida/select sanitizadas, campos PivotGrid, campos de layout (`layout_field`) y filtros de reporte. La tokenización FTS5 reconoce cortes CamelCase (por ejemplo, `piezas planta` encuentra `PiezasPlanta`). Lectura retrocompatible con snapshots `1.0.0` y `1.1.0`.
+- **Columnas de descubrimiento:** `report_analyze` y `cosecha_definition` exponen `output_columns` y `approved_output_columns` sanitizadas solo cuando el digest SHA-256 coincide con las definiciones fijadas; nunca ante deriva y nunca con SQL crudo.
+- **Hash SQL unificado:** `sql_sha256` compartido entre `report_engine`, `cosecha`, `pivot_diagnostics`, `packing` y `kg_build`; el escaneo de palabras clave de escritura respeta identificadores SQL delimitados por corchetes.
+- **Playbook operativo persistente:** `playbook_search` (solo últimas revisiones confirmadas por humanos, con evaluación de obsolescencia frente a `INNOVA_GRAPH_DB`) y `playbook_record` (requiere `INNOVA_PLAYBOOK_DB` y `INNOVA_PLAYBOOK_WRITE`; `confirmed`/`rejected` exigen `decided_by=human`, un agente solo puede registrar `pending`).
+- **Turnos y perfiles diarios:** nueva herramienta `shift_schedule` (requiere `INNOVA_SHIFTS=1`) con lecturas acotadas de `dbo.proc_shifts`, `dbo.proc_dayprofiles`, `dbo.proc_dayprofilel` y `dbo.proc_sections`; deriva ventanas contiguas de 24 h con cruce de medianoche y perfiles de sección por día de la semana.
+- **Conteo de herramientas MCP:** 30 → 33.
 
 ## Arquitectura general
 
