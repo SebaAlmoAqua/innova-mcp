@@ -91,6 +91,54 @@ def demo_call(tool_name, arguments):
     return result
 
 
+def test_version_flag_prints_package_version_without_importing_mcp():
+    import innova_reader
+
+    for args in (("--version",), ("--demo", "--version")):
+        proc = run_cli(*args)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == innova_reader.__version__
+
+    import_proc = run_cli_inprocess_import_check("--version")
+    assert "IMPORTED=\n" in import_proc.stderr, import_proc.stderr
+
+
+def test_describe_exposes_tool_parameter_schemas():
+    from innova_reader.demo import DemoCatalog
+    from innova_reader.server import build_server
+
+    proc = run_cli("--describe")
+    assert proc.returncode == 0, proc.stderr
+    described = json.loads(proc.stdout)
+    tools = {
+        tool.name: tool
+        for tool in asyncio.run(build_server(DemoCatalog()).list_tools())
+    }
+    commands = {command["name"]: command for command in described["commands"]}
+    for name, tool in tools.items():
+        assert commands[name]["properties"] == tool.input_schema["properties"], name
+        assert commands[name]["required"] == tool.input_schema.get("required", []), name
+
+
+def test_call_tool_help_prints_description_and_parameters_without_importing_mcp():
+    proc = run_cli("call", "menu_search", "--help")
+    assert proc.returncode == 0, proc.stderr
+    output = proc.stdout
+    assert "menu_search" in output
+    assert "Search active Innova menu nodes by display name or form class." in output
+    assert "query" in output
+    assert "page" in output
+    assert "page_size" in output
+    assert "required" in output
+    assert "--password" not in output
+    assert "--connection-string" not in output
+
+    import_proc = run_cli_inprocess_import_check(
+        "call", "menu_search", "--help"
+    )
+    assert "IMPORTED=\n" in import_proc.stderr, import_proc.stderr
+
+
 def test_help_describe_and_doctor_do_not_import_mcp_or_server():
     for args in (
         ("--help",),

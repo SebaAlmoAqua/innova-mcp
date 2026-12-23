@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from innova_reader import incident_memory, kg_model, kg_sqlite
+from innova_reader import incident_memory, kg_model, kg_query, kg_sqlite
 from innova_reader.demo import demo_graph_data, demo_graph_status
 from innova_reader.kg_model import (
     ATTRIBUTES_MAX_UTF8_BYTES,
@@ -1009,6 +1009,224 @@ def test_read_graph_status_rejects_directories_corruption_and_bad_manifests(tmp_
     )
     with pytest.raises(KnowledgeGraphError):
         kg_sqlite.read_graph_status(dangling)
+
+
+def test_manifest_tampering_fails_closed_without_leaking_paths(tmp_path):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graph dir #1"
+    directory.mkdir()
+    generation, pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    original_manifest = json.loads(pointer.read_text(encoding="utf-8"))
+    original_bytes = pointer.read_bytes()
+    generation_bytes = generation.read_bytes()
+
+    status = kg_sqlite.read_graph_status(pointer)
+    assert status["schema_version"] == snapshot.schema_version
+    assert status["source_hash"] == snapshot.source_hash
+
+    cases = (
+        ({"source_hash": "0" * 64}, KnowledgeGraphError, False),
+        ({"source_hash": "not-a-hash"}, KnowledgeGraphError, False),
+        ({"schema_version": "9.9.9"}, KnowledgeGraphSchemaError, True),
+        (
+            {"schema_version": ENRICHED_SCHEMA_VERSION},
+            KnowledgeGraphSchemaError,
+            True,
+        ),
+    )
+    for updates, error_type, schema_error in cases:
+        mutated = dict(original_manifest)
+        mutated.update(updates)
+        pointer.write_text(json.dumps(mutated), encoding="utf-8")
+        with pytest.raises(error_type) as excinfo:
+            kg_sqlite.read_graph_status(pointer)
+        assert isinstance(excinfo.value, KnowledgeGraphSchemaError) is schema_error
+        message = str(excinfo.value)
+        assert str(directory) not in message
+        assert generation.name not in message
+        assert "0" * 64 not in message
+        assert "not-a-hash" not in message
+        with pytest.raises(error_type):
+            kg_sqlite.search_graph(
+                pointer, kg_query.parse_search_request(query="form")
+            )
+        assert generation.read_bytes() == generation_bytes
+        assert pointer.read_text(encoding="utf-8") == json.dumps(mutated)
+
+    pointer.write_bytes(original_bytes)
+    assert (
+        kg_sqlite.read_graph_status(pointer)["source_hash"]
+        == snapshot.source_hash
+    )
+
+
+def _snapshot_with_hash(snapshot, nodes, edges, source_hash):
+    return build_snapshot_metadata(
+        nodes,
+        edges,
+        built_at=BUILT_AT,
+        source_hash=source_hash,
+        pillars=snapshot.pillars,
+        demo=False,
+        schema_version=snapshot.schema_version,
+    )
+
+
+def test_publish_generation_prunes_only_stale_generation_files(tmp_path):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    old_generation, pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    keep_files = {
+        "notes.txt": "keep",
+        "unrelated.sqlite": "keep",
+        "innova_graph-1.0.0-zzzzzzzzzzzzzzzz.sqlite": "keep",
+        "innova_graph-custom.sqlite": "keep",
+    }
+    for name, content in keep_files.items():
+        (directory / name).write_text(content, encoding="utf-8")
+    kept_dir = directory / "innova_graph-1.0.0-0123456789abcdef.sqlite"
+    kept_dir.mkdir()
+    (kept_dir / "inner.txt").write_text("keep", encoding="utf-8")
+
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "a" * 64)
+    new_generation, _ = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges
+    )
+    assert new_generation != old_generation
+    assert not old_generation.exists()
+    assert new_generation.is_file()
+    for name, content in keep_files.items():
+        assert (directory / name).read_text(encoding="utf-8") == content
+    assert (kept_dir / "inner.txt").read_text(encoding="utf-8") == "keep"
+    manifest = json.loads(pointer.read_text(encoding="utf-8"))
+    assert manifest["file"] == new_generation.name
+    assert manifest["source_hash"] == new_snapshot.source_hash
+    assert (
+        kg_sqlite.read_graph_status(pointer)["source_hash"]
+        == new_snapshot.source_hash
+    )
+
+
+def test_publish_generation_preserves_direct_graph_path_generation(tmp_path, monkeypatch):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    old_generation, _ = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    monkeypatch.setenv(GRAPH_DB_ENV, str(old_generation))
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "c" * 64)
+    new_generation, pointer = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges
+    )
+    assert new_generation != old_generation
+    assert old_generation.exists()
+    assert new_generation.exists()
+    manifest = json.loads(pointer.read_text(encoding="utf-8"))
+    assert manifest["file"] == new_generation.name
+
+
+def test_publish_generation_preserves_generations_referenced_by_other_manifests(tmp_path):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    first_generation, first_pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges, pointer_name="first.json"
+    )
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "d" * 64)
+    second_generation, second_pointer = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges, pointer_name="second.json"
+    )
+    assert second_generation != first_generation
+    assert first_generation.exists()
+    assert second_generation.exists()
+    assert json.loads(first_pointer.read_text(encoding="utf-8"))["file"] == first_generation.name
+    assert json.loads(second_pointer.read_text(encoding="utf-8"))["file"] == second_generation.name
+    kg_sqlite.read_graph_status(first_pointer)
+    kg_sqlite.read_graph_status(second_pointer)
+
+
+def test_publish_generation_serializes_overlapping_publishes(tmp_path, monkeypatch):
+    import threading
+    import time as time_module
+
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    real_write = kg_sqlite.write_snapshot
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_write(*args, **kwargs):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time_module.sleep(0.2)
+            return real_write(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(kg_sqlite, "write_snapshot", slow_write)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(source_hash):
+        try:
+            barrier.wait(timeout=5)
+            candidate = _snapshot_with_hash(snapshot, nodes, edges, source_hash)
+            kg_sqlite.publish_generation(directory, candidate, nodes, edges)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run, args=(char * 64,)) for char in ("e", "f")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert max_active == 1
+    manifest_path = directory / "current.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert (directory / manifest["file"]).is_file()
+    kg_sqlite.read_graph_status(manifest_path)
+
+
+def test_publish_generation_survives_pruning_failure(tmp_path, monkeypatch):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    old_generation, pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "b" * 64)
+    original_unlink = Path.unlink
+
+    def refuse_old(self, *args, **kwargs):
+        if self.name == old_generation.name:
+            raise PermissionError("stale generation is locked")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse_old)
+    new_generation, _ = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges
+    )
+    assert new_generation.is_file()
+    assert old_generation.exists()
+    assert (
+        kg_sqlite.read_graph_status(pointer)["source_hash"]
+        == new_snapshot.source_hash
+    )
 
 
 def test_read_graph_status_rejects_symlink(tmp_path):

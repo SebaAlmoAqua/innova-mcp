@@ -1,6 +1,13 @@
-# Innova Reader MCP (`v1.2.0`)
+# Innova Reader MCP (`v1.3.0`)
 
 Servidor MCP (`stdio`) de **solo lectura** para explorar, diagnosticar y consultar la réplica histórica de Innova (`historico_magallanes`) sin abrir el cliente de escritorio ni exponer SQL arbitrario.
+
+## Novedades v1.3.0
+
+- **CLI con versión y descubrimiento de parámetros (`QW1`):** `--version` global imprime la versión del paquete sin importar `mcp`; `--describe` expone por herramienta `properties` y `required` (esquema leído de `server.py` vía AST con biblioteca estándar); `call <tool> --help` muestra nombre, descripción y parámetros con los obligatorios.
+- **Instrucciones MCP compactas (`QW2`):** `INSTRUCTIONS` del servidor recortadas bajo presupuesto estático de bytes conservando contrato de seguridad, variables opt-in y referencias a skills; `tests/test_instructions.py` fija el límite y las frases obligatorias.
+- **Auditoría opt-in redactada (`QW3`):** `INNOVA_AUDIT_LOG=1` escribe en `stderr` una línea JSON compacta por resultado de herramienta (`event`, `tool`, `ok`) sin argumentos, SQL, rutas, valores de entorno ni texto de excepción; fail-open y nunca altera la respuesta.
+- **Integridad y poda del Knowledge Graph (`QW4`):** el manifiesto `current.json` valida `schema_version` y `source_hash` contra `kg_snapshots` antes de leer (fail-closed con errores redactados); `publish_generation` poda generaciones obsoletas `innova_graph-<version>-<16hex>.sqlite` y sus sidecars conservando la vigente, las referenciadas por otros manifests del directorio y cualquier generación referenciada directamente por `INNOVA_GRAPH_DB`; las publicaciones concurrentes se serializan con un lock en el directorio.
 
 ## Novedades v1.2.0
 
@@ -55,8 +62,12 @@ El paquete incluye `pyproject.toml` con el punto de entrada `innova` (también e
 # Diagnóstico local de variables y stores (no abre SQL ni importa MCP)
 python -B -m innova_reader.cli --demo doctor
 
-# Catálogo de herramientas y anotaciones MCP
+# Catálogo de herramientas y anotaciones MCP (por herramienta: properties y required)
 python -B -m innova_reader.cli --describe
+
+# Versión del paquete y parámetros de una herramienta
+python -B -m innova_reader.cli --version
+python -B -m innova_reader.cli call menu_search --help
 
 # Invocar cualquier herramienta en modo --demo con salida json/jsonl/table/csv
 python -B -m innova_reader.cli --demo --format table call menu_search --arg query=Impresoras
@@ -93,6 +104,7 @@ Códigos de salida: `0` éxito, `1` ausencia de dominio/error de fuente, `2` arg
 | `INNOVA_SYSTEM_LOGS=1`, `INNOVA_INTEGRATION_LOGS=1`, `INNOVA_ALARM_LOGS=1` | Habilita `innova_log_errors`, `integration_errors` y `device_alarm_errors`. |
 | `INNOVA_SAP_PACKING=1`, `INNOVA_SCALE_LOGS=1`, `INNOVA_DEVICES=1`, `INNOVA_DEVICE_ADDRESSES=1` | Habilita diagnóstico SAP Packing, logs de balanzas, inventario/estado de dispositivos y exposición validada de IPv4. |
 | `INNOVA_SHIFTS=1` | Habilita la lectura histórica acotada de turnos, perfiles diarios y secciones en `shift_schedule`. |
+| `INNOVA_AUDIT_LOG=1` | Opt-in: escribe en `stderr` una línea JSON compacta y redactada por resultado de herramienta (`event`, `tool`, `ok`), sin argumentos, SQL, rutas, valores de entorno ni texto de excepción. Desactivado por defecto; nunca modifica la respuesta ni falla el resultado. |
 
 ## Construcción offline del Knowledge Graph (`1.2.0`)
 

@@ -7393,3 +7393,111 @@ def test_success_and_domain_negative_envelopes_keep_is_error_false():
     payload = json.loads(domain_negative.content[0].text)
     assert payload["status"] == "not_found"
     assert payload["error"] is None
+
+
+AUDIT_LOG_ENV = "INNOVA_AUDIT_LOG"
+
+
+def test_tool_audit_log_is_off_by_default_and_for_falsy_values(
+    monkeypatch, capsys
+):
+    monkeypatch.delenv(AUDIT_LOG_ENV, raising=False)
+    asyncio.run(build_server(DemoCatalog()).call_tool("menu_list", {}))
+    assert capsys.readouterr().err == ""
+
+    for falsy in ("", "0", "false", "no", "off"):
+        monkeypatch.setenv(AUDIT_LOG_ENV, falsy)
+        asyncio.run(build_server(DemoCatalog()).call_tool("menu_list", {}))
+        assert capsys.readouterr().err == "", falsy
+
+
+def test_tool_audit_log_emits_one_redacted_line_and_preserves_payload(
+    monkeypatch, capsys
+):
+    monkeypatch.setenv(AUDIT_LOG_ENV, "1")
+    secret = "S3CR3T-token-value-9f8e7d"
+    result = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "menu_search", {"query": secret, "page": 1, "page_size": 2}
+        )
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    lines = captured.err.strip().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record == {
+        "event": "innova_tool_result",
+        "tool": "menu_search",
+        "ok": True,
+    }
+    assert secret not in captured.err
+    assert "menu_search" in lines[0]
+
+    monkeypatch.delenv(AUDIT_LOG_ENV, raising=False)
+    baseline = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "menu_search", {"query": secret, "page": 1, "page_size": 2}
+        )
+    )
+    assert result.content[0].text == baseline.content[0].text
+    assert result.is_error == baseline.is_error is False
+    assert capsys.readouterr().err == ""
+
+
+def test_tool_audit_log_reports_error_state_without_leaking_detail(
+    monkeypatch, capsys
+):
+    monkeypatch.setenv(AUDIT_LOG_ENV, "1")
+    result = asyncio.run(
+        build_server(BrokenCatalog()).call_tool("menu_list", {})
+    )
+    captured = capsys.readouterr()
+    lines = captured.err.strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "event": "innova_tool_result",
+        "tool": "menu_list",
+        "ok": False,
+    }
+    assert "INNOVA_SERVER" not in captured.err
+    assert "detail" not in captured.err
+    assert result.is_error is True
+
+
+def test_tool_audit_log_records_rejected_report_run(monkeypatch, capsys):
+    monkeypatch.setenv(AUDIT_LOG_ENV, "1")
+    result = asyncio.run(
+        build_server(DemoCatalog()).call_tool("report_run", {"unexpected": "x"})
+    )
+    captured = capsys.readouterr()
+    lines = captured.err.strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "event": "innova_tool_result",
+        "tool": "report_run",
+        "ok": False,
+    }
+    assert result.is_error is True
+
+
+def test_tool_audit_log_failure_never_breaks_the_tool_result(
+    monkeypatch,
+):
+    monkeypatch.setenv(AUDIT_LOG_ENV, "1")
+
+    class BrokenStderr:
+        def write(self, _text):
+            raise OSError("stderr unavailable")
+
+        def flush(self):
+            raise OSError("stderr unavailable")
+
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    result = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "menu_list", {"page": 1, "page_size": 2}
+        )
+    )
+    assert result.is_error is False
+    assert json.loads(result.content[0].text)["items"][0]["name"] == "Producción"

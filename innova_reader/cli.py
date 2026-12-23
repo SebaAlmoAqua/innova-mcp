@@ -8,6 +8,7 @@ inside ``call`` so the CLI and the MCP server share the same handlers.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import csv
 import io
@@ -124,17 +125,246 @@ def _store_state(
     return state
 
 
+_TOOL_METADATA_CACHE: dict[str, dict[str, Any]] | None = None
+_MODULE_CONSTANTS_CACHE: dict[str, dict[str, Any]] = {}
+_SERVER_MODULE_ALIASES: dict[str, str] | None = None
+
+
+def _server_module_aliases() -> dict[str, str]:
+    global _SERVER_MODULE_ALIASES
+    if _SERVER_MODULE_ALIASES is not None:
+        return _SERVER_MODULE_ALIASES
+    path = Path(__file__).with_name("server.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    aliases: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+    _SERVER_MODULE_ALIASES = aliases
+    return aliases
+
+
+def _module_constants(module_name: str) -> dict[str, Any]:
+    module_name = _server_module_aliases().get(module_name, module_name)
+    cached = _MODULE_CONSTANTS_CACHE.get(module_name)
+    if cached is not None:
+        return cached
+    path = Path(__file__).with_name(f"{module_name}.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    constants: dict[str, Any] = {}
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None or not isinstance(value, ast.Constant):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                constants[target.id] = value.value
+    _MODULE_CONSTANTS_CACHE[module_name] = constants
+    return constants
+
+
+def _resolve_default(node: ast.expr) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _resolve_default(node.operand)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return -value
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        constants = _module_constants(node.value.id)
+        if node.attr in constants:
+            return constants[node.attr]
+    raise ValueError("Unsupported tool parameter default.")
+
+
+def _annotation_schema(node: ast.expr | None) -> dict[str, Any]:
+    if node is None:
+        raise ValueError("Missing tool parameter annotation.")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        sides = (node.left, node.right)
+        none_sides = [
+            side
+            for side in sides
+            if isinstance(side, ast.Constant) and side.value is None
+        ]
+        if len(none_sides) == 1:
+            other = sides[0] if sides[1] is none_sides[0] else sides[1]
+            return {"anyOf": [_annotation_schema(other), {"type": "null"}]}
+    if isinstance(node, ast.Name):
+        types = {
+            "str": "string",
+            "int": "integer",
+            "_ToolInt": "integer",
+            "bool": "boolean",
+            "_ToolBool": "boolean",
+        }
+        if node.id in types:
+            return {"type": types[node.id]}
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        if node.value.id == "list":
+            return {
+                "items": _annotation_schema(node.slice),
+                "type": "array",
+            }
+    raise ValueError(f"Unsupported tool parameter annotation: {ast.unparse(node)}")
+
+
+def _tool_metadata() -> dict[str, dict[str, Any]]:
+    global _TOOL_METADATA_CACHE
+    if _TOOL_METADATA_CACHE is not None:
+        return _TOOL_METADATA_CACHE
+    source_path = Path(__file__).with_name("server.py")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    metadata: dict[str, dict[str, Any]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        description: str | None = None
+        is_tool = False
+        for decorator in node.decorator_list:
+            if not isinstance(decorator, ast.Call):
+                continue
+            func = decorator.func
+            if isinstance(func, ast.Attribute) and func.attr == "tool":
+                is_tool = True
+                for keyword in decorator.keywords:
+                    if (
+                        keyword.arg == "description"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        description = keyword.value.value
+        if not is_tool:
+            continue
+        positional = node.args.args
+        missing = [None] * (len(positional) - len(node.args.defaults))
+        defaults = [*missing, *node.args.defaults]
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for argument, default in zip(positional, defaults):
+            property_schema = _annotation_schema(argument.annotation)
+            property_schema["title"] = argument.arg.replace("_", " ").title()
+            if default is None:
+                required.append(argument.arg)
+            else:
+                property_schema["default"] = _resolve_default(default)
+            properties[argument.arg] = property_schema
+        metadata[node.name] = {
+            "description": description or "",
+            "properties": properties,
+            "required": required,
+        }
+    _TOOL_METADATA_CACHE = metadata
+    return metadata
+
+
 def build_describe_payload() -> dict[str, Any]:
-    commands = [
-        {"name": name, "annotations": dict(hints)}
-        for name, hints in TOOL_HINTS.items()
-    ]
+    metadata = _tool_metadata()
+    commands = []
+    for name, hints in TOOL_HINTS.items():
+        tool_metadata = metadata.get(name, {})
+        commands.append(
+            {
+                "name": name,
+                "annotations": dict(hints),
+                "properties": tool_metadata.get("properties", {}),
+                "required": list(tool_metadata.get("required", [])),
+            }
+        )
     return {
         "schema": "reader.cli/v1",
         "tool": "innova",
         "version": __version__,
         "commands": commands,
     }
+
+
+def _schema_type_name(schema: Mapping[str, Any]) -> str:
+    if "type" in schema:
+        return str(schema["type"])
+    any_of = schema.get("anyOf")
+    if isinstance(any_of, list):
+        names = [
+            _schema_type_name(part)
+            for part in any_of
+            if isinstance(part, Mapping)
+        ]
+        if names:
+            return " | ".join(names)
+    return "value"
+
+
+def _format_tool_help(tool_name: str) -> str | None:
+    tool = _tool_metadata().get(tool_name)
+    if tool is None:
+        return None
+    properties = tool["properties"]
+    required = list(tool["required"])
+    required_set = set(required)
+    lines = [tool_name, "", tool["description"], "", "Parameters:"]
+    if properties:
+        for name, schema in properties.items():
+            marker = "required" if name in required_set else "optional"
+            details = [_schema_type_name(schema), marker]
+            if "default" in schema:
+                details.append(
+                    "default=" + json.dumps(schema["default"], ensure_ascii=False)
+                )
+            lines.append(f"  {name} ({', '.join(details)})")
+    else:
+        lines.append("  (none)")
+    lines.extend(["", "Required: " + (", ".join(required) if required else "(none)")])
+    return "\n".join(lines)
+
+
+def _tool_help_request(argv: Sequence[str]) -> str | None:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--format":
+            index += 2
+            continue
+        if token.startswith("--format="):
+            index += 1
+            continue
+        if token in {"--demo", "--compact", "--describe"}:
+            index += 1
+            continue
+        if token in {"-h", "--help", "--version"}:
+            return None
+        if token == "call":
+            tool_name: str | None = None
+            rest = argv[index + 1 :]
+            rest_index = 0
+            while rest_index < len(rest):
+                current = rest[rest_index]
+                if current in {"--arguments", "--arguments-file", "--arg"}:
+                    rest_index += 2
+                    continue
+                if current.startswith(
+                    ("--arguments=", "--arguments-file=", "--arg=")
+                ):
+                    rest_index += 1
+                    continue
+                if current in {"-h", "--help"}:
+                    return tool_name
+                if not current.startswith("-") and tool_name is None:
+                    tool_name = current
+                rest_index += 1
+            return None
+        if not token.startswith("-"):
+            return None
+        index += 1
+    return None
 
 
 def build_doctor_payload(
@@ -500,6 +730,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the CLI/tool catalog and exit",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=__version__,
+        help="print the package version and exit",
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     subparsers.add_parser(
@@ -564,6 +800,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     reconfigure_stdio()
     parser = _build_parser()
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    tool_help = _tool_help_request(raw_args)
+    if tool_help is not None:
+        help_text = _format_tool_help(tool_help)
+        if help_text is None:
+            _write_error("invalid_tool", "Unknown tool.", "json", False)
+            return 2
+        _write_output(help_text)
+        return 0
     kg_build = _split_kg_build(raw_args)
     if kg_build is not None:
         prefix, remainder = kg_build
