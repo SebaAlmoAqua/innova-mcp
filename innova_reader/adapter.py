@@ -8,6 +8,7 @@ Windows authentication is used, so no credential is stored here.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -477,6 +478,16 @@ class OrderLineLimitError(RuntimeError):
                 " cap; narrow the date or lot filters and retry."
             )
         )
+
+
+@contextmanager
+def _managed_connection(connection: Any):
+    try:
+        yield connection
+    finally:
+        close = getattr(connection, "close", None)
+        if callable(close):
+            close()
 
 
 def connection_string() -> str | None:
@@ -1245,7 +1256,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if params:
                     cursor.execute(statement, list(params))
@@ -1268,7 +1279,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return action(cursor)
         except pyodbc.Error as exc:
@@ -1315,7 +1326,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 for start in range(0, len(unique), _XML_CHUNK_SIZE):
                     chunk = unique[start : start + _XML_CHUNK_SIZE]
@@ -1372,7 +1383,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 cursor.execute(statement, list(params))
                 return fetch(cursor)
@@ -1538,7 +1549,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = PRODUCT_360_QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return self._product_360_with_cursor(cursor, request)
         except pyodbc.Error as exc:
@@ -2260,7 +2271,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return read_sap_packing_records(
                     cursor, start, end, max_rows
@@ -2372,7 +2383,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = SYSTEM_LOG_ERRORS_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 bounds = find_regtime_id_bounds(
                     cursor, "dbo.base_log", parsed_start, parsed_end
@@ -2554,7 +2565,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = OBSERVABILITY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if request.source in ("all", "ws_staging"):
                     bounds = find_regtime_id_bounds(
@@ -2727,7 +2738,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = OBSERVABILITY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if request.source in ("all", "alarms"):
                     bounds = find_regtime_id_bounds(
@@ -2817,7 +2828,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = prepared.spec.query_timeout_seconds
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return execute_bounded_cursor(
                     cursor,
@@ -2861,7 +2872,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 cursor.execute(statement, list(params))
                 fetched = cursor.fetchmany(max_rows + 1)

@@ -1,5 +1,6 @@
 import sys
 import types
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -10,21 +11,31 @@ from innova_reader import (
     device_status,
     devices,
     plant_lookups,
+    report_runner,
     sap_packing,
     sql_catalog,
 )
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
 from innova_reader.observability import DeviceAlarmErrorsRequest
+from innova_reader.product_360 import Product360Request
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
 class FakeCursor:
-    def __init__(self, rows, connection=None, description=None, pages=None):
+    def __init__(
+        self,
+        rows,
+        connection=None,
+        description=None,
+        pages=None,
+        execute_error=None,
+    ):
         self.rows = rows
         self.pages = list(pages) if pages is not None else None
         self.connection = connection
         self.description = description
+        self.execute_error = execute_error
         self.executed = []
         self.timeouts = []
         self.fetchmany_limits = []
@@ -34,6 +45,8 @@ class FakeCursor:
         self.timeouts.append(
             self.connection.timeout if self.connection is not None else None
         )
+        if self.execute_error is not None:
+            raise self.execute_error
         if self.pages is not None:
             self.rows = self.pages.pop(0)
 
@@ -49,9 +62,18 @@ class FakeCursor:
 
 
 class FakeConnection:
-    def __init__(self, rows, description=None, pages=None):
+    def __init__(
+        self, rows, description=None, pages=None, execute_error=None
+    ):
         self.timeout = None
-        self.cursor_instance = FakeCursor(rows, self, description, pages=pages)
+        self.close_calls = 0
+        self.cursor_instance = FakeCursor(
+            rows,
+            self,
+            description,
+            pages=pages,
+            execute_error=execute_error,
+        )
         self.kwargs = None
 
     def __enter__(self):
@@ -60,17 +82,33 @@ class FakeConnection:
     def __exit__(self, *exc_info):
         return False
 
+    def close(self):
+        self.close_calls += 1
+
     def cursor(self):
         return self.cursor_instance
 
 
 def install_fake_pyodbc(
-    monkeypatch, rows=(), error=None, description=None, pages=None, error_type=None
+    monkeypatch,
+    rows=(),
+    error=None,
+    description=None,
+    pages=None,
+    error_type=None,
+    execute_error=None,
 ):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
     module.OperationalError = type("OperationalError", (module.Error,), {})
-    connection = FakeConnection(rows, description, pages=pages)
+    connection = FakeConnection(
+        rows,
+        description,
+        pages=pages,
+        execute_error=(
+            module.Error(execute_error) if execute_error is not None else None
+        ),
+    )
     calls = []
 
     def connect(connection_string, **kwargs):
@@ -613,6 +651,7 @@ class SequencedCursor(FakeCursor):
 class SequencedConnection(FakeConnection):
     def __init__(self, row_sets):
         self.timeout = None
+        self.close_calls = 0
         self.cursor_instance = SequencedCursor(row_sets, self)
         self.kwargs = None
 
@@ -2283,3 +2322,110 @@ def test_device_alarm_errors_detects_truncation_with_lookahead(
     )
     assert params[0] == scan_limit + 1
     assert connection.cursor_instance.fetchmany_limits == [scan_limit + 1]
+
+
+def _prepared_report_for_close_probe():
+    spec = replace(
+        report_runner.APPROVED_EXECUTION_SPECS[285],
+        approved_output_columns=("value",),
+    )
+    return report_runner.PreparedReportRun(
+        spec=spec,
+        sql="SELECT 1 AS value",
+        params=(),
+        sql_sha256="0" * 64,
+        request=types.SimpleNamespace(max_rows=5),
+        node_count=1,
+    )
+
+
+def _catalog_close_probe(monkeypatch, path, *, execute_error=None):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    monkeypatch.setenv("INNOVA_ALARM_LOGS", "1")
+    description = None
+    pages = None
+    if path == "system_log_errors":
+        pages = _bounds_then_rows(_system_log_rows(1))
+    elif path == "device_alarm_errors":
+        pages = _bounds_then_rows(_alarm_rows(1))
+    elif path == "execute_readonly":
+        description = [("lot",)]
+    elif path == "execute_approved_report":
+        description = [("value",)]
+    elif path == "product_360":
+        description = [
+            (name,) for name in adapter._PRODUCT_360_MATERIAL_COLUMN_NAMES
+        ]
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        description=description,
+        pages=pages,
+        execute_error=execute_error,
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    if path == "menu":
+        call = catalog.menu
+    elif path == "execute_readonly":
+        call = lambda: catalog.execute_readonly(
+            "SELECT l.lot FROM synthetic AS l", max_rows=5
+        )
+    elif path == "system_log_errors":
+        call = lambda: catalog.system_log_errors(
+            _ADAPTER_LOG_START, _ADAPTER_LOG_END, 2
+        )
+    elif path == "device_alarm_errors":
+        request = DeviceAlarmErrorsRequest(
+            start=_ADAPTER_LOG_START,
+            end=_ADAPTER_LOG_END,
+            source="alarms",
+            max_rows=2,
+        )
+        call = lambda: catalog.device_alarm_errors(request)
+    elif path == "execute_approved_report":
+        prepared = _prepared_report_for_close_probe()
+        call = lambda: catalog.execute_approved_report(prepared)
+    elif path == "product_360":
+        request = Product360Request(
+            material_id=9001,
+            code=None,
+            customer_id=None,
+            include_packaging=False,
+            include_content_specs=False,
+            include_layouts=False,
+            max_children=1,
+        )
+        call = lambda: catalog.product_360(request)
+    else:
+        raise AssertionError(f"unknown path: {path}")
+    return connection, call
+
+
+_CLOSE_PROBE_PATHS = (
+    "menu",
+    "execute_readonly",
+    "system_log_errors",
+    "device_alarm_errors",
+    "execute_approved_report",
+    "product_360",
+)
+
+
+@pytest.mark.parametrize("path", _CLOSE_PROBE_PATHS)
+def test_catalog_read_closes_connection_on_success(monkeypatch, path):
+    connection, call = _catalog_close_probe(monkeypatch, path)
+
+    call()
+
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("path", _CLOSE_PROBE_PATHS)
+def test_catalog_read_closes_connection_when_execute_raises(monkeypatch, path):
+    connection, call = _catalog_close_probe(
+        monkeypatch, path, execute_error="simulated execute failure"
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable):
+        call()
+
+    assert connection.close_calls == 1
