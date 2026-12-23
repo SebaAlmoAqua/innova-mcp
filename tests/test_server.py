@@ -7465,6 +7465,22 @@ def test_tool_audit_log_reports_error_state_without_leaking_detail(
     assert result.is_error is True
 
 
+def test_tool_audit_log_records_rejected_report_run(monkeypatch, capsys):
+    monkeypatch.setenv(AUDIT_LOG_ENV, "1")
+    result = asyncio.run(
+        build_server(DemoCatalog()).call_tool("report_run", {"unexpected": "x"})
+    )
+    captured = capsys.readouterr()
+    lines = captured.err.strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "event": "innova_tool_result",
+        "tool": "report_run",
+        "ok": False,
+    }
+    assert result.is_error is True
+
+
 def test_tool_audit_log_failure_never_breaks_the_tool_result(
     monkeypatch,
 ):

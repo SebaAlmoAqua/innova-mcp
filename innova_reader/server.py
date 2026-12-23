@@ -2678,7 +2678,7 @@ def build_server(source: Source) -> MCPServer:
                         "max_rows", report_runner.DEFAULT_MAX_ROWS
                     ),
                 )
-            payload = _wrap_tool_result(payload)
+            payload = _wrap_tool_result(payload, "report_run")
             if convert_result:
                 return report_run_tool.fn_metadata.convert_result(payload)
             return payload
