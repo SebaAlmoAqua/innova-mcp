@@ -261,7 +261,9 @@ INSTRUCTIONS = (
     "innova_graph_search. In --demo it runs the pure traversal over the "
     "synthetic mini-graph without touching INNOVA_GRAPH_DB. The graph is a "
     "derived historical structural index that may be stale and never proves "
-    "live runtime state or root cause."
+    "live runtime state or root cause. For CLI vs MCP routing, preflight "
+    "doctor, and export recipes (python -B -m innova_reader.cli), consult the "
+    "innova-cli-vs-mcp and innova-magallanes-ops skills."
 )
 
 
