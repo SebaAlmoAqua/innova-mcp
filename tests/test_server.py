@@ -244,6 +244,7 @@ def test_lists_only_the_catalog_tools():
         "status",
         "target_field",
         "verified_sql_sha256",
+        "verified_source_hash",
         "verified_snapshot_id",
         "decided_by",
     }
@@ -6483,6 +6484,53 @@ def test_playbook_search_live_confirmed_routes_and_snapshot_staleness(
     assert [item["route_key"] for item in filtered["items"]] == [
         "piezas_planta"
     ]
+
+
+def test_playbook_search_detects_kg_rebuild_by_source_hash(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    snapshot_a, nodes, edges = _server_graph()
+    snapshot_b = kg_model.build_snapshot_metadata(
+        nodes,
+        edges,
+        built_at=snapshot_a.built_at,
+        source_hash="b" * 64,
+        pillars=snapshot_a.pillars,
+        demo=False,
+    )
+    graph = tmp_path / "graph.sqlite"
+    kg_sqlite.write_snapshot(graph, snapshot_a, nodes, edges)
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(graph))
+    source = _Unconfigured()
+
+    recorded = counting_call(
+        source,
+        "playbook_record",
+        {
+            **PLAYBOOK_RECORD_BASE,
+            "verified_source_hash": snapshot_a.source_hash,
+            "status": "confirmed",
+            "decided_by": "human",
+        },
+    )
+    assert recorded["status"] == "recorded"
+    assert recorded["verified_source_hash"] == snapshot_a.source_hash
+
+    current = counting_call(source, "playbook_search", {})
+    assert current["status"] == "ok"
+    assert current["items"][0]["snapshot_status"] == "current"
+    assert current["items"][0]["stale"] is False
+    assert current["items"][0]["verified_source_hash"] == snapshot_a.source_hash
+
+    kg_sqlite.write_snapshot(graph, snapshot_b, nodes, edges)
+
+    stale = counting_call(source, "playbook_search", {})
+    assert stale["status"] == "ok"
+    assert stale["items"][0]["snapshot_status"] == "stale"
+    assert stale["items"][0]["stale"] is True
 
 
 def test_playbook_search_degrades_when_kg_snapshot_unreadable(

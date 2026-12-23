@@ -491,28 +491,35 @@ class _Unconfigured:
         raise CatalogUnavailable(self._detail)
 
 
-def _current_kg_snapshot_id() -> int | None:
-    """Return the current local graph snapshot id, or None when unreadable."""
+def _current_kg_snapshot_identity() -> tuple[int | None, str | None]:
+    """Return the active local graph snapshot id and source hash, or Nones."""
     try:
         path = kg_model.resolve_graph_path()
     except Exception:
-        return None
+        return None, None
     if path is None:
-        return None
+        return None, None
     try:
         status = kg_sqlite.read_graph_status(path)
     except Exception:
-        return None
+        return None, None
     if not isinstance(status, Mapping):
-        return None
+        return None, None
     snapshot_id = status.get("snapshot_id")
     if (
         isinstance(snapshot_id, bool)
         or not isinstance(snapshot_id, int)
         or snapshot_id < 1
     ):
-        return None
-    return snapshot_id
+        snapshot_id = None
+    source_hash = status.get("source_hash")
+    if (
+        not isinstance(source_hash, str)
+        or len(source_hash) != 64
+        or any(character not in "0123456789abcdef" for character in source_hash)
+    ):
+        source_hash = None
+    return snapshot_id, source_hash
 
 
 def build_server(source: Source) -> MCPServer:
@@ -2039,10 +2046,14 @@ def build_server(source: Source) -> MCPServer:
         if db_path is None:
             return unavailable("source_unavailable")
         try:
+            current_snapshot_id, current_source_hash = (
+                _current_kg_snapshot_identity()
+            )
             result = playbook.search_playbook_routes(
                 db_path,
                 **validated,
-                current_snapshot_id=_current_kg_snapshot_id(),
+                current_snapshot_id=current_snapshot_id,
+                current_source_hash=current_source_hash,
             )
         except playbook.PlaybookValidationError as exc:
             return {"error": "invalid_request", "detail": str(exc)}
@@ -2078,6 +2089,7 @@ def build_server(source: Source) -> MCPServer:
         status: str = "pending",
         target_field: str | None = None,
         verified_sql_sha256: str | None = None,
+        verified_source_hash: str | None = None,
         verified_snapshot_id: _ToolInt | None = None,
         decided_by: str | None = None,
     ) -> dict:
@@ -2092,6 +2104,7 @@ def build_server(source: Source) -> MCPServer:
                 status=status,
                 target_field=target_field,
                 verified_sql_sha256=verified_sql_sha256,
+                verified_source_hash=verified_source_hash,
                 verified_snapshot_id=verified_snapshot_id,
                 decided_by=decided_by,
             )
