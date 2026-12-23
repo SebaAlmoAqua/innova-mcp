@@ -1761,3 +1761,68 @@ def test_alarm_code_preserves_entity_dot_id_and_rejects_fqdn_and_ip():
     assert by_alarm[14]["alarm_code"] is None
     assert by_alarm[15]["alarm_code"] is None
 
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("Bal-01", "Bal-01"),
+        ("Impresora.Empaque", "Impresora.Empaque"),
+        ("Linea 1/2", "Linea 1/2"),
+    ],
+)
+def test_safe_label_preserves_plant_names_with_interior_separators(
+    value, expected
+):
+    assert observability._safe_label(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://secret.example/path",
+        "https://secret.example",
+        "user@example.com",
+        "C:\\private\\share",
+        "\\\\HOST-SENTINEL-01\\share",
+        "host:1433",
+        "10.0.0.9",
+        "../etc/passwd",
+        "printer.corp.local",
+        "/etc/passwd",
+    ],
+)
+def test_safe_label_rejects_urls_emails_paths_ipv4_and_fqdns(value):
+    assert observability._safe_label(value) is None
+
+
+def test_analyze_alarm_and_device_rollups_capped_to_max_rows():
+    request = parse_device_alarm_errors_request(
+        START, END, source="all", only_active_alarms=False, max_rows=2
+    )
+    alarm_records = [
+        _alarm_event(1, minute=40, alarm_id=301, alarm_on=True),
+        _alarm_event(2, minute=41, alarm_id=302, alarm_on=True),
+        _alarm_event(3, minute=42, alarm_id=303, alarm_on=True),
+    ]
+    device_records = [
+        _device_log(1, minute=43, device_id=101),
+        _device_log(2, minute=44, device_id=102),
+        _device_log(3, minute=45, device_id=103),
+    ]
+    result = analyze_device_alarm_errors(
+        alarm_records=alarm_records,
+        device_records=device_records,
+        request=request,
+    )
+    assert [item["alarm_id"] for item in result["alarm_rollups"]] == [
+        301,
+        302,
+    ]
+    assert [item["device_id"] for item in result["device_rollups"]] == [
+        101,
+        102,
+    ]
+    assert result["totals"]["alarms"] == 2
+    assert result["totals"]["devices"] == 2
+    assert result["truncated"] is True
+
