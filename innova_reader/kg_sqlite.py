@@ -13,7 +13,8 @@ import re
 import sqlite3
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,11 @@ _MANIFEST_SOURCE_HASH_RE = re.compile(r"[0-9a-f]{64}")
 _GENERATION_FILE_RE = re.compile(
     r"innova_graph-[A-Za-z0-9][A-Za-z0-9._-]{0,31}-[0-9a-f]{16}\.sqlite"
 )
+_PUBLISH_LOCK_NAME = ".innova-graph-publish.lock"
+_LOCK_RETRY_SECONDS = 0.05
+_LOCK_TIMEOUT_SECONDS = 30.0
+_LOCK_STALE_SECONDS = 300.0
+_MAX_POINTER_BYTES = 64 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -454,7 +460,6 @@ def publish_generation(
         f"innova_graph-{snapshot.schema_version}-"
         f"{snapshot.source_hash[:16]}.sqlite"
     )
-    write_snapshot(generation_path, snapshot, nodes, edges)
     pointer_path = target_directory / validated_pointer_name
     payload = canonical_json(
         {
@@ -465,23 +470,85 @@ def publish_generation(
             "file": generation_path.name,
         }
     ).encode("utf-8")
-    descriptor, temp_name = tempfile.mkstemp(
-        prefix=f".{validated_pointer_name}.",
-        suffix=".tmp",
-        dir=str(target_directory),
-    )
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _atomic_replace(temp_path, pointer_path)
-    except BaseException:
-        _cleanup_temp(temp_path)
-        raise
-    _prune_obsolete_generations(target_directory, generation_path.name)
+    with _publish_lock(target_directory):
+        write_snapshot(generation_path, snapshot, nodes, edges)
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{validated_pointer_name}.",
+            suffix=".tmp",
+            dir=str(target_directory),
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _atomic_replace(temp_path, pointer_path)
+        except BaseException:
+            _cleanup_temp(temp_path)
+            raise
+        _prune_obsolete_generations(target_directory, generation_path.name)
     return generation_path, pointer_path
+
+
+@contextmanager
+def _publish_lock(directory: Path) -> Iterator[None]:
+    """Exclusive cross-process lock for pointer swaps and pruning in one directory."""
+    lock_path = directory / _PUBLISH_LOCK_NAME
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # ponytail: age-based stale-lock recovery; switch to OS locks if multi-host
+            try:
+                stale = time.time() - lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
+            except OSError:
+                stale = False
+            if stale:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise KnowledgeGraphError("graph publish is busy")
+            time.sleep(_LOCK_RETRY_SECONDS)
+            continue
+        os.close(descriptor)
+        break
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
+def _manifest_referenced_generations(directory: Path) -> set[str]:
+    referenced: set[str] = set()
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return referenced
+    for entry in entries:
+        if entry.suffix.lower() != ".json":
+            continue
+        try:
+            if _is_link_or_junction(entry) or not entry.is_file():
+                continue
+            if entry.stat().st_size > _MAX_POINTER_BYTES:
+                continue
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        file_name = payload.get("file")
+        if isinstance(file_name, str) and _GENERATION_FILE_RE.fullmatch(file_name):
+            referenced.add(file_name)
+    return referenced
 
 
 def _direct_generation_name(directory: Path) -> str | None:
@@ -502,6 +569,7 @@ def _direct_generation_name(directory: Path) -> str | None:
 
 def _prune_obsolete_generations(directory: Path, keep_name: str) -> None:
     keep = {keep_name}
+    keep |= _manifest_referenced_generations(directory)
     direct = _direct_generation_name(directory)
     if direct is not None:
         keep.add(direct)

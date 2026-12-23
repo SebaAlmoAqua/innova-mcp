@@ -1131,6 +1131,77 @@ def test_publish_generation_preserves_direct_graph_path_generation(tmp_path, mon
     assert manifest["file"] == new_generation.name
 
 
+def test_publish_generation_preserves_generations_referenced_by_other_manifests(tmp_path):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    first_generation, first_pointer = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges, pointer_name="first.json"
+    )
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "d" * 64)
+    second_generation, second_pointer = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges, pointer_name="second.json"
+    )
+    assert second_generation != first_generation
+    assert first_generation.exists()
+    assert second_generation.exists()
+    assert json.loads(first_pointer.read_text(encoding="utf-8"))["file"] == first_generation.name
+    assert json.loads(second_pointer.read_text(encoding="utf-8"))["file"] == second_generation.name
+    kg_sqlite.read_graph_status(first_pointer)
+    kg_sqlite.read_graph_status(second_pointer)
+
+
+def test_publish_generation_serializes_overlapping_publishes(tmp_path, monkeypatch):
+    import threading
+    import time as time_module
+
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    real_write = kg_sqlite.write_snapshot
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_write(*args, **kwargs):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time_module.sleep(0.2)
+            return real_write(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(kg_sqlite, "write_snapshot", slow_write)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(source_hash):
+        try:
+            barrier.wait(timeout=5)
+            candidate = _snapshot_with_hash(snapshot, nodes, edges, source_hash)
+            kg_sqlite.publish_generation(directory, candidate, nodes, edges)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run, args=(char * 64,)) for char in ("e", "f")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert max_active == 1
+    manifest_path = directory / "current.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert (directory / manifest["file"]).is_file()
+    kg_sqlite.read_graph_status(manifest_path)
+
+
 def test_publish_generation_survives_pruning_failure(tmp_path, monkeypatch):
     snapshot, nodes, edges = sample_graph()
     directory = tmp_path / "graphs"
