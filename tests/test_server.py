@@ -5536,7 +5536,7 @@ def test_innova_log_errors_historical_adapter_is_gated_and_parameterized(
     assert "FROM dbo.base_log WITH (NOLOCK)" in statement
     assert "computer" not in statement.lower()
     assert "username" not in statement.lower()
-    assert params[0] == min(max(50 * 4, 50 + 1), 500)
+    assert params[0] == min(max(50 * 4, 50 + 1), 500) + 1
     assert all(
         isinstance(value, datetime) and value.tzinfo is None
         for value in params[3:5]

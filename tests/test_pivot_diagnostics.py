@@ -1393,7 +1393,7 @@ def test_adapter_system_log_errors_uses_bounds_and_fixed_safe_columns(monkeypatc
         isinstance(value, datetime) and value.tzinfo is None
         for value in final_params[3:5]
     )
-    assert cursor.fetchmany_limits[-1] == min(max(2 * 4, 2 + 1), 500)
+    assert cursor.fetchmany_limits[-1] == min(max(2 * 4, 2 + 1), 500) + 1
 
 
 def test_adapter_system_log_errors_returns_empty_without_final_query_when_no_bounds(

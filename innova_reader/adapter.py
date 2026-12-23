@@ -2358,7 +2358,8 @@ class SqlCatalog:
                 )
             normalized_obj = stripped
 
-        top_limit = min(max(max_rows * 4, max_rows + 1), 500)
+        # ponytail: fixed 4x scan lookahead capped at 500; adjust only with measured query evidence
+        scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
         logtype_value = pivot_diagnostics.logtype_code(logtype)
         try:
             import pyodbc
@@ -2386,7 +2387,7 @@ class SqlCatalog:
                     " AND regtime >= ? AND regtime < ?"
                 )
                 params: list[Any] = [
-                    top_limit,
+                    scan_limit + 1,
                     lower_id,
                     upper_id,
                     parsed_start,
@@ -2396,16 +2397,17 @@ class SqlCatalog:
                     statement += " AND logtype = ?"
                     params.append(logtype_value)
                 if normalized_obj is not None:
-                    statement += " AND obj LIKE ?"
-                    params.append(f"%{normalized_obj}%")
+                    statement += " AND obj LIKE ? ESCAPE '\\'"
+                    params.append(f"%{escape_like(normalized_obj)}%")
                 statement += " ORDER BY id DESC"
                 cursor.execute(statement, params)
                 fetchmany = getattr(cursor, "fetchmany", None)
                 if callable(fetchmany):
-                    rows = list(fetchmany(top_limit))
+                    rows = list(fetchmany(scan_limit + 1))
                 else:
-                    rows = list(cursor.fetchall())[:top_limit]
-                truncated = len(rows) >= top_limit
+                    rows = list(cursor.fetchall())[: scan_limit + 1]
+                truncated = len(rows) > scan_limit
+                rows = rows[:scan_limit]
                 return [
                     _system_log_record(row) for row in rows
                 ], truncated
@@ -2714,7 +2716,10 @@ class SqlCatalog:
         alarm_records: list[AlarmEventRecord] = []
         device_records: list[DeviceLogRecord] = []
         truncated = False
-        top_limit = min(max(request.max_rows * 4, request.max_rows + 1), 500)
+        # ponytail: fixed 4x scan lookahead capped at 500; adjust only with measured query evidence
+        scan_limit = min(
+            max(request.max_rows * 4, request.max_rows + 1), 500
+        )
         try:
             connection = pyodbc.connect(
                 self._connection_string,
@@ -2735,7 +2740,7 @@ class SqlCatalog:
                         lower_id, upper_id = bounds
                         statement = _ALARM_EVENT_STATEMENT
                         params: list[Any] = [
-                            top_limit,
+                            scan_limit + 1,
                             lower_id,
                             upper_id,
                             parsed_start,
@@ -2748,9 +2753,10 @@ class SqlCatalog:
                             params.append(request.alarm_id)
                         statement += " ORDER BY e.id DESC"
                         cursor.execute(statement, params)
-                        rows = _fetch_bounded_rows(cursor, top_limit)
-                        if len(rows) >= top_limit:
+                        rows = _fetch_bounded_rows(cursor, scan_limit + 1)
+                        if len(rows) > scan_limit:
                             truncated = True
+                        rows = rows[:scan_limit]
                         alarm_records = [
                             _alarm_event_record(row) for row in rows
                         ]
@@ -2766,7 +2772,7 @@ class SqlCatalog:
                         lower_id, upper_id = bounds
                         statement = _DEVICE_LOG_STATEMENT
                         params = [
-                            top_limit,
+                            scan_limit + 1,
                             lower_id,
                             upper_id,
                             parsed_start,
@@ -2777,9 +2783,10 @@ class SqlCatalog:
                             params.append(request.device_id)
                         statement += " ORDER BY l.id DESC"
                         cursor.execute(statement, params)
-                        rows = _fetch_bounded_rows(cursor, top_limit)
-                        if len(rows) >= top_limit:
+                        rows = _fetch_bounded_rows(cursor, scan_limit + 1)
+                        if len(rows) > scan_limit:
                             truncated = True
+                        rows = rows[:scan_limit]
                         device_records = [
                             _device_log_record(row) for row in rows
                         ]

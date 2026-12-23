@@ -15,6 +15,7 @@ from innova_reader import (
 )
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
+from innova_reader.observability import DeviceAlarmErrorsRequest
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
@@ -2121,3 +2122,164 @@ def test_sap_packing_validates_before_read(monkeypatch, start, end, max_rows, co
     assert caught.value.code == code
     assert calls == []
     assert connection.cursor_instance.executed == []
+
+
+_ADAPTER_LOG_START = datetime(2026, 12, 15, 10, 30)
+_ADAPTER_LOG_END = datetime(2026, 12, 15, 10, 50)
+
+
+def _bounds_then_rows(rows, *, branches=1):
+    pages = []
+    for _ in range(branches):
+        pages.extend(
+            [
+                [(10, 10)],
+                [(10, _ADAPTER_LOG_START)],
+                [(10, _ADAPTER_LOG_START)],
+                rows,
+            ]
+        )
+    return pages
+
+
+def _system_log_rows(count):
+    return [
+        (
+            100 + index,
+            datetime(2026, 12, 15, 10, 34),
+            1,
+            "App",
+            "Obj",
+            "Message",
+            "Info",
+        )
+        for index in range(count)
+    ]
+
+
+def _alarm_rows(count):
+    return [
+        (
+            100 + index,
+            datetime(2026, 12, 15, 10, 34),
+            301,
+            "CODE",
+            "Name",
+            2,
+            bool(index % 2),
+            index,
+            "OK",
+        )
+        for index in range(count)
+    ]
+
+
+def _device_log_rows(count):
+    return [
+        (
+            200 + index,
+            datetime(2026, 12, 15, 10, 34),
+            101,
+            "Printer",
+            2,
+            index % 2,
+        )
+        for index in range(count)
+    ]
+
+
+def test_system_log_errors_escapes_like_wildcards_in_obj_filter(monkeypatch):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch, pages=_bounds_then_rows(_system_log_rows(1))
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    records, truncated = catalog.system_log_errors(
+        _ADAPTER_LOG_START,
+        _ADAPTER_LOG_END,
+        2,
+        obj_contains="50%_x[y]",
+    )
+
+    assert len(records) == 1
+    assert truncated is False
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert "AND obj LIKE ? ESCAPE '\\'" in statement
+    assert params[-1] == "%50\\%\\_x\\[y]%"
+
+
+@pytest.mark.parametrize("extra_rows, expected_truncated", [(0, False), (1, True)])
+def test_system_log_errors_detects_truncation_with_lookahead(
+    monkeypatch, extra_rows, expected_truncated
+):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    max_rows = 2
+    scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        pages=_bounds_then_rows(_system_log_rows(scan_limit + extra_rows)),
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    records, truncated = catalog.system_log_errors(
+        _ADAPTER_LOG_START, _ADAPTER_LOG_END, max_rows
+    )
+
+    assert truncated is expected_truncated
+    assert len(records) == scan_limit
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert params[0] == scan_limit + 1
+    assert connection.cursor_instance.fetchmany_limits == [scan_limit + 1]
+
+
+@pytest.mark.parametrize(
+    "source, records_field, row_builder",
+    [
+        ("alarms", "alarm_records", _alarm_rows),
+        ("device_log", "device_records", _device_log_rows),
+    ],
+)
+@pytest.mark.parametrize("extra_rows, expected_truncated", [(0, False), (1, True)])
+def test_device_alarm_errors_detects_truncation_with_lookahead(
+    monkeypatch,
+    source,
+    records_field,
+    row_builder,
+    extra_rows,
+    expected_truncated,
+):
+    monkeypatch.setenv("INNOVA_ALARM_LOGS", "1")
+    max_rows = 2
+    scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        pages=_bounds_then_rows(row_builder(scan_limit + extra_rows)),
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = DeviceAlarmErrorsRequest(
+        start=_ADAPTER_LOG_START,
+        end=_ADAPTER_LOG_END,
+        source=source,
+        max_rows=max_rows,
+    )
+
+    payload = catalog.device_alarm_errors(request)
+
+    assert payload["truncated"] is expected_truncated
+    assert len(payload[records_field]) == scan_limit
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert params[0] == scan_limit + 1
+    assert connection.cursor_instance.fetchmany_limits == [scan_limit + 1]

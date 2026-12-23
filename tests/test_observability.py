@@ -1544,7 +1544,7 @@ def test_adapter_device_alarm_errors_uses_bounds_joins_and_excludes_sensitive_co
     assert "e.alarmon = 1" in alarm_statement
     assert "e.alarm = ?" in alarm_statement
     assert "ORDER BY e.id DESC" in alarm_statement
-    assert alarm_params[0] == 20
+    assert alarm_params[0] == 21
     assert alarm_params[-1] == 301
     assert all(
         isinstance(value, datetime) and value.tzinfo is None
@@ -1558,7 +1558,7 @@ def test_adapter_device_alarm_errors_uses_bounds_joins_and_excludes_sensitive_co
     assert "LEFT JOIN dbo.base_devices d WITH (NOLOCK) ON d.device = l.device" in device_statement
     assert "l.device = ?" in device_statement
     assert "ORDER BY l.id DESC" in device_statement
-    assert device_params[0] == 20
+    assert device_params[0] == 21
     assert device_params[-1] == 101
 
 
@@ -1595,7 +1595,7 @@ def test_adapter_device_alarm_errors_skips_missing_bounds_and_caps_headroom(
             index,
             "OK",
         )
-        for index in range(8)
+        for index in range(9)
     ]
     device_rows = [
         (
@@ -1606,7 +1606,7 @@ def test_adapter_device_alarm_errors_skips_missing_bounds_and_caps_headroom(
             2,
             index % 2,
         )
-        for index in range(8)
+        for index in range(9)
     ]
     results = {
         "FROM dbo.base_alarmevents e WITH (NOLOCK)": alarm_rows,
