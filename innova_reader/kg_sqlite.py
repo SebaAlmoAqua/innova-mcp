@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -131,6 +132,11 @@ _REPORT_FIELDS_FTS_SQL = (
 
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _REPLACE_ATTEMPTS = 5
+_MANIFEST_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+_MANIFEST_SOURCE_HASH_RE = re.compile(r"[0-9a-f]{64}")
+_GENERATION_FILE_RE = re.compile(
+    r"innova_graph-[A-Za-z0-9][A-Za-z0-9._-]{0,31}-[0-9a-f]{16}\.sqlite"
+)
 
 
 @lru_cache(maxsize=1)
@@ -473,10 +479,30 @@ def publish_generation(
     except BaseException:
         _cleanup_temp(temp_path)
         raise
+    _prune_obsolete_generations(target_directory, generation_path.name)
     return generation_path, pointer_path
 
 
-def _resolve_manifest(path: Path) -> tuple[Path, str]:
+def _prune_obsolete_generations(directory: Path, keep_name: str) -> None:
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for candidate in entries:
+        if candidate.name == keep_name:
+            continue
+        if not _GENERATION_FILE_RE.fullmatch(candidate.name):
+            continue
+        try:
+            if _is_link_or_junction(candidate) or not candidate.is_file():
+                continue
+            candidate.unlink()
+        except OSError:
+            continue
+        _remove_sidecars(candidate)
+
+
+def _resolve_manifest(path: Path) -> tuple[Path, str, dict[str, str]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -487,13 +513,49 @@ def _resolve_manifest(path: Path) -> tuple[Path, str]:
         file_name = _validate_plain_filename(payload.get("file"))
     except KnowledgeGraphError as exc:
         raise KnowledgeGraphError("invalid graph manifest") from exc
+    schema_version = payload.get("schema_version")
+    if not isinstance(schema_version, str) or not _MANIFEST_VERSION_RE.fullmatch(
+        schema_version
+    ):
+        raise KnowledgeGraphError("invalid graph manifest")
+    if schema_version not in READABLE_SCHEMA_VERSIONS:
+        raise KnowledgeGraphSchemaError("graph schema version is incompatible")
+    source_hash = payload.get("source_hash")
+    if not isinstance(source_hash, str) or not _MANIFEST_SOURCE_HASH_RE.fullmatch(
+        source_hash
+    ):
+        raise KnowledgeGraphError("invalid graph manifest")
     candidate = path.parent / file_name
     if _is_link_or_junction(candidate):
         raise KnowledgeGraphError("graph generation must not be a symlink")
     if not candidate.exists() or not candidate.is_file():
         raise KnowledgeGraphError("graph generation is missing")
     uri = candidate.resolve().as_uri() + "?mode=ro&immutable=1"
-    return candidate, uri
+    return candidate, uri, {
+        "schema_version": schema_version,
+        "source_hash": source_hash,
+    }
+
+
+def _validate_manifest_generation(
+    connection: sqlite3.Connection, expected: dict[str, str]
+) -> None:
+    try:
+        row = connection.execute(
+            "SELECT schema_version, source_hash FROM kg_snapshots "
+            "WHERE snapshot_id = 1"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise KnowledgeGraphError("graph source is unreadable") from exc
+    if row is None:
+        raise KnowledgeGraphError("graph snapshot row is missing")
+    if (
+        row[0] not in READABLE_SCHEMA_VERSIONS
+        or row[0] != expected["schema_version"]
+    ):
+        raise KnowledgeGraphSchemaError("graph schema version is incompatible")
+    if row[1] != expected["source_hash"]:
+        raise KnowledgeGraphError("graph manifest source hash mismatch")
 
 
 def _read_status_from_connection(
@@ -597,14 +659,24 @@ def _open_readonly_connection(
     if not path.is_file():
         raise KnowledgeGraphError("graph path must be a regular file")
     if path.suffix.lower() == ".json":
-        _, uri = _resolve_manifest(path)
+        _, uri, expected = _resolve_manifest(path)
     else:
         uri = path.resolve().as_uri() + "?mode=ro"
+        expected = None
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=5.0)
     except sqlite3.Error as exc:
         raise KnowledgeGraphError("graph source is unavailable") from exc
     connection.row_factory = sqlite3.Row
+    if expected is not None:
+        try:
+            _validate_manifest_generation(connection, expected)
+        except BaseException:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+            raise
     return connection
 
 
