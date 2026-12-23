@@ -19,3 +19,10 @@ include = ["innova_reader*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "innova_reader.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live_sql: tests requiring live SQL Server",
+    "browser: browser tests",
+]

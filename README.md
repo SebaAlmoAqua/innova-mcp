@@ -1,6 +1,14 @@
-# Innova Reader MCP (`v1.1.0`)
+# Innova Reader MCP (`v1.2.0`)
 
 Servidor MCP (`stdio`) de **solo lectura** para explorar, diagnosticar y consultar la réplica histórica de Innova (`historico_magallanes`) sin abrir el cliente de escritorio ni exponer SQL arbitrario.
+
+## Novedades v1.2.0
+
+- **Anotaciones MCP (`I1`):** las 33 herramientas declaran `ToolAnnotations` (`readOnlyHint`, `idempotentHint`, `openWorldHint`) y las fallas devuelven `isError=true` preservando el payload estructurado.
+- **Obsolescencia de playbook (`I2`):** `verified_source_hash` se compara contra el `source_hash` activo del Knowledge Graph, con alternativa de solo lectura para snapshots legados.
+- **Escrituras serializadas de `IncidentMemory` (`I3`):** transacciones `BEGIN IMMEDIATE`, `busy_timeout=5000` y trigger `no_replace` para evitar reemplazos silenciosos.
+- **Endurecimiento de consultas y validación (`I4`–`I11`):** ventana acotada por `id` agrupado en `scale_events`, `obj_contains` con escape de `LIKE` y lookahead `scan_limit + 1`, cierre explícito de conexiones ODBC, etiquetas seguras de dispositivo/aplicación y rollups acotados, ascendencia de menú en `report_pivot_inspect`, escaneo de identificadores SQL con comillas dobles y rechazo de XML con DTD/ENTITY.
+- **CLI independiente `argparse`:** punto de entrada definido en `pyproject.toml` y ejecutable con `python -B -m innova_reader.cli`. En Windows corporativo con AppLocker/WDAC que bloquea shims sin firma como `Scripts\innova.exe`, invocar `python -B -m innova_reader.cli` funciona desde cualquier directorio tras `pip install -e .`.
 
 ## Novedades v1.1.0
 
@@ -29,11 +37,11 @@ flowchart TD
 
 ## Inicio rápido en Windows
 
-Desde la raíz del repositorio (Python 3.14):
+Desde la raíz del repositorio (Python 3.11+):
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e ".[test]"
 .\.venv\Scripts\python.exe -B -m innova_reader --demo
 ```
 
@@ -41,7 +49,7 @@ Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.ex
 
 ### CLI independiente (`innova`)
 
-El paquete incluye `pyproject.toml` con el punto de entrada `innova` (también ejecutable con `python -B -m innova_reader.cli`) sin dependencias adicionales (`argparse` estándar):
+El paquete incluye `pyproject.toml` con el punto de entrada `innova` (también ejecutable con `python -B -m innova_reader.cli`) sin dependencias adicionales (`argparse` estándar). En Windows corporativo con AppLocker/WDAC que bloquea shims sin firma como `Scripts\innova.exe`, `python -B -m innova_reader.cli` funciona desde cualquier directorio tras `pip install -e .`:
 
 ```powershell
 # Diagnóstico local de variables y stores (no abre SQL ni importa MCP)
