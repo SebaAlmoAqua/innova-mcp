@@ -1488,9 +1488,29 @@ def build_server(source: Source) -> MCPServer:
         reveal_source = pivot_diagnostics.report_source_reveal_allowed()
 
         def action() -> dict:
-            nodes = list(source.form(guiitem))
+            form_nodes = list(source.form(guiitem))
+            menu_index = getattr(source, "menu_index", None)
+            menu = getattr(source, "menu", None)
+            if callable(menu_index):
+                menu_loader = menu_index
+            elif callable(menu):
+                menu_loader = menu
+            else:
+                menu_loader = None
+            menu_nodes: list[Node] = []
+            if menu_loader is not None:
+                try:
+                    menu_nodes = list(menu_loader())
+                except AttributeError:
+                    menu_nodes = []
+            combined = list(
+                {
+                    node.guinode: node
+                    for node in [*menu_nodes, *form_nodes]
+                }.values()
+            )
             result = pivot_diagnostics.inspect_pivot_report(
-                nodes,
+                combined,
                 guiitem=guiitem,
                 include_source=include_source,
                 reveal_source=reveal_source,

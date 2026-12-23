@@ -4920,6 +4920,38 @@ class PivotInspectSource:
         return tuple(node for node in self.nodes if node.guiitem == guiitem)
 
 
+class PivotAncestrySource(PivotInspectSource):
+    """Source exposing form plus menu index and menu seams."""
+
+    def __init__(self, nodes=(), *, menu_index_nodes=(), menu_nodes=()):
+        super().__init__(nodes)
+        self.menu_index_nodes = tuple(menu_index_nodes)
+        self.menu_nodes = tuple(menu_nodes)
+        self.menu_index_calls = 0
+        self.menu_calls = 0
+
+    def menu_index(self):
+        self.menu_index_calls += 1
+        return self.menu_index_nodes
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.menu_nodes
+
+
+class PivotMenuOnlySource(PivotInspectSource):
+    """Source exposing form plus menu without a menu index."""
+
+    def __init__(self, nodes=(), *, menu_nodes=()):
+        super().__init__(nodes)
+        self.menu_nodes = tuple(menu_nodes)
+        self.menu_calls = 0
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.menu_nodes
+
+
 class SystemLogSource:
     """Source exposing the optional system log seam and gate."""
 
@@ -5151,6 +5183,88 @@ def test_report_pivot_inspect_tool_reveals_source_only_with_env_and_request(
         if column["column_name"] == "peso"
     )["totals_calculation"]
     assert totals["script_text"] == "e.DisplayText = 0"
+
+
+def _demo_pivot_xml():
+    return next(
+        node.xmldata
+        for node in demo_nodes()
+        if node.guiitem == REPORT_PIVOT_GUIITEM
+    )
+
+
+def test_report_pivot_inspect_resolves_menu_ancestry_from_menu_index():
+    folders = (
+        Node(940, None, 7, 10, True, "Informes"),
+        Node(945, 940, 7, 20, True, "Reportes"),
+    )
+    form_node = Node(
+        950,
+        945,
+        7,
+        30,
+        True,
+        "Pivot",
+        REPORT_PIVOT_GUIITEM,
+        "TFrmPivotReport",
+        _demo_pivot_xml(),
+    )
+    index_node = Node(
+        950, 945, 7, 30, True, "Pivot", REPORT_PIVOT_GUIITEM, "TFrmPivotReport", None
+    )
+    source = PivotAncestrySource(
+        nodes=(form_node,),
+        menu_index_nodes=(*folders, index_node),
+        menu_nodes=(Node(999, None, 7, 1, True, "Wrong Menu"),),
+    )
+
+    payload = counting_call(
+        source, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["sql_detected"] is True
+    assert payload["menu_paths"] == [
+        {
+            "guinode": 950,
+            "code": "TFrmPivotReport",
+            "name": "Pivot",
+            "path": ["Informes", "Reportes", "Pivot"],
+        }
+    ]
+    assert source.menu_index_calls == 1
+    assert source.menu_calls == 0
+
+
+def test_report_pivot_inspect_falls_back_to_menu_and_form_only_sources():
+    folders = (
+        Node(940, None, 7, 10, True, "Informes"),
+        Node(945, 940, 7, 20, True, "Reportes"),
+    )
+    form_node = Node(
+        950, 945, 7, 30, True, "Pivot", REPORT_PIVOT_GUIITEM, "TFrmPivotReport", None
+    )
+
+    menu_source = PivotMenuOnlySource(
+        nodes=(form_node,), menu_nodes=(*folders, form_node)
+    )
+    menu_payload = counting_call(
+        menu_source, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+    assert menu_payload["status"] == "ok"
+    assert menu_payload["menu_paths"][0]["path"] == [
+        "Informes",
+        "Reportes",
+        "Pivot",
+    ]
+    assert menu_source.menu_calls == 1
+
+    form_only = PivotInspectSource(nodes=(form_node,))
+    form_payload = counting_call(
+        form_only, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+    assert form_payload["status"] == "ok"
+    assert form_payload["menu_paths"][0]["path"] == ["Pivot"]
 
 
 @pytest.mark.parametrize(

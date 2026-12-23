@@ -1122,13 +1122,19 @@ def parse_system_log_errors_request(
 # --- safe application/component/exception extraction -------------------
 
 
+def _looks_like_host(prefix: str) -> bool:
+    # ponytail: digit/uppercase host heuristic; replace with explicit hostname allowlist if real hostnames lack both
+    return any(ch.isdigit() for ch in prefix) or prefix.isupper()
+
+
 def sanitize_application_name(raw_app: str | None) -> str | None:
     """Strip workstation hostnames and instance ids from ``application``.
 
     Real Innova values look like ``HOST01-WinUI/0 5.9.4.0`` or
-    ``HOST01-WsExportHandlerApplication/42 1.0``. Everything up to and
-    including the first ``-`` and the ``/<instance>`` suffix are removed so no
-    hostname ever reaches output. The result is bounded to 80 characters.
+    ``HOST01-WsExportHandlerApplication/42 1.0``. A hostname prefix before the
+    first ``-`` and the ``/<instance>`` suffix are removed so no hostname ever
+    reaches output, while ordinary hyphenated application names such as
+    ``Line-Controller`` are preserved. The result is bounded to 80 characters.
     """
     if not isinstance(raw_app, str):
         return None
@@ -1141,13 +1147,10 @@ def sanitize_application_name(raw_app: str | None) -> str | None:
         return None
     first = tokens[0]
     if "/" in first:
-        app_part, _instance = first.split("/", 1)
-        if "-" in app_part:
-            app_part = app_part.rsplit("-", 1)[1]
-        first = app_part
-    elif "-" in first:
-        remainder = first.rsplit("-", 1)[1]
-        if remainder and remainder[0].isalnum():
+        first = first.split("/", 1)[0]
+    if "-" in first:
+        prefix, remainder = first.rsplit("-", 1)
+        if _looks_like_host(prefix) and remainder and remainder[0].isalnum():
             first = remainder
     pieces = [first] + tokens[1:]
     cleaned = " ".join(pieces)
