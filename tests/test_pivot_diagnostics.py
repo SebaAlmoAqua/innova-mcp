@@ -787,6 +787,19 @@ def test_sanitize_application_name_strips_hostname_and_instance(raw, expected):
     assert sanitize_application_name(raw) == expected
 
 
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("Line-Controller 5.9.4.0", "Line-Controller 5.9.4.0"),
+        ("My-App", "My-App"),
+        ("HOST01-WinUI/0", "WinUI"),
+        ("PLANT-PC-01-WinUI", "WinUI"),
+    ],
+)
+def test_sanitize_application_name_preserves_normal_hyphenated_names(raw, expected):
+    assert sanitize_application_name(raw) == expected
+
+
 def test_sanitize_application_name_is_bounded_and_drops_unsafe_text():
     raw = f"{HOST_SENTINEL}-" + "A" * 300 + "/1 2.0"
     sanitized = sanitize_application_name(raw)
@@ -1393,7 +1406,7 @@ def test_adapter_system_log_errors_uses_bounds_and_fixed_safe_columns(monkeypatc
         isinstance(value, datetime) and value.tzinfo is None
         for value in final_params[3:5]
     )
-    assert cursor.fetchmany_limits[-1] == min(max(2 * 4, 2 + 1), 500)
+    assert cursor.fetchmany_limits[-1] == min(max(2 * 4, 2 + 1), 500) + 1
 
 
 def test_adapter_system_log_errors_returns_empty_without_final_query_when_no_bounds(

@@ -8,6 +8,7 @@ Windows authentication is used, so no credential is stored here.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -435,7 +436,7 @@ _SCALE_EVENTS_STATEMENT = (
     " '%Conversion failed when converting date and/or time from character string%'"
     " THEN 'sql_datetime_conversion' ELSE NULL END"
     " FROM dbo.base_log AS b"
-    " WHERE b.regtime >= ? AND b.regtime < ?"
+    " WHERE b.id BETWEEN ? AND ? AND b.regtime >= ? AND b.regtime < ?"
     " AND b.obj LIKE '%M2200TerminalController.%'"
     " AND b.message LIKE '%ScriptingError%'"
     " ORDER BY b.regtime, b.id"
@@ -477,6 +478,16 @@ class OrderLineLimitError(RuntimeError):
                 " cap; narrow the date or lot filters and retry."
             )
         )
+
+
+@contextmanager
+def _managed_connection(connection: Any):
+    try:
+        yield connection
+    finally:
+        close = getattr(connection, "close", None)
+        if callable(close):
+            close()
 
 
 def connection_string() -> str | None:
@@ -1245,7 +1256,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if params:
                     cursor.execute(statement, list(params))
@@ -1268,7 +1279,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return action(cursor)
         except pyodbc.Error as exc:
@@ -1315,7 +1326,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 for start in range(0, len(unique), _XML_CHUNK_SIZE):
                     chunk = unique[start : start + _XML_CHUNK_SIZE]
@@ -1372,7 +1383,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 cursor.execute(statement, list(params))
                 return fetch(cursor)
@@ -1538,7 +1549,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = PRODUCT_360_QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return self._product_360_with_cursor(cursor, request)
         except pyodbc.Error as exc:
@@ -2260,7 +2271,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return read_sap_packing_records(
                     cursor, start, end, max_rows
@@ -2358,7 +2369,8 @@ class SqlCatalog:
                 )
             normalized_obj = stripped
 
-        top_limit = min(max(max_rows * 4, max_rows + 1), 500)
+        # ponytail: fixed 4x scan lookahead capped at 500; adjust only with measured query evidence
+        scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
         logtype_value = pivot_diagnostics.logtype_code(logtype)
         try:
             import pyodbc
@@ -2371,7 +2383,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = SYSTEM_LOG_ERRORS_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 bounds = find_regtime_id_bounds(
                     cursor, "dbo.base_log", parsed_start, parsed_end
@@ -2386,7 +2398,7 @@ class SqlCatalog:
                     " AND regtime >= ? AND regtime < ?"
                 )
                 params: list[Any] = [
-                    top_limit,
+                    scan_limit + 1,
                     lower_id,
                     upper_id,
                     parsed_start,
@@ -2396,16 +2408,17 @@ class SqlCatalog:
                     statement += " AND logtype = ?"
                     params.append(logtype_value)
                 if normalized_obj is not None:
-                    statement += " AND obj LIKE ?"
-                    params.append(f"%{normalized_obj}%")
+                    statement += " AND obj LIKE ? ESCAPE '\\'"
+                    params.append(f"%{escape_like(normalized_obj)}%")
                 statement += " ORDER BY id DESC"
                 cursor.execute(statement, params)
                 fetchmany = getattr(cursor, "fetchmany", None)
                 if callable(fetchmany):
-                    rows = list(fetchmany(top_limit))
+                    rows = list(fetchmany(scan_limit + 1))
                 else:
-                    rows = list(cursor.fetchall())[:top_limit]
-                truncated = len(rows) >= top_limit
+                    rows = list(cursor.fetchall())[: scan_limit + 1]
+                truncated = len(rows) > scan_limit
+                rows = rows[:scan_limit]
                 return [
                     _system_log_record(row) for row in rows
                 ], truncated
@@ -2463,10 +2476,20 @@ class SqlCatalog:
             raise ValueError(
                 f"limit must be an integer between 1 and {MAX_SCALE_EVENT_LIMIT}"
             )
-        params = (limit, _plant_naive(start), _plant_naive(end))
+        start_naive = _plant_naive(start)
+        end_naive = _plant_naive(end)
 
         def action(cursor: Any) -> tuple[ScaleEvent, ...]:
-            cursor.execute(_SCALE_EVENTS_STATEMENT, list(params))
+            bounds = find_regtime_id_bounds(
+                cursor, "dbo.base_log", start_naive, end_naive
+            )
+            if bounds is None:
+                return ()
+            lower_id, upper_id = bounds
+            cursor.execute(
+                _SCALE_EVENTS_STATEMENT,
+                [limit, lower_id, upper_id, start_naive, end_naive],
+            )
             rows = cursor.fetchmany(limit)
             events: list[ScaleEvent] = []
             for row in rows:
@@ -2552,7 +2575,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = OBSERVABILITY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if request.source in ("all", "ws_staging"):
                     bounds = find_regtime_id_bounds(
@@ -2714,7 +2737,10 @@ class SqlCatalog:
         alarm_records: list[AlarmEventRecord] = []
         device_records: list[DeviceLogRecord] = []
         truncated = False
-        top_limit = min(max(request.max_rows * 4, request.max_rows + 1), 500)
+        # ponytail: fixed 4x scan lookahead capped at 500; adjust only with measured query evidence
+        scan_limit = min(
+            max(request.max_rows * 4, request.max_rows + 1), 500
+        )
         try:
             connection = pyodbc.connect(
                 self._connection_string,
@@ -2722,7 +2748,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = OBSERVABILITY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 if request.source in ("all", "alarms"):
                     bounds = find_regtime_id_bounds(
@@ -2735,7 +2761,7 @@ class SqlCatalog:
                         lower_id, upper_id = bounds
                         statement = _ALARM_EVENT_STATEMENT
                         params: list[Any] = [
-                            top_limit,
+                            scan_limit + 1,
                             lower_id,
                             upper_id,
                             parsed_start,
@@ -2748,9 +2774,10 @@ class SqlCatalog:
                             params.append(request.alarm_id)
                         statement += " ORDER BY e.id DESC"
                         cursor.execute(statement, params)
-                        rows = _fetch_bounded_rows(cursor, top_limit)
-                        if len(rows) >= top_limit:
+                        rows = _fetch_bounded_rows(cursor, scan_limit + 1)
+                        if len(rows) > scan_limit:
                             truncated = True
+                        rows = rows[:scan_limit]
                         alarm_records = [
                             _alarm_event_record(row) for row in rows
                         ]
@@ -2766,7 +2793,7 @@ class SqlCatalog:
                         lower_id, upper_id = bounds
                         statement = _DEVICE_LOG_STATEMENT
                         params = [
-                            top_limit,
+                            scan_limit + 1,
                             lower_id,
                             upper_id,
                             parsed_start,
@@ -2777,9 +2804,10 @@ class SqlCatalog:
                             params.append(request.device_id)
                         statement += " ORDER BY l.id DESC"
                         cursor.execute(statement, params)
-                        rows = _fetch_bounded_rows(cursor, top_limit)
-                        if len(rows) >= top_limit:
+                        rows = _fetch_bounded_rows(cursor, scan_limit + 1)
+                        if len(rows) > scan_limit:
                             truncated = True
+                        rows = rows[:scan_limit]
                         device_records = [
                             _device_log_record(row) for row in rows
                         ]
@@ -2810,7 +2838,7 @@ class SqlCatalog:
                 timeout=CONNECTION_TIMEOUT,
             )
             connection.timeout = prepared.spec.query_timeout_seconds
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 return execute_bounded_cursor(
                     cursor,
@@ -2854,7 +2882,7 @@ class SqlCatalog:
                 self._connection_string, readonly=True, timeout=CONNECTION_TIMEOUT
             )
             connection.timeout = QUERY_TIMEOUT
-            with connection:
+            with _managed_connection(connection):
                 cursor = connection.cursor()
                 cursor.execute(statement, list(params))
                 fetched = cursor.fetchmany(max_rows + 1)

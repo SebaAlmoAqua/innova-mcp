@@ -15,6 +15,7 @@ Two Innova columns are easy to confuse and are kept apart here:
 from __future__ import annotations
 
 import html
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
@@ -24,6 +25,7 @@ MENU_GUI = 1
 """Category value shared by every main menu row (``gui`` is not a form id)."""
 
 _MAX_ESCAPE_LAYERS = 4
+_FORBIDDEN_DECLARATION = re.compile(r"<!(?:doctype|entity)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,9 @@ def _name(element: ET.Element) -> str:
 def _parse_document(text: str) -> ET.Element | None:
     candidate = text.strip()
     for _ in range(_MAX_ESCAPE_LAYERS):
+        # ponytail: 4-line declaration guard mirrors pivot_diagnostics to avoid import cycle; extract if a third XML parser appears
+        if _FORBIDDEN_DECLARATION.search(candidate):
+            return None
         try:
             return ET.fromstring(candidate)
         except ET.ParseError:

@@ -57,7 +57,8 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _COLUMNS = (
     "revision_id, route_key, revision, status, term_code, context_code, "
     "route_kind, target_ref, target_field, verified_sql_sha256, "
-    "verified_snapshot_id, evidence_ref, decided_by, recorded_at"
+    "verified_source_hash, verified_snapshot_id, evidence_ref, decided_by, "
+    "recorded_at"
 )
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS playbook_route_revisions (
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS playbook_route_revisions (
     target_ref TEXT NOT NULL,
     target_field TEXT,
     verified_sql_sha256 TEXT,
+    verified_source_hash TEXT,
     verified_snapshot_id INTEGER,
     evidence_ref TEXT NOT NULL,
     decided_by TEXT NOT NULL CHECK (decided_by IN ('agent', 'human')),
@@ -87,6 +89,13 @@ CREATE TABLE IF NOT EXISTS playbook_route_revisions (
         OR (
             length(verified_sql_sha256) = 64
             AND verified_sql_sha256 NOT GLOB '*[^0-9a-f]*'
+        )
+    ),
+    CHECK (
+        verified_source_hash IS NULL
+        OR (
+            length(verified_source_hash) = 64
+            AND verified_source_hash NOT GLOB '*[^0-9a-f]*'
         )
     )
 );
@@ -184,12 +193,14 @@ def _validate_optional_target_field(value: object) -> str | None:
     return validated
 
 
-def _validate_optional_sha256(value: object) -> str | None:
+def _validate_optional_sha256(
+    value: object, *, field: str = "verified_sql_sha256"
+) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
         raise PlaybookValidationError(
-            "verified_sql_sha256 must be a lowercase SHA-256 hex digest"
+            f"{field} must be a lowercase SHA-256 hex digest"
         )
     return value
 
@@ -337,6 +348,7 @@ def validate_record_request(
     status: str = "pending",
     target_field: str | None = None,
     verified_sql_sha256: str | None = None,
+    verified_source_hash: str | None = None,
     verified_snapshot_id: int | None = None,
     decided_by: str | None = None,
 ) -> dict[str, Any]:
@@ -350,6 +362,9 @@ def validate_record_request(
     validated_target_ref = _validate_ref("target_ref", target_ref)
     validated_target_field = _validate_optional_target_field(target_field)
     validated_sha256 = _validate_optional_sha256(verified_sql_sha256)
+    validated_source_hash = _validate_optional_sha256(
+        verified_source_hash, field="verified_source_hash"
+    )
     validated_snapshot_id = _validate_optional_snapshot_id(
         verified_snapshot_id
     )
@@ -378,6 +393,7 @@ def validate_record_request(
         "target_ref": validated_target_ref,
         "target_field": validated_target_field,
         "verified_sql_sha256": validated_sha256,
+        "verified_source_hash": validated_source_hash,
         "verified_snapshot_id": validated_snapshot_id,
         "evidence_ref": validated_evidence_ref,
         "status": status,
@@ -402,6 +418,7 @@ def record_playbook_route(
     status: str = "pending",
     target_field: str | None = None,
     verified_sql_sha256: str | None = None,
+    verified_source_hash: str | None = None,
     verified_snapshot_id: int | None = None,
     decided_by: str | None = None,
 ) -> dict[str, Any]:
@@ -419,6 +436,9 @@ def record_playbook_route(
     validated_target_ref = _validate_ref("target_ref", target_ref)
     validated_target_field = _validate_optional_target_field(target_field)
     validated_sha256 = _validate_optional_sha256(verified_sql_sha256)
+    validated_source_hash = _validate_optional_sha256(
+        verified_source_hash, field="verified_source_hash"
+    )
     validated_snapshot_id = _validate_optional_snapshot_id(
         verified_snapshot_id
     )
@@ -450,6 +470,17 @@ def record_playbook_route(
     connection = sqlite3.connect(str(path), isolation_level=None)
     try:
         connection.executescript(_SCHEMA_SQL)
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(playbook_route_revisions)"
+            ).fetchall()
+        }
+        if "verified_source_hash" not in columns:
+            connection.execute(
+                "ALTER TABLE playbook_route_revisions "
+                "ADD COLUMN verified_source_hash TEXT"
+            )
         connection.execute("BEGIN IMMEDIATE")
         try:
             row = connection.execute(
@@ -463,8 +494,9 @@ def record_playbook_route(
                 "INSERT INTO playbook_route_revisions ("
                 "route_key, revision, status, term_code, context_code, "
                 "route_kind, target_ref, target_field, verified_sql_sha256, "
-                "verified_snapshot_id, evidence_ref, decided_by, recorded_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "verified_source_hash, verified_snapshot_id, evidence_ref, "
+                "decided_by, recorded_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     validated_route_key,
                     revision,
@@ -475,6 +507,7 @@ def record_playbook_route(
                     validated_target_ref,
                     validated_target_field,
                     validated_sha256,
+                    validated_source_hash,
                     validated_snapshot_id,
                     validated_evidence_ref,
                     decided_by,
@@ -499,6 +532,7 @@ def record_playbook_route(
         "target_ref": validated_target_ref,
         "target_field": validated_target_field,
         "verified_sql_sha256": validated_sha256,
+        "verified_source_hash": validated_source_hash,
         "verified_snapshot_id": validated_snapshot_id,
         "evidence_ref": validated_evidence_ref,
         "decided_by": decided_by,
@@ -508,8 +542,18 @@ def record_playbook_route(
 
 
 def _snapshot_status(
-    verified_snapshot_id: int | None, current_snapshot_id: int | None
+    verified_snapshot_id: int | None,
+    current_snapshot_id: int | None,
+    *,
+    verified_source_hash: str | None = None,
+    current_source_hash: str | None = None,
 ) -> str:
+    if verified_source_hash is not None:
+        if current_source_hash is None:
+            return "unverified"
+        if verified_source_hash == current_source_hash:
+            return "current"
+        return "stale"
     if verified_snapshot_id is None or current_snapshot_id is None:
         return "unverified"
     if verified_snapshot_id == current_snapshot_id:
@@ -518,11 +562,17 @@ def _snapshot_status(
 
 
 def _row_to_item(
-    row: sqlite3.Row, current_snapshot_id: int | None
+    row: sqlite3.Row,
+    current_snapshot_id: int | None,
+    current_source_hash: str | None,
 ) -> dict[str, Any]:
     verified_snapshot_id = row["verified_snapshot_id"]
+    verified_source_hash = row["verified_source_hash"]
     snapshot_status = _snapshot_status(
-        verified_snapshot_id, current_snapshot_id
+        verified_snapshot_id,
+        current_snapshot_id,
+        verified_source_hash=verified_source_hash,
+        current_source_hash=current_source_hash,
     )
     return {
         "route_key": row["route_key"],
@@ -534,6 +584,7 @@ def _row_to_item(
         "target_ref": row["target_ref"],
         "target_field": row["target_field"],
         "verified_sql_sha256": row["verified_sql_sha256"],
+        "verified_source_hash": verified_source_hash,
         "verified_snapshot_id": verified_snapshot_id,
         "evidence_ref": row["evidence_ref"],
         "decided_by": row["decided_by"],
@@ -583,6 +634,7 @@ def search_playbook_routes(
     route_kind: str | None = None,
     limit: int = DEFAULT_SEARCH_LIMIT,
     current_snapshot_id: int | None = None,
+    current_source_hash: str | None = None,
 ) -> dict[str, Any] | None:
     validated_term = (
         None if term is None else _normalize_code("term", term)
@@ -601,6 +653,9 @@ def search_playbook_routes(
     validated_current_snapshot = _validate_optional_snapshot_id(
         current_snapshot_id
     )
+    validated_current_source_hash = _validate_optional_sha256(
+        current_source_hash, field="current_source_hash"
+    )
     path = _validate_local_path(db_path)
     if not path.exists():
         return None
@@ -617,8 +672,21 @@ def search_playbook_routes(
         ).fetchone()
         if table is None:
             return None
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(playbook_route_revisions)"
+            ).fetchall()
+        }
+        selected_columns = (
+            _COLUMNS
+            if "verified_source_hash" in columns
+            else _COLUMNS.replace(
+                "verified_source_hash", "NULL AS verified_source_hash"
+            )
+        )
         rows = connection.execute(
-            f"SELECT {_COLUMNS} FROM playbook_route_revisions r "
+            f"SELECT {selected_columns} FROM playbook_route_revisions r "
             "WHERE r.status = 'confirmed' AND r.revision = ("
             "SELECT MAX(m.revision) FROM playbook_route_revisions m "
             "WHERE m.route_key = r.route_key"
@@ -629,7 +697,9 @@ def search_playbook_routes(
 
     matched: list[dict[str, Any]] = []
     for row in rows:
-        item = _row_to_item(row, validated_current_snapshot)
+        item = _row_to_item(
+            row, validated_current_snapshot, validated_current_source_hash
+        )
         if _route_matches(
             item,
             term=validated_term,
@@ -701,6 +771,7 @@ def demo_playbook_routes() -> tuple[dict[str, Any], ...]:
                 "target_ref": target_ref,
                 "target_field": target_field,
                 "verified_sql_sha256": None,
+                "verified_source_hash": None,
                 "verified_snapshot_id": None,
                 "evidence_ref": evidence_ref,
                 "decided_by": HUMAN_DECISION,

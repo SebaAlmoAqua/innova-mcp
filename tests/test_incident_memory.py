@@ -1,4 +1,6 @@
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -698,3 +700,98 @@ def test_incident_memory_warning_states_precedent_not_root_cause():
     assert "historical precedent only" in INCIDENT_MEMORY_WARNING
     assert "never proves the root cause" in INCIDENT_MEMORY_WARNING
     assert "human-confirmed latest revisions" in INCIDENT_MEMORY_WARNING
+
+
+_INCIDENT_COLUMNS = (
+    "case_id, revision, status, component, operation, error_code, "
+    "evidence_ref, cause_code, resolution_code, decided_by, recorded_at"
+)
+
+
+def test_concurrent_writer_serializes_behind_begin_immediate(tmp_path):
+    database = tmp_path / "incidents.sqlite3"
+    ready = threading.Event()
+    locked = threading.Event()
+    result = {}
+    errors = []
+
+    def writer():
+        try:
+            with IncidentMemory(database) as memory:
+                ready.set()
+                assert locked.wait(timeout=5)
+                result["revision"] = memory.record_pending(
+                    "case_x", signature(), "ev_001"
+                )
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    worker = threading.Thread(target=writer)
+    worker.start()
+    try:
+        assert ready.wait(timeout=5)
+        connection = sqlite3.connect(database)
+        try:
+            connection.isolation_level = None
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                f"INSERT INTO incident_case_revisions ({_INCIDENT_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "case_x",
+                    1,
+                    "pending",
+                    "scale",
+                    "weigh",
+                    "script_error",
+                    "ev_000",
+                    None,
+                    None,
+                    None,
+                    "2026-12-14T00:00:00+00:00",
+                ),
+            )
+            locked.set()
+            time.sleep(0.15)
+            connection.execute("COMMIT")
+        finally:
+            connection.close()
+        worker.join(timeout=10)
+    finally:
+        if worker.is_alive():
+            worker.join(timeout=1)
+
+    assert errors == []
+    assert not worker.is_alive()
+    recorded = result["revision"]
+    assert recorded.case_id == "case_x"
+    assert recorded.revision == 2
+
+
+def test_insert_or_replace_cannot_replace_existing_revision(tmp_path):
+    database = tmp_path / "incidents.sqlite3"
+    with IncidentMemory(database) as memory:
+        memory.record_pending("case_001", signature(), "ev_001")
+
+    connection = sqlite3.connect(database)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                f"INSERT OR REPLACE INTO incident_case_revisions "
+                f"({_INCIDENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "case_001",
+                    1,
+                    "pending",
+                    "scale",
+                    "weigh",
+                    "script_error",
+                    "ev_002",
+                    None,
+                    None,
+                    None,
+                    "2026-12-14T00:00:00+00:00",
+                ),
+            )
+    finally:
+        connection.close()

@@ -23,7 +23,9 @@ shortest-path traversal. Run with ``--demo`` for the synthetic catalog.
 from __future__ import annotations
 
 import argparse
+import functools
 import inspect
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -31,6 +33,7 @@ from datetime import datetime
 from typing import Annotated, Any, Callable, Protocol, Sequence
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BeforeValidator, WithJsonSchema
 
 from . import (
@@ -72,6 +75,7 @@ from .demo import (
 )
 from .device_status import SQL_INT_MAX, DeviceStatusError, get_device_status
 from .sql_catalog import SqlColumn, SqlRowCount, SqlTable
+from .tool_meta import TOOL_HINTS
 
 CROSS_REPORT_WARNING = (
     "Read-only historical NOLOCK query against the replica; not a transactional "
@@ -257,7 +261,9 @@ INSTRUCTIONS = (
     "innova_graph_search. In --demo it runs the pure traversal over the "
     "synthetic mini-graph without touching INNOVA_GRAPH_DB. The graph is a "
     "derived historical structural index that may be stale and never proves "
-    "live runtime state or root cause."
+    "live runtime state or root cause. For CLI vs MCP routing, preflight "
+    "doctor, and export recipes (python -B -m innova_reader.cli), consult the "
+    "innova-cli-vs-mcp and innova-magallanes-ops skills."
 )
 
 
@@ -271,6 +277,38 @@ _ToolInt = Annotated[int, BeforeValidator(_reject_boolean_as_invalid_int)]
 # Preserve the raw JSON value so the tool validates booleans strictly instead
 # of accepting pydantic's lax string/int-to-bool coercion.
 _ToolBool = Annotated[Any, WithJsonSchema({"type": "boolean"})]
+
+# ponytail: annotations + payload-preserving isError only; add outputSchema/structuredContent only when a typed client requires it
+_ERROR_STATUSES = frozenset(
+    {"source_error", "source_timeout", "source_unavailable", "unavailable", "error"}
+)
+
+
+def _wrap_tool_result(payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        return payload
+    is_error = bool(payload.get("error")) or (
+        payload.get("status") in _ERROR_STATUSES
+    )
+    if not is_error:
+        return payload
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps(payload, indent=2, ensure_ascii=False),
+            )
+        ],
+        is_error=True,
+    )
+
+
+def _tool_result(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return _wrap_tool_result(func(*args, **kwargs))
+
+    return wrapper
 
 
 def _accepts_log_filters(callable_obj: Callable[..., Any]) -> bool:
@@ -455,28 +493,35 @@ class _Unconfigured:
         raise CatalogUnavailable(self._detail)
 
 
-def _current_kg_snapshot_id() -> int | None:
-    """Return the current local graph snapshot id, or None when unreadable."""
+def _current_kg_snapshot_identity() -> tuple[int | None, str | None]:
+    """Return the active local graph snapshot id and source hash, or Nones."""
     try:
         path = kg_model.resolve_graph_path()
     except Exception:
-        return None
+        return None, None
     if path is None:
-        return None
+        return None, None
     try:
         status = kg_sqlite.read_graph_status(path)
     except Exception:
-        return None
+        return None, None
     if not isinstance(status, Mapping):
-        return None
+        return None, None
     snapshot_id = status.get("snapshot_id")
     if (
         isinstance(snapshot_id, bool)
         or not isinstance(snapshot_id, int)
         or snapshot_id < 1
     ):
-        return None
-    return snapshot_id
+        snapshot_id = None
+    source_hash = status.get("source_hash")
+    if (
+        not isinstance(source_hash, str)
+        or len(source_hash) != 64
+        or any(character not in "0123456789abcdef" for character in source_hash)
+    ):
+        source_hash = None
+    return snapshot_id, source_hash
 
 
 def build_server(source: Source) -> MCPServer:
@@ -505,8 +550,10 @@ def build_server(source: Source) -> MCPServer:
         return source.menu()
 
     @server.tool(
-        description="Page the active Innova menu tree in display order, with depth and ancestry path."
+        description="Page the active Innova menu tree in display order, with depth and ancestry path.",
+        annotations=ToolAnnotations(**TOOL_HINTS["menu_list"]),
     )
+    @_tool_result
     def menu_list(page: int = 1, page_size: int = 25) -> dict:
         def action() -> dict:
             nodes, xml_loader = menu_source()
@@ -517,8 +564,10 @@ def build_server(source: Source) -> MCPServer:
         return safe(action)
 
     @server.tool(
-        description="Search active Innova menu nodes by display name or form class."
+        description="Search active Innova menu nodes by display name or form class.",
+        annotations=ToolAnnotations(**TOOL_HINTS["menu_search"]),
     )
+    @_tool_result
     def menu_search(query: str, page: int = 1, page_size: int = 25) -> dict:
         def action() -> dict:
             nodes, xml_loader = menu_source()
@@ -533,8 +582,10 @@ def build_server(source: Source) -> MCPServer:
             "Resolve a shared form and its report fields from a form item id "
             "(guiitem) or a menu node id (guinode). gui is the row category "
             "and is not a form id."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["form_lookup"]),
     )
+    @_tool_result
     def form_lookup(guiitem: int | None = None, guinode: int | None = None) -> dict:
         def resolve() -> dict:
             target = guiitem
@@ -565,8 +616,10 @@ def build_server(source: Source) -> MCPServer:
             "Inspect the verified historical Cosecha definition for guiitem 285: "
             "typed lot and registration filters plus SQL SHA-256 and length. "
             "Full SQL requires local opt-in and include_sql=true; it is never executed."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["cosecha_definition"]),
     )
+    @_tool_result
     def cosecha_definition(include_sql: bool = False) -> dict:
         def inspect() -> dict:
             try:
@@ -595,8 +648,10 @@ def build_server(source: Source) -> MCPServer:
             "validated parameterized filters. Requires local INNOVA_COSECHA_RUN "
             "opt-in; accepts a server-local registration window and/or a lot, "
             "with a bounded row limit. Never returns SQL text."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["cosecha_run"]),
     )
+    @_tool_result
     def cosecha_run(
         start: str | None = None,
         end: str | None = None,
@@ -662,8 +717,10 @@ def build_server(source: Source) -> MCPServer:
             "Page read-only SQL Server table metadata from sys.tables with "
             "optional schema and table-name filters. Metadata only; there is "
             "no arbitrary SQL endpoint."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["sql_tables"]),
     )
+    @_tool_result
     def sql_tables(
         query: str | None = None,
         schema: str | None = None,
@@ -692,8 +749,10 @@ def build_server(source: Source) -> MCPServer:
         description=(
             "Read read-only SQL Server column metadata for one table from "
             "sys.columns, with bounded pagination."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["sql_columns"]),
     )
+    @_tool_result
     def sql_columns(
         table: str,
         schema: str = sql_catalog.DEFAULT_SCHEMA,
@@ -720,8 +779,10 @@ def build_server(source: Source) -> MCPServer:
         description=(
             "Return an approximate row count for one table from "
             "sys.partitions (index_id IN (0, 1)), not an exact COUNT(*)."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["sql_count"]),
     )
+    @_tool_result
     def sql_count(
         table: str,
         schema: str = sql_catalog.DEFAULT_SCHEMA,
@@ -745,8 +806,10 @@ def build_server(source: Source) -> MCPServer:
             "Page read-only historical replica materials with optional "
             "packaging lines. Bounded, parameterized lookup; verify live "
             "Innova before operational changes."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["material_lookup"]),
     )
+    @_tool_result
     def material_lookup(
         query: str | None = None,
         code: str | None = None,
@@ -782,8 +845,10 @@ def build_server(source: Source) -> MCPServer:
             "Page read-only historical replica production orders with "
             "optional bounded order lines. Bounded, parameterized lookup; "
             "verify live Innova before operational changes."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["order_lookup"]),
     )
+    @_tool_result
     def order_lookup(
         code: str | None = None,
         order: _ToolInt | None = None,
@@ -823,8 +888,10 @@ def build_server(source: Source) -> MCPServer:
             "Page read-only historical replica lots, newest first. Bounded, "
             "parameterized lookup; verify live Innova before operational "
             "changes."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["lot_lookup"]),
     )
+    @_tool_result
     def lot_lookup(
         lot: _ToolInt | None = None,
         code: str | None = None,
@@ -861,8 +928,10 @@ def build_server(source: Source) -> MCPServer:
             "(proc_layouts; metadata only, never XML or binary). Ambiguous "
             "codes return candidates without reading children. Verify live "
             "Innova before operational changes."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["product_360"]),
     )
+    @_tool_result
     def product_360(
         material_id: _ToolInt | None = None,
         code: str | None = None,
@@ -896,8 +965,10 @@ def build_server(source: Source) -> MCPServer:
             "item (guiitem) or menu node (guinode): statement kind, tables, "
             "filters, metrics, findings and SHA-256 optimization status. "
             "Generic across forms; never returns or executes SQL text."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["report_analyze"]),
     )
+    @_tool_result
     def report_analyze(
         guiitem: _ToolInt | None = None, guinode: _ToolInt | None = None
     ) -> dict:
@@ -978,8 +1049,10 @@ def build_server(source: Source) -> MCPServer:
             "INNOVA_COSECHA_RUN opt-in and join its rows one-to-one by lot with "
             "lot master records and pre-aggregated order lines. Refuses grain "
             "fan-out; never returns SQL text."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["lot_cross_report"]),
     )
+    @_tool_result
     def lot_cross_report(
         start: str | None = None,
         end: str | None = None,
@@ -1118,8 +1191,10 @@ def build_server(source: Source) -> MCPServer:
             "--demo returns deterministic synthetic Spanish script-error "
             "evidence marked demo=true. Raw messages and SQL are never "
             "returned."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["scale_incident_search"]),
     )
+    @_tool_result
     def scale_incident_search(
         start: str,
         end: str,
@@ -1153,8 +1228,10 @@ def build_server(source: Source) -> MCPServer:
             "mapping, raw messages, a specific box, a successful print, live "
             "connectivity or root cause. In --demo links the explicit "
             "synthetic numeric event example 1042."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["scale_incident_context"]),
     )
+    @_tool_result
     def scale_incident_context(
         event_ref: str,
         lookback_hours: _ToolInt,
@@ -1258,8 +1335,10 @@ def build_server(source: Source) -> MCPServer:
             "connectivity; no device is contacted. Addresses are omitted "
             "unless INNOVA_DEVICE_ADDRESSES opt-in is set, and only validated "
             "IPv4 values are ever exposed."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["device_inventory"]),
     )
+    @_tool_result
     def device_inventory(
         query: str | None = None,
         device_id: _ToolInt | None = None,
@@ -1300,8 +1379,10 @@ def build_server(source: Source) -> MCPServer:
             "diagnoses fault codes. In --demo returns synthetic evidence "
             "marked demo=true. Raw printer text, event info and addresses are "
             "never returned."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["device_status"]),
     )
+    @_tool_result
     def device_status(device_id: _ToolInt) -> dict:
         source_callable = getattr(source, "device_status", None)
         if callable(source_callable):
@@ -1329,8 +1410,10 @@ def build_server(source: Source) -> MCPServer:
             "opt-in; otherwise returns source_unavailable with demo=false and "
             "never falls back to demo. Does not prove a hardware or cable "
             "fault."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["sap_packing_incidents"]),
     )
+    @_tool_result
     def sap_packing_incidents(
         start: str,
         end: str,
@@ -1391,8 +1474,10 @@ def build_server(source: Source) -> MCPServer:
             "findings. Raw SQL and script text are returned only when BOTH "
             "include_source=true and local INNOVA_REPORT_REVEAL_SOURCE opt-in "
             "are set. DTD/ENTITY XML is rejected; errors never echo raw XML."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["report_pivot_inspect"]),
     )
+    @_tool_result
     def report_pivot_inspect(
         guiitem: _ToolInt, include_source: _ToolBool = False
     ) -> dict:
@@ -1405,9 +1490,29 @@ def build_server(source: Source) -> MCPServer:
         reveal_source = pivot_diagnostics.report_source_reveal_allowed()
 
         def action() -> dict:
-            nodes = list(source.form(guiitem))
+            form_nodes = list(source.form(guiitem))
+            menu_index = getattr(source, "menu_index", None)
+            menu = getattr(source, "menu", None)
+            if callable(menu_index):
+                menu_loader = menu_index
+            elif callable(menu):
+                menu_loader = menu
+            else:
+                menu_loader = None
+            menu_nodes: list[Node] = []
+            if menu_loader is not None:
+                try:
+                    menu_nodes = list(menu_loader())
+                except AttributeError:
+                    menu_nodes = []
+            combined = list(
+                {
+                    node.guinode: node
+                    for node in [*menu_nodes, *form_nodes]
+                }.values()
+            )
             result = pivot_diagnostics.inspect_pivot_report(
-                nodes,
+                combined,
                 guiitem=guiitem,
                 include_source=include_source,
                 reveal_source=reveal_source,
@@ -1438,8 +1543,10 @@ def build_server(source: Source) -> MCPServer:
             "returned. Historical reads use an O(log N) clustered-PK id-bound "
             "seek and require INNOVA_SYSTEM_LOGS opt-in; otherwise they "
             "return source_unavailable with demo=false without demo fallback."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["innova_log_errors"]),
     )
+    @_tool_result
     def innova_log_errors(
         start: str,
         end: str,
@@ -1532,8 +1639,10 @@ def build_server(source: Source) -> MCPServer:
             "Historical reads use O(log N) clustered-PK id bounds and require "
             "INNOVA_INTEGRATION_LOGS opt-in; otherwise they return "
             "source_unavailable with demo=false without demo fallback."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["integration_errors"]),
     )
+    @_tool_result
     def integration_errors(
         start: str,
         end: str,
@@ -1640,8 +1749,10 @@ def build_server(source: Source) -> MCPServer:
             "root cause. Historical reads use O(log N) clustered-PK id bounds "
             "and require INNOVA_ALARM_LOGS opt-in; otherwise they return "
             "source_unavailable with demo=false without demo fallback."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["device_alarm_errors"]),
     )
+    @_tool_result
     def device_alarm_errors(
         start: str,
         end: str,
@@ -1736,8 +1847,10 @@ def build_server(source: Source) -> MCPServer:
             "In --demo returns deterministic synthetic confirmed precedent "
             "marked demo=true. Prior precedent is historical only and never "
             "proves the current root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["incident_memory_search"]),
     )
+    @_tool_result
     def incident_memory_search(
         case_id: str | None = None,
         component: str | None = None,
@@ -1812,8 +1925,10 @@ def build_server(source: Source) -> MCPServer:
             "confirmed/rejected require structured cause_code and "
             "resolution_code plus decided_by=human. Prior precedent is "
             "historical only and never proves current root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["incident_memory_record"]),
     )
+    @_tool_result
     def incident_memory_record(
         case_id: str,
         component: str,
@@ -1907,8 +2022,10 @@ def build_server(source: Source) -> MCPServer:
             "demo=true without touching INNOVA_PLAYBOOK_DB. Routes are local "
             "operational routing hints only and never prove live Innova state "
             "or authorize SQL execution."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["playbook_search"]),
     )
+    @_tool_result
     def playbook_search(
         term: str | None = None,
         context: str | None = None,
@@ -1951,10 +2068,14 @@ def build_server(source: Source) -> MCPServer:
         if db_path is None:
             return unavailable("source_unavailable")
         try:
+            current_snapshot_id, current_source_hash = (
+                _current_kg_snapshot_identity()
+            )
             result = playbook.search_playbook_routes(
                 db_path,
                 **validated,
-                current_snapshot_id=_current_kg_snapshot_id(),
+                current_snapshot_id=current_snapshot_id,
+                current_source_hash=current_source_hash,
             )
         except playbook.PlaybookValidationError as exc:
             return {"error": "invalid_request", "detail": str(exc)}
@@ -1976,8 +2097,10 @@ def build_server(source: Source) -> MCPServer:
             "confirmed/rejected require decided_by=human. Routes are local "
             "operational routing hints only and never prove live Innova state "
             "or authorize SQL execution."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["playbook_record"]),
     )
+    @_tool_result
     def playbook_record(
         route_key: str,
         term_code: str,
@@ -1988,6 +2111,7 @@ def build_server(source: Source) -> MCPServer:
         status: str = "pending",
         target_field: str | None = None,
         verified_sql_sha256: str | None = None,
+        verified_source_hash: str | None = None,
         verified_snapshot_id: _ToolInt | None = None,
         decided_by: str | None = None,
     ) -> dict:
@@ -2002,6 +2126,7 @@ def build_server(source: Source) -> MCPServer:
                 status=status,
                 target_field=target_field,
                 verified_sql_sha256=verified_sql_sha256,
+                verified_source_hash=verified_source_hash,
                 verified_snapshot_id=verified_snapshot_id,
                 decided_by=decided_by,
             )
@@ -2058,8 +2183,10 @@ def build_server(source: Source) -> MCPServer:
             "derives contiguous 24-hour shift windows and weekday section "
             "profiles; schedules are historical configuration metadata and "
             "must be verified in live Innova before operational decisions."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["shift_schedule"]),
     )
+    @_tool_result
     def shift_schedule(
         section: str | None = None,
         dayprofile: str | None = None,
@@ -2132,8 +2259,10 @@ def build_server(source: Source) -> MCPServer:
             "never touches INNOVA_GRAPH_DB. The graph is a derived historical "
             "structural index that may be stale and never proves live runtime "
             "state or root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["innova_graph_status"]),
     )
+    @_tool_result
     def innova_graph_status() -> dict:
         warning = kg_model.GRAPH_WARNING
         if bool(getattr(source, "is_demo", False)):
@@ -2192,8 +2321,10 @@ def build_server(source: Source) -> MCPServer:
             "and never touches INNOVA_GRAPH_DB. The graph is a derived "
             "historical structural index that may be stale and never proves "
             "live runtime state or root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["innova_graph_search"]),
     )
+    @_tool_result
     def innova_graph_search(
         query: str | None = None,
         kind: str | None = None,
@@ -2307,8 +2438,10 @@ def build_server(source: Source) -> MCPServer:
             "demo=true and never touches INNOVA_GRAPH_DB. The graph is a "
             "derived historical structural index that may be stale and never "
             "proves live runtime state or root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["innova_graph_neighbors"]),
     )
+    @_tool_result
     def innova_graph_neighbors(
         node_id: str,
         direction: str = "both",
@@ -2402,8 +2535,10 @@ def build_server(source: Source) -> MCPServer:
             "marked demo=true and never touches INNOVA_GRAPH_DB. The graph is "
             "a derived historical structural index that may be stale and never "
             "proves live runtime state or root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["innova_graph_impact"]),
     )
+    @_tool_result
     def innova_graph_impact(
         node_id: str,
         direction: str = "reverse",
@@ -2518,8 +2653,10 @@ def build_server(source: Source) -> MCPServer:
             "Never accepts arbitrary SQL or returns SQL text; independent from "
             "cosecha_run's INNOVA_COSECHA_RUN gate. Demo mode refuses "
             "execution."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["report_run"]),
     )
+    @_tool_result
     def report_run(
         guiitem: _ToolInt,
         variant_id: str | None = None,
@@ -2643,6 +2780,7 @@ def build_server(source: Source) -> MCPServer:
                         "max_rows", report_runner.DEFAULT_MAX_ROWS
                     ),
                 )
+            payload = _wrap_tool_result(payload)
             if convert_result:
                 return report_run_tool.fn_metadata.convert_result(payload)
             return payload
@@ -2653,6 +2791,9 @@ def build_server(source: Source) -> MCPServer:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .cli import reconfigure_stdio
+
+    reconfigure_stdio()
     parser = argparse.ArgumentParser(prog="innova-reader", description=__doc__)
     parser.add_argument(
         "--demo",

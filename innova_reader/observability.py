@@ -59,6 +59,7 @@ _MISSING_ELEMENT = re.compile(
 )
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_]{1,64}")
 _SAFE_ALARM_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}(?:\.\d{1,10})?")
+_SAFE_LABEL_TOKEN = re.compile(r"[A-Za-z0-9_]+(?:[-./][A-Za-z0-9_]+)*")
 
 _DEST_KIND_ALLOWLIST = {
     "operation": "Operation",
@@ -495,7 +496,13 @@ def _safe_label(value: Any, limit: int = 120) -> str | None:
     text = " ".join(value.strip().split())
     if not text:
         return None
-    if "://" in text or "@" in text or ":" in text or "\\" in text:
+    if (
+        "://" in text
+        or "@" in text
+        or ":" in text
+        or "\\" in text
+        or ".." in text
+    ):
         return None
     if _IPV4.search(text):
         return None
@@ -504,9 +511,9 @@ def _safe_label(value: Any, limit: int = 120) -> str | None:
         token = raw.strip(".,;()[]{}'\"")
         if not token:
             continue
-        if "/" in token or "-" in token or "." in token:
+        if token.count(".") > 1:
             continue
-        if not _SAFE_IDENTIFIER.fullmatch(token):
+        if not _SAFE_LABEL_TOKEN.fullmatch(token):
             continue
         tokens.append(token)
     if not tokens:
@@ -1180,6 +1187,9 @@ def analyze_device_alarm_errors(
     alarm_rollups.sort(
         key=lambda item: (-item["total_events"], item["alarm_id"])
     )
+    was_truncated = bool(was_truncated or len(alarm_rollups) > max_rows)
+    # ponytail: rollups capped at max_rows; add separate rollup limit only if callers need more than event page size
+    alarm_rollups = alarm_rollups[:max_rows]
 
     alarm_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
     alarm_events = [item[2] for item in alarm_matched[:max_rows]]
@@ -1218,6 +1228,8 @@ def analyze_device_alarm_errors(
     device_rollups.sort(
         key=lambda item: (-item["total_events"], item["device_id"])
     )
+    was_truncated = bool(was_truncated or len(device_rollups) > max_rows)
+    device_rollups = device_rollups[:max_rows]
 
     device_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
     device_events = [item[2] for item in device_matched[:max_rows]]

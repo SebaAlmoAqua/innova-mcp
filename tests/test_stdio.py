@@ -723,6 +723,20 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
             "innova_graph_impact",
             "report_run",
         }
+        tools_by_name = {tool["name"]: tool for tool in tools}
+        assert all(tool.get("annotations") is not None for tool in tools)
+        assert tools_by_name["menu_list"]["annotations"] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        }
+        assert tools_by_name["incident_memory_record"]["annotations"] == {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }
 
         _send(process, SEARCH)
         payload = json.loads(_reply(process, 3)["result"]["content"][0]["text"])
@@ -821,7 +835,9 @@ def test_stdio_server_serves_the_demo_catalog(tmp_path):
         assert "Error al ejecutar el script" not in json.dumps(payload)
 
         _send(process, SCALE_INCIDENT_INVALID)
-        payload = json.loads(_reply(process, 16)["result"]["content"][0]["text"])
+        invalid_reply = _reply(process, 16)["result"]
+        assert invalid_reply["isError"] is True
+        payload = json.loads(invalid_reply["content"][0]["text"])
         assert payload["error"] == "invalid_datetime"
         assert set(payload) == {"error", "detail"}
 

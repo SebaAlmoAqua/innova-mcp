@@ -1,3 +1,4 @@
+import html
 from dataclasses import replace
 
 from innova_reader import catalog
@@ -289,3 +290,53 @@ def test_demo_catalog_menu_index_omits_xml_and_item_xml_prefers_sql_payload():
 
     assert demo.item_xml([463, 285, 463]) == {463: SQL_XML, 285: PLAIN_XML}
     assert demo.item_xml([]) == {}
+
+
+DOCTYPE_PAYLOAD = (
+    '<!DOCTYPE DataRoot [<!ENTITY field "NRO">]>'
+    "<DataRoot><GridLayout><Item1><FieldName>&field;</FieldName></Item1>"
+    "</GridLayout><Sql>SELECT 1</Sql></DataRoot>"
+)
+ENTITY_DECLARATION_PAYLOAD = (
+    '<!ENTITY field "NRO">'
+    "<DataRoot><GridLayout><Item1><FieldName>NRO</FieldName></Item1>"
+    "</GridLayout><Sql>SELECT 1</Sql></DataRoot>"
+)
+
+
+def test_parse_layout_rejects_doctype_and_entity_declarations():
+    for payload in (
+        DOCTYPE_PAYLOAD,
+        html.escape(DOCTYPE_PAYLOAD),
+        ENTITY_DECLARATION_PAYLOAD,
+        html.escape(ENTITY_DECLARATION_PAYLOAD),
+        DOCTYPE_PAYLOAD.replace("<!DOCTYPE", "<!doctype"),
+    ):
+        layout = catalog.parse_layout(payload)
+
+        assert layout == catalog.ReportLayout()
+
+
+def test_parse_layout_keeps_parsing_escaped_and_nested_xml():
+    item = (
+        "<Item1><FieldName>NRO</FieldName>"
+        "<CellFormat><FormatString>d</FormatString></CellFormat></Item1>"
+    )
+    plain = (
+        "<DataRoot><GridLayout>"
+        + item
+        + "</GridLayout><Sql>SELECT 1</Sql></DataRoot>"
+    )
+    escaped = (
+        "<DataRoot><GridLayout>"
+        + html.escape(item)
+        + "</GridLayout><Sql>SELECT 1</Sql></DataRoot>"
+    )
+    expected = catalog.ReportLayout(
+        fields=(catalog.ReportField(control="Item1", field="NRO", format="d"),),
+        sql_detected=True,
+        sql_length=8,
+    )
+
+    assert catalog.parse_layout(plain) == expected
+    assert catalog.parse_layout(escaped) == expected

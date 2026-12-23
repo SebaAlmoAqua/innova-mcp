@@ -669,3 +669,181 @@ def test_search_demo_playbook_routes_filters_and_reports_truncation():
 def test_search_demo_playbook_routes_rejects_invalid_filters(kwargs):
     with pytest.raises(PlaybookValidationError):
         search_demo_playbook_routes(**kwargs)
+
+
+def test_source_hash_staleness_detects_kg_rebuild(tmp_path):
+    database = tmp_path / "playbook.db"
+    recorded = record(
+        database,
+        verified_source_hash=VALID_SHA256,
+        status="confirmed",
+        decided_by="human",
+    )
+    assert recorded["verified_source_hash"] == VALID_SHA256
+
+    current = search_playbook_routes(
+        database,
+        current_snapshot_id=1,
+        current_source_hash=VALID_SHA256,
+    )
+    assert current is not None
+    current_item = current["items"][0]
+    assert current_item["verified_source_hash"] == VALID_SHA256
+    assert current_item["snapshot_status"] == "current"
+    assert current_item["stale"] is False
+
+    stale = search_playbook_routes(
+        database,
+        current_snapshot_id=3,
+        current_source_hash="b" * 64,
+    )
+    assert stale is not None
+    stale_item = stale["items"][0]
+    assert stale_item["verified_source_hash"] == VALID_SHA256
+    assert stale_item["snapshot_status"] == "stale"
+    assert stale_item["stale"] is True
+
+    unverified = search_playbook_routes(database)
+    assert unverified is not None
+    unverified_item = unverified["items"][0]
+    assert unverified_item["snapshot_status"] == "unverified"
+    assert unverified_item["stale"] is False
+
+
+@pytest.mark.parametrize(
+    "verified_source_hash",
+    ["A" * 64, "a" * 63, "g" * 64, "", True, 123],
+)
+def test_record_rejects_invalid_verified_source_hash(
+    tmp_path, verified_source_hash
+):
+    database = tmp_path / "playbook.db"
+
+    with pytest.raises(PlaybookValidationError):
+        record(database, verified_source_hash=verified_source_hash)
+
+    assert not database.exists()
+
+
+_LEGACY_PLAYBOOK_SCHEMA_SQL = """
+CREATE TABLE playbook_route_revisions (
+    revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    route_key TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'rejected')),
+    term_code TEXT NOT NULL,
+    context_code TEXT NOT NULL,
+    route_kind TEXT NOT NULL CHECK (
+        route_kind IN (
+            'report_column', 'menu_node', 'form', 'shift_profile', 'table_lookup'
+        )
+    ),
+    target_ref TEXT NOT NULL,
+    target_field TEXT,
+    verified_sql_sha256 TEXT,
+    verified_snapshot_id INTEGER,
+    evidence_ref TEXT NOT NULL,
+    decided_by TEXT NOT NULL CHECK (decided_by IN ('agent', 'human')),
+    recorded_at TEXT NOT NULL,
+    UNIQUE (route_key, revision),
+    CHECK (status = 'pending' OR decided_by = 'human'),
+    CHECK (verified_snapshot_id IS NULL OR verified_snapshot_id >= 1)
+);
+"""
+
+
+def _create_legacy_playbook_db(path):
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.executescript(_LEGACY_PLAYBOOK_SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO playbook_route_revisions ("
+            "route_key, revision, status, term_code, context_code, "
+            "route_kind, target_ref, target_field, verified_sql_sha256, "
+            "verified_snapshot_id, evidence_ref, decided_by, recorded_at"
+            ") VALUES ("
+            "'turnos_planta', 1, 'confirmed', 'turnos_planta', 'turnos', "
+            "'menu_node', 'kg:menu_node:470', NULL, NULL, 3, "
+            "'kg:menu_node:470', 'human', '2026-01-01T00:00:00+00:00'"
+            ")"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_legacy_schema_reads_without_mutation_and_migrates_on_write(tmp_path):
+    database = tmp_path / "playbook.db"
+    _create_legacy_playbook_db(database)
+    before = database.read_bytes()
+
+    legacy = search_playbook_routes(
+        database,
+        current_snapshot_id=3,
+        current_source_hash=VALID_SHA256,
+    )
+    assert legacy is not None
+    assert [item["route_key"] for item in legacy["items"]] == [
+        "turnos_planta"
+    ]
+    legacy_item = legacy["items"][0]
+    assert legacy_item["verified_source_hash"] is None
+    assert legacy_item["snapshot_status"] == "current"
+    assert legacy_item["stale"] is False
+    assert database.read_bytes() == before
+
+    recorded = record(
+        database,
+        verified_source_hash=VALID_SHA256,
+        status="confirmed",
+        decided_by="human",
+    )
+    assert recorded["revision"] == 1
+    assert recorded["verified_source_hash"] == VALID_SHA256
+
+    connection = sqlite3.connect(str(database))
+    try:
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(playbook_route_revisions)"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+    assert "verified_source_hash" in columns
+
+    migrated = search_playbook_routes(
+        database,
+        current_snapshot_id=3,
+        current_source_hash=VALID_SHA256,
+    )
+    assert migrated is not None
+    by_key = {item["route_key"]: item for item in migrated["items"]}
+    assert set(by_key) == {"piezas_planta", "turnos_planta"}
+    assert by_key["piezas_planta"]["verified_source_hash"] == VALID_SHA256
+    assert by_key["piezas_planta"]["snapshot_status"] == "current"
+    assert by_key["turnos_planta"]["verified_source_hash"] is None
+    assert by_key["turnos_planta"]["snapshot_status"] == "current"
+
+
+def test_schema_rejects_non_lowercase_verified_source_hash(tmp_path):
+    database = tmp_path / "playbook.db"
+    record(database, status="confirmed", decided_by="human")
+    connection = sqlite3.connect(str(database))
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO playbook_route_revisions ("
+                "route_key, revision, status, term_code, context_code, "
+                "route_kind, target_ref, verified_source_hash, evidence_ref, "
+                "decided_by, recorded_at"
+                ") VALUES ("
+                "'otra_ruta', 1, 'confirmed', 'otra_ruta', 'cosecha', "
+                "'form', 'kg:form:94', ?, 'kg:form:94', 'human', "
+                "'2026-01-01T00:00:00+00:00'"
+                ")",
+                ("A" * 64,),
+            )
+    finally:
+        connection.close()

@@ -1,5 +1,6 @@
 import sys
 import types
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -10,29 +11,70 @@ from innova_reader import (
     device_status,
     devices,
     plant_lookups,
+    report_runner,
     sap_packing,
     sql_catalog,
 )
 from innova_reader.demo import DemoCatalog
 from innova_reader.incidents import search_incidents
+from innova_reader.observability import DeviceAlarmErrorsRequest
+from innova_reader.product_360 import Product360Request
 from innova_reader.sql_catalog import SqlColumn, SqlRowCount, SqlTable
 
 
 class FakeCursor:
-    def __init__(self, rows, connection=None, description=None, pages=None):
+    def __init__(
+        self,
+        rows,
+        connection=None,
+        description=None,
+        pages=None,
+        execute_error=None,
+        bounds_rows=None,
+    ):
         self.rows = rows
         self.pages = list(pages) if pages is not None else None
         self.connection = connection
         self.description = description
+        self.execute_error = execute_error
+        self.bounds_rows = (
+            sorted(bounds_rows, key=lambda row: row[0])
+            if bounds_rows is not None
+            else None
+        )
         self.executed = []
         self.timeouts = []
         self.fetchmany_limits = []
+        self._last = None
 
     def execute(self, statement, params=None):
         self.executed.append((statement, params))
         self.timeouts.append(
             self.connection.timeout if self.connection is not None else None
         )
+        if self.execute_error is not None:
+            raise self.execute_error
+        if self.bounds_rows is not None:
+            rows = self.bounds_rows
+            if statement.startswith("SELECT MIN(id), MAX(id) FROM "):
+                if rows:
+                    self._last = [(rows[0][0], rows[-1][0])]
+                else:
+                    self._last = [(None, None)]
+                return
+            if "WHERE id >= ? ORDER BY id ASC" in statement:
+                mid = list(params or [])[0]
+                match = next((row for row in rows if row[0] >= mid), None)
+                self._last = [match] if match is not None else []
+                return
+            if "WHERE id <= ? ORDER BY id DESC" in statement:
+                mid = list(params or [])[0]
+                match = next(
+                    (row for row in reversed(rows) if row[0] <= mid), None
+                )
+                self._last = [match] if match is not None else []
+                return
+            self._last = None
         if self.pages is not None:
             self.rows = self.pages.pop(0)
 
@@ -40,6 +82,8 @@ class FakeCursor:
         return self.rows
 
     def fetchone(self):
+        if self._last is not None:
+            return self._last[0] if self._last else None
         return self.rows[0] if self.rows else None
 
     def fetchmany(self, size):
@@ -48,9 +92,20 @@ class FakeCursor:
 
 
 class FakeConnection:
-    def __init__(self, rows, description=None, pages=None):
+    def __init__(
+        self, rows, description=None, pages=None, execute_error=None,
+        bounds_rows=None,
+    ):
         self.timeout = None
-        self.cursor_instance = FakeCursor(rows, self, description, pages=pages)
+        self.close_calls = 0
+        self.cursor_instance = FakeCursor(
+            rows,
+            self,
+            description,
+            pages=pages,
+            execute_error=execute_error,
+            bounds_rows=bounds_rows,
+        )
         self.kwargs = None
 
     def __enter__(self):
@@ -59,17 +114,35 @@ class FakeConnection:
     def __exit__(self, *exc_info):
         return False
 
+    def close(self):
+        self.close_calls += 1
+
     def cursor(self):
         return self.cursor_instance
 
 
 def install_fake_pyodbc(
-    monkeypatch, rows=(), error=None, description=None, pages=None, error_type=None
+    monkeypatch,
+    rows=(),
+    error=None,
+    description=None,
+    pages=None,
+    error_type=None,
+    execute_error=None,
+    bounds_rows=None,
 ):
     module = types.ModuleType("pyodbc")
     module.Error = type("Error", (Exception,), {})
     module.OperationalError = type("OperationalError", (module.Error,), {})
-    connection = FakeConnection(rows, description, pages=pages)
+    connection = FakeConnection(
+        rows,
+        description,
+        pages=pages,
+        execute_error=(
+            module.Error(execute_error) if execute_error is not None else None
+        ),
+        bounds_rows=bounds_rows,
+    )
     calls = []
 
     def connect(connection_string, **kwargs):
@@ -612,6 +685,7 @@ class SequencedCursor(FakeCursor):
 class SequencedConnection(FakeConnection):
     def __init__(self, row_sets):
         self.timeout = None
+        self.close_calls = 0
         self.cursor_instance = SequencedCursor(row_sets, self)
         self.kwargs = None
 
@@ -1343,7 +1417,9 @@ def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
         (1042, datetime(2026, 12, 14, 12, 31, 5), "sql_datetime_conversion"),
         (1043, datetime(2026, 12, 14, 12, 32), None),
     ]
-    connection, calls = install_fake_pyodbc(monkeypatch, rows=rows)
+    connection, calls = install_fake_pyodbc(
+        monkeypatch, rows=rows, bounds_rows=rows
+    )
     catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
 
     assert catalog.scale_events_available() is True
@@ -1351,7 +1427,11 @@ def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
 
     assert calls[0][1] == {"readonly": True, "timeout": adapter.CONNECTION_TIMEOUT}
     assert connection.timeout == adapter.QUERY_TIMEOUT
-    statement, params = connection.cursor_instance.executed[0]
+    executed = connection.cursor_instance.executed
+    assert executed[0][0] == (
+        "SELECT MIN(id), MAX(id) FROM dbo.base_log WITH (NOLOCK)"
+    )
+    statement, params = executed[-1]
     assert statement.startswith("SELECT TOP (?) b.id, b.regtime")
     assert (
         "CASE WHEN b.info LIKE"
@@ -1360,18 +1440,25 @@ def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
         " THEN 'sql_datetime_conversion' ELSE NULL END"
     ) in statement
     assert "FROM dbo.base_log AS b" in statement
-    assert "b.regtime >= ? AND b.regtime < ?" in statement
+    assert (
+        "WHERE b.id BETWEEN ? AND ? AND b.regtime >= ? AND b.regtime < ?"
+        in statement
+    )
     assert "b.obj LIKE '%M2200TerminalController.%'" in statement
     assert "b.message LIKE '%ScriptingError%'" in statement
     assert "ORDER BY b.regtime, b.id" in statement
     assert params == [
         11,
+        1042,
+        1043,
         datetime(2026, 12, 14, 12, 30),
         datetime(2026, 12, 14, 16, 35),
     ]
-    assert all(param.tzinfo is None for param in params[1:])
+    assert all(param.tzinfo is None for param in params[3:])
     assert connection.cursor_instance.fetchmany_limits == [11]
-    assert connection.cursor_instance.timeouts == [adapter.QUERY_TIMEOUT]
+    assert connection.cursor_instance.timeouts == (
+        [adapter.QUERY_TIMEOUT] * len(executed)
+    )
     assert len(events) == 2
     assert events[0].time == datetime(2026, 12, 14, 12, 31, 5, tzinfo=PLANT_TZ)
     assert events[0].time.utcoffset() == timedelta(hours=-3)
@@ -1386,7 +1473,14 @@ def test_scale_events_reads_fixed_parameterized_base_log_query(monkeypatch):
 
 def test_scale_events_converts_window_to_naive_plant_time(monkeypatch):
     monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
-    connection, _calls = install_fake_pyodbc(monkeypatch, rows=[])
+    bounds_rows = [
+        (10, datetime(2026, 12, 14, 12, 20)),
+        (20, datetime(2026, 12, 14, 12, 40)),
+        (30, datetime(2026, 12, 14, 17, 0)),
+    ]
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch, rows=[], bounds_rows=bounds_rows
+    )
     utc = timezone.utc
 
     adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
@@ -1395,19 +1489,41 @@ def test_scale_events_converts_window_to_naive_plant_time(monkeypatch):
         6,
     )
 
-    _statement, params = connection.cursor_instance.executed[0]
+    _statement, params = connection.cursor_instance.executed[-1]
     assert params == [
         6,
+        10,
+        30,
         datetime(2026, 12, 14, 12, 30),
         datetime(2026, 12, 14, 16, 35),
     ]
+
+
+def test_scale_events_skips_read_when_id_bounds_are_absent(monkeypatch):
+    monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
+    rows = [(1042, datetime(2026, 12, 14, 12, 31), "sql_datetime_conversion")]
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch, rows=rows, bounds_rows=[]
+    )
+
+    result = adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
+        SCALE_START, SCALE_END, 5
+    )
+
+    assert result == ()
+    executed = connection.cursor_instance.executed
+    assert len(executed) == 1
+    assert executed[0][0] == (
+        "SELECT MIN(id), MAX(id) FROM dbo.base_log WITH (NOLOCK)"
+    )
+    assert connection.cursor_instance.fetchmany_limits == []
 
 
 def test_scale_events_ignores_unrecognized_evidence_text(monkeypatch):
     monkeypatch.setenv("INNOVA_SCALE_LOGS", "1")
     sentinel = "RAW_INFO_SENTINEL_42"
     rows = [(1042, datetime(2026, 12, 14, 12, 31), sentinel)]
-    install_fake_pyodbc(monkeypatch, rows=rows)
+    install_fake_pyodbc(monkeypatch, rows=rows, bounds_rows=rows)
 
     events = adapter.SqlCatalog("DRIVER={x};SERVER=s").scale_events(
         SCALE_START, SCALE_END, 5
@@ -2121,3 +2237,271 @@ def test_sap_packing_validates_before_read(monkeypatch, start, end, max_rows, co
     assert caught.value.code == code
     assert calls == []
     assert connection.cursor_instance.executed == []
+
+
+_ADAPTER_LOG_START = datetime(2026, 12, 15, 10, 30)
+_ADAPTER_LOG_END = datetime(2026, 12, 15, 10, 50)
+
+
+def _bounds_then_rows(rows, *, branches=1):
+    pages = []
+    for _ in range(branches):
+        pages.extend(
+            [
+                [(10, 10)],
+                [(10, _ADAPTER_LOG_START)],
+                [(10, _ADAPTER_LOG_START)],
+                rows,
+            ]
+        )
+    return pages
+
+
+def _system_log_rows(count):
+    return [
+        (
+            100 + index,
+            datetime(2026, 12, 15, 10, 34),
+            1,
+            "App",
+            "Obj",
+            "Message",
+            "Info",
+        )
+        for index in range(count)
+    ]
+
+
+def _alarm_rows(count):
+    return [
+        (
+            100 + index,
+            datetime(2026, 12, 15, 10, 34),
+            301,
+            "CODE",
+            "Name",
+            2,
+            bool(index % 2),
+            index,
+            "OK",
+        )
+        for index in range(count)
+    ]
+
+
+def _device_log_rows(count):
+    return [
+        (
+            200 + index,
+            datetime(2026, 12, 15, 10, 34),
+            101,
+            "Printer",
+            2,
+            index % 2,
+        )
+        for index in range(count)
+    ]
+
+
+def test_system_log_errors_escapes_like_wildcards_in_obj_filter(monkeypatch):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch, pages=_bounds_then_rows(_system_log_rows(1))
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    records, truncated = catalog.system_log_errors(
+        _ADAPTER_LOG_START,
+        _ADAPTER_LOG_END,
+        2,
+        obj_contains="50%_x[y]",
+    )
+
+    assert len(records) == 1
+    assert truncated is False
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert "AND obj LIKE ? ESCAPE '\\'" in statement
+    assert params[-1] == "%50\\%\\_x\\[y]%"
+
+
+@pytest.mark.parametrize("extra_rows, expected_truncated", [(0, False), (1, True)])
+def test_system_log_errors_detects_truncation_with_lookahead(
+    monkeypatch, extra_rows, expected_truncated
+):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    max_rows = 2
+    scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        pages=_bounds_then_rows(_system_log_rows(scan_limit + extra_rows)),
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+
+    records, truncated = catalog.system_log_errors(
+        _ADAPTER_LOG_START, _ADAPTER_LOG_END, max_rows
+    )
+
+    assert truncated is expected_truncated
+    assert len(records) == scan_limit
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert params[0] == scan_limit + 1
+    assert connection.cursor_instance.fetchmany_limits == [scan_limit + 1]
+
+
+@pytest.mark.parametrize(
+    "source, records_field, row_builder",
+    [
+        ("alarms", "alarm_records", _alarm_rows),
+        ("device_log", "device_records", _device_log_rows),
+    ],
+)
+@pytest.mark.parametrize("extra_rows, expected_truncated", [(0, False), (1, True)])
+def test_device_alarm_errors_detects_truncation_with_lookahead(
+    monkeypatch,
+    source,
+    records_field,
+    row_builder,
+    extra_rows,
+    expected_truncated,
+):
+    monkeypatch.setenv("INNOVA_ALARM_LOGS", "1")
+    max_rows = 2
+    scan_limit = min(max(max_rows * 4, max_rows + 1), 500)
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        pages=_bounds_then_rows(row_builder(scan_limit + extra_rows)),
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    request = DeviceAlarmErrorsRequest(
+        start=_ADAPTER_LOG_START,
+        end=_ADAPTER_LOG_END,
+        source=source,
+        max_rows=max_rows,
+    )
+
+    payload = catalog.device_alarm_errors(request)
+
+    assert payload["truncated"] is expected_truncated
+    assert len(payload[records_field]) == scan_limit
+    statement, params = next(
+        (statement, params)
+        for statement, params in connection.cursor_instance.executed
+        if statement.startswith("SELECT TOP (?)")
+    )
+    assert params[0] == scan_limit + 1
+    assert connection.cursor_instance.fetchmany_limits == [scan_limit + 1]
+
+
+def _prepared_report_for_close_probe():
+    spec = replace(
+        report_runner.APPROVED_EXECUTION_SPECS[285],
+        approved_output_columns=("value",),
+    )
+    return report_runner.PreparedReportRun(
+        spec=spec,
+        sql="SELECT 1 AS value",
+        params=(),
+        sql_sha256="0" * 64,
+        request=types.SimpleNamespace(max_rows=5),
+        node_count=1,
+    )
+
+
+def _catalog_close_probe(monkeypatch, path, *, execute_error=None):
+    monkeypatch.setenv("INNOVA_SYSTEM_LOGS", "1")
+    monkeypatch.setenv("INNOVA_ALARM_LOGS", "1")
+    description = None
+    pages = None
+    if path == "system_log_errors":
+        pages = _bounds_then_rows(_system_log_rows(1))
+    elif path == "device_alarm_errors":
+        pages = _bounds_then_rows(_alarm_rows(1))
+    elif path == "execute_readonly":
+        description = [("lot",)]
+    elif path == "execute_approved_report":
+        description = [("value",)]
+    elif path == "product_360":
+        description = [
+            (name,) for name in adapter._PRODUCT_360_MATERIAL_COLUMN_NAMES
+        ]
+    connection, _calls = install_fake_pyodbc(
+        monkeypatch,
+        description=description,
+        pages=pages,
+        execute_error=execute_error,
+    )
+    catalog = adapter.SqlCatalog("DRIVER={x};SERVER=s")
+    if path == "menu":
+        call = catalog.menu
+    elif path == "execute_readonly":
+        call = lambda: catalog.execute_readonly(
+            "SELECT l.lot FROM synthetic AS l", max_rows=5
+        )
+    elif path == "system_log_errors":
+        call = lambda: catalog.system_log_errors(
+            _ADAPTER_LOG_START, _ADAPTER_LOG_END, 2
+        )
+    elif path == "device_alarm_errors":
+        request = DeviceAlarmErrorsRequest(
+            start=_ADAPTER_LOG_START,
+            end=_ADAPTER_LOG_END,
+            source="alarms",
+            max_rows=2,
+        )
+        call = lambda: catalog.device_alarm_errors(request)
+    elif path == "execute_approved_report":
+        prepared = _prepared_report_for_close_probe()
+        call = lambda: catalog.execute_approved_report(prepared)
+    elif path == "product_360":
+        request = Product360Request(
+            material_id=9001,
+            code=None,
+            customer_id=None,
+            include_packaging=False,
+            include_content_specs=False,
+            include_layouts=False,
+            max_children=1,
+        )
+        call = lambda: catalog.product_360(request)
+    else:
+        raise AssertionError(f"unknown path: {path}")
+    return connection, call
+
+
+_CLOSE_PROBE_PATHS = (
+    "menu",
+    "execute_readonly",
+    "system_log_errors",
+    "device_alarm_errors",
+    "execute_approved_report",
+    "product_360",
+)
+
+
+@pytest.mark.parametrize("path", _CLOSE_PROBE_PATHS)
+def test_catalog_read_closes_connection_on_success(monkeypatch, path):
+    connection, call = _catalog_close_probe(monkeypatch, path)
+
+    call()
+
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("path", _CLOSE_PROBE_PATHS)
+def test_catalog_read_closes_connection_when_execute_raises(monkeypatch, path):
+    connection, call = _catalog_close_probe(
+        monkeypatch, path, execute_error="simulated execute failure"
+    )
+
+    with pytest.raises(adapter.CatalogUnavailable):
+        call()
+
+    assert connection.close_calls == 1

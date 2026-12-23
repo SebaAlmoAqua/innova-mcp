@@ -244,6 +244,7 @@ def test_lists_only_the_catalog_tools():
         "status",
         "target_field",
         "verified_sql_sha256",
+        "verified_source_hash",
         "verified_snapshot_id",
         "decided_by",
     }
@@ -2221,8 +2222,21 @@ def install_fake_scale_pyodbc(monkeypatch, rows):
     class Cursor:
         description = None
 
+        def __init__(self):
+            self._one = None
+
         def execute(self, statement, params=None):
             executed.append((statement, params))
+            if "SELECT MIN(id), MAX(id)" in statement:
+                self._one = (1, 2000)
+            elif "SELECT TOP (1) id, regtime" in statement:
+                probe_id = params[0] if params else 1
+                self._one = (probe_id, datetime(2026, 12, 14, 12, 31))
+            else:
+                self._one = None
+
+        def fetchone(self):
+            return self._one
 
         def fetchmany(self, size):
             fetchmany_limits.append(size)
@@ -2310,10 +2324,12 @@ def test_scale_incident_search_historical_adapter_returns_safe_typed_evidence(
     assert payload["evidence_count"] == 1
     assert payload["unknown_asset_events"] == 1
     assert payload["asset_codes"] == []
-    statement, params = executed[0]
+    statement, params = executed[-1]
     assert "TOP (?)" in statement
-    assert params == [
-        8,
+    assert "b.id BETWEEN ? AND ?" in statement
+    assert params[0] == 8
+    assert params[1] <= params[2]
+    assert params[3:] == [
         datetime(2026, 12, 14, 12, 30),
         datetime(2026, 12, 14, 16, 35),
     ]
@@ -4919,6 +4935,38 @@ class PivotInspectSource:
         return tuple(node for node in self.nodes if node.guiitem == guiitem)
 
 
+class PivotAncestrySource(PivotInspectSource):
+    """Source exposing form plus menu index and menu seams."""
+
+    def __init__(self, nodes=(), *, menu_index_nodes=(), menu_nodes=()):
+        super().__init__(nodes)
+        self.menu_index_nodes = tuple(menu_index_nodes)
+        self.menu_nodes = tuple(menu_nodes)
+        self.menu_index_calls = 0
+        self.menu_calls = 0
+
+    def menu_index(self):
+        self.menu_index_calls += 1
+        return self.menu_index_nodes
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.menu_nodes
+
+
+class PivotMenuOnlySource(PivotInspectSource):
+    """Source exposing form plus menu without a menu index."""
+
+    def __init__(self, nodes=(), *, menu_nodes=()):
+        super().__init__(nodes)
+        self.menu_nodes = tuple(menu_nodes)
+        self.menu_calls = 0
+
+    def menu(self):
+        self.menu_calls += 1
+        return self.menu_nodes
+
+
 class SystemLogSource:
     """Source exposing the optional system log seam and gate."""
 
@@ -5150,6 +5198,88 @@ def test_report_pivot_inspect_tool_reveals_source_only_with_env_and_request(
         if column["column_name"] == "peso"
     )["totals_calculation"]
     assert totals["script_text"] == "e.DisplayText = 0"
+
+
+def _demo_pivot_xml():
+    return next(
+        node.xmldata
+        for node in demo_nodes()
+        if node.guiitem == REPORT_PIVOT_GUIITEM
+    )
+
+
+def test_report_pivot_inspect_resolves_menu_ancestry_from_menu_index():
+    folders = (
+        Node(940, None, 7, 10, True, "Informes"),
+        Node(945, 940, 7, 20, True, "Reportes"),
+    )
+    form_node = Node(
+        950,
+        945,
+        7,
+        30,
+        True,
+        "Pivot",
+        REPORT_PIVOT_GUIITEM,
+        "TFrmPivotReport",
+        _demo_pivot_xml(),
+    )
+    index_node = Node(
+        950, 945, 7, 30, True, "Pivot", REPORT_PIVOT_GUIITEM, "TFrmPivotReport", None
+    )
+    source = PivotAncestrySource(
+        nodes=(form_node,),
+        menu_index_nodes=(*folders, index_node),
+        menu_nodes=(Node(999, None, 7, 1, True, "Wrong Menu"),),
+    )
+
+    payload = counting_call(
+        source, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+
+    assert payload["status"] == "ok"
+    assert payload["sql_detected"] is True
+    assert payload["menu_paths"] == [
+        {
+            "guinode": 950,
+            "code": "TFrmPivotReport",
+            "name": "Pivot",
+            "path": ["Informes", "Reportes", "Pivot"],
+        }
+    ]
+    assert source.menu_index_calls == 1
+    assert source.menu_calls == 0
+
+
+def test_report_pivot_inspect_falls_back_to_menu_and_form_only_sources():
+    folders = (
+        Node(940, None, 7, 10, True, "Informes"),
+        Node(945, 940, 7, 20, True, "Reportes"),
+    )
+    form_node = Node(
+        950, 945, 7, 30, True, "Pivot", REPORT_PIVOT_GUIITEM, "TFrmPivotReport", None
+    )
+
+    menu_source = PivotMenuOnlySource(
+        nodes=(form_node,), menu_nodes=(*folders, form_node)
+    )
+    menu_payload = counting_call(
+        menu_source, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+    assert menu_payload["status"] == "ok"
+    assert menu_payload["menu_paths"][0]["path"] == [
+        "Informes",
+        "Reportes",
+        "Pivot",
+    ]
+    assert menu_source.menu_calls == 1
+
+    form_only = PivotInspectSource(nodes=(form_node,))
+    form_payload = counting_call(
+        form_only, "report_pivot_inspect", {"guiitem": REPORT_PIVOT_GUIITEM}
+    )
+    assert form_payload["status"] == "ok"
+    assert form_payload["menu_paths"][0]["path"] == ["Pivot"]
 
 
 @pytest.mark.parametrize(
@@ -5535,7 +5665,7 @@ def test_innova_log_errors_historical_adapter_is_gated_and_parameterized(
     assert "FROM dbo.base_log WITH (NOLOCK)" in statement
     assert "computer" not in statement.lower()
     assert "username" not in statement.lower()
-    assert params[0] == min(max(50 * 4, 50 + 1), 500)
+    assert params[0] == min(max(50 * 4, 50 + 1), 500) + 1
     assert all(
         isinstance(value, datetime) and value.tzinfo is None
         for value in params[3:5]
@@ -6485,6 +6615,53 @@ def test_playbook_search_live_confirmed_routes_and_snapshot_staleness(
     ]
 
 
+def test_playbook_search_detects_kg_rebuild_by_source_hash(tmp_path, monkeypatch):
+    from innova_reader.server import _Unconfigured
+
+    database = tmp_path / "playbook.db"
+    snapshot_a, nodes, edges = _server_graph()
+    snapshot_b = kg_model.build_snapshot_metadata(
+        nodes,
+        edges,
+        built_at=snapshot_a.built_at,
+        source_hash="b" * 64,
+        pillars=snapshot_a.pillars,
+        demo=False,
+    )
+    graph = tmp_path / "graph.sqlite"
+    kg_sqlite.write_snapshot(graph, snapshot_a, nodes, edges)
+    monkeypatch.setenv("INNOVA_PLAYBOOK_DB", str(database))
+    monkeypatch.setenv("INNOVA_PLAYBOOK_WRITE", "1")
+    monkeypatch.setenv("INNOVA_GRAPH_DB", str(graph))
+    source = _Unconfigured()
+
+    recorded = counting_call(
+        source,
+        "playbook_record",
+        {
+            **PLAYBOOK_RECORD_BASE,
+            "verified_source_hash": snapshot_a.source_hash,
+            "status": "confirmed",
+            "decided_by": "human",
+        },
+    )
+    assert recorded["status"] == "recorded"
+    assert recorded["verified_source_hash"] == snapshot_a.source_hash
+
+    current = counting_call(source, "playbook_search", {})
+    assert current["status"] == "ok"
+    assert current["items"][0]["snapshot_status"] == "current"
+    assert current["items"][0]["stale"] is False
+    assert current["items"][0]["verified_source_hash"] == snapshot_a.source_hash
+
+    kg_sqlite.write_snapshot(graph, snapshot_b, nodes, edges)
+
+    stale = counting_call(source, "playbook_search", {})
+    assert stale["status"] == "ok"
+    assert stale["items"][0]["snapshot_status"] == "stale"
+    assert stale["items"][0]["stale"] is True
+
+
 def test_playbook_search_degrades_when_kg_snapshot_unreadable(
     tmp_path, monkeypatch
 ):
@@ -7043,3 +7220,176 @@ def test_shift_schedule_source_errors_are_redacted(
     assert payload["shifts"] == []
     assert payload["warning"] == shifts.SHIFTS_WARNING
     assert "secret host" not in json.dumps(payload)
+
+
+DB_READ_ONLY_TOOLS = {
+    "menu_list",
+    "menu_search",
+    "form_lookup",
+    "cosecha_definition",
+    "cosecha_run",
+    "sql_tables",
+    "sql_columns",
+    "sql_count",
+    "material_lookup",
+    "order_lookup",
+    "lot_lookup",
+    "product_360",
+    "report_analyze",
+    "lot_cross_report",
+    "scale_incident_search",
+    "scale_incident_context",
+    "device_inventory",
+    "device_status",
+    "sap_packing_incidents",
+    "report_pivot_inspect",
+    "innova_log_errors",
+    "integration_errors",
+    "device_alarm_errors",
+    "shift_schedule",
+    "report_run",
+}
+
+LOCAL_READ_ONLY_TOOLS = {
+    "incident_memory_search",
+    "playbook_search",
+    "innova_graph_status",
+    "innova_graph_search",
+    "innova_graph_neighbors",
+    "innova_graph_impact",
+}
+
+LOCAL_APPEND_TOOLS = {
+    "incident_memory_record",
+    "playbook_record",
+}
+
+
+def test_all_tools_expose_expected_annotations():
+    tools = {
+        tool.name: tool
+        for tool in asyncio.run(build_server(DemoCatalog()).list_tools())
+    }
+
+    assert set(tools) == (
+        DB_READ_ONLY_TOOLS | LOCAL_READ_ONLY_TOOLS | LOCAL_APPEND_TOOLS
+    )
+    for name in DB_READ_ONLY_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is True, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is True, name
+        assert annotations.open_world_hint is True, name
+    for name in LOCAL_READ_ONLY_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is True, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is True, name
+        assert annotations.open_world_hint is False, name
+    for name in LOCAL_APPEND_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is False, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is False, name
+        assert annotations.open_world_hint is False, name
+
+
+def test_tool_hints_match_expected_tool_categories():
+    from innova_reader import tool_meta
+
+    assert set(tool_meta.TOOL_HINTS) == (
+        DB_READ_ONLY_TOOLS | LOCAL_READ_ONLY_TOOLS | LOCAL_APPEND_TOOLS
+    )
+    assert len(tool_meta.TOOL_HINTS) == 33
+    for name in DB_READ_ONLY_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        }
+    for name in LOCAL_READ_ONLY_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    for name in LOCAL_APPEND_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }
+
+
+def test_error_envelopes_preserve_json_payload_with_is_error(monkeypatch):
+    broken = asyncio.run(
+        build_server(BrokenCatalog()).call_tool("menu_list", {})
+    )
+    assert broken.is_error is True
+    assert json.loads(broken.content[0].text) == {
+        "error": "catalog_unavailable",
+        "detail": "INNOVA_SERVER is not set; pass --demo for synthetic data",
+    }
+
+    invalid_form = asyncio.run(
+        build_server(DemoCatalog()).call_tool("form_lookup", {})
+    )
+    assert invalid_form.is_error is True
+    assert json.loads(invalid_form.content[0].text) == {
+        "error": "invalid_request",
+        "detail": "provide guiitem or guinode",
+    }
+
+    refusal = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "incident_memory_record",
+            {
+                "case_id": "case_demo_attempt",
+                "component": "scale_terminal",
+                "operation": "record_unit",
+                "error_code": "sql_datetime_conversion",
+                "evidence_ref": "ev_demo_attempt",
+            },
+        )
+    )
+    assert refusal.is_error is True
+    refusal_payload = json.loads(refusal.content[0].text)
+    assert refusal_payload["status"] == "source_unavailable"
+    assert refusal_payload["demo"] is True
+
+    monkeypatch.delenv("INNOVA_REPORT_RUN", raising=False)
+    report_run = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "report_run", {"guiitem": 285, "lot": 5}
+        )
+    )
+    assert report_run.is_error is True
+    report_payload = json.loads(report_run.content[0].text)
+    assert report_payload["error"] == "execution_disabled"
+    assert "INNOVA_REPORT_RUN=1" in report_payload["detail"]
+
+
+def test_success_and_domain_negative_envelopes_keep_is_error_false():
+    success = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "menu_list", {"page": 1, "page_size": 2}
+        )
+    )
+    assert success.is_error is False
+    assert json.loads(success.content[0].text)["items"][0]["name"] == "Producción"
+
+    domain_negative = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "device_status", {"device_id": 999}
+        )
+    )
+    assert domain_negative.is_error is False
+    payload = json.loads(domain_negative.content[0].text)
+    assert payload["status"] == "not_found"
+    assert payload["error"] is None
