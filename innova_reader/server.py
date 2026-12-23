@@ -2789,6 +2789,9 @@ def build_server(source: Source) -> MCPServer:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .cli import reconfigure_stdio
+
+    reconfigure_stdio()
     parser = argparse.ArgumentParser(prog="innova-reader", description=__doc__)
     parser.add_argument(
         "--demo",
