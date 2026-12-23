@@ -74,6 +74,15 @@ BEFORE DELETE ON incident_case_revisions
 BEGIN
     SELECT RAISE(ABORT, 'incident revisions are append-only');
 END;
+CREATE TRIGGER IF NOT EXISTS incident_case_revisions_no_replace
+BEFORE INSERT ON incident_case_revisions
+WHEN EXISTS (
+    SELECT 1 FROM incident_case_revisions
+    WHERE case_id = NEW.case_id AND revision = NEW.revision
+)
+BEGIN
+    SELECT RAISE(ABORT, 'incident revisions are append-only');
+END;
 """
 
 
@@ -354,12 +363,16 @@ def _row_to_revision(row: sqlite3.Row) -> CaseRevision:
 class IncidentMemory:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = _validate_local_path(path)
-        self._connection = sqlite3.connect(str(self.path))
+        self._connection = sqlite3.connect(
+            str(self.path), isolation_level=None, timeout=5.0
+        )
         self._connection.row_factory = sqlite3.Row
         self._closed = False
         try:
-            with self._connection:
-                self._connection.executescript(_SCHEMA_SQL)
+            self._connection.execute("PRAGMA busy_timeout = 5000")
+            self._connection.execute("PRAGMA journal_mode = DELETE")
+            self._connection.execute("PRAGMA synchronous = FULL")
+            self._connection.executescript(_SCHEMA_SQL)
         except Exception:
             self._connection.close()
             self._closed = True
@@ -380,7 +393,8 @@ class IncidentMemory:
         decided_by: str | None,
     ) -> CaseRevision:
         recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with self._connection:
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
             row = self._connection.execute(
                 "SELECT COALESCE(MAX(revision), 0) + 1 AS next_revision "
                 "FROM incident_case_revisions WHERE case_id = ?",
@@ -405,6 +419,11 @@ class IncidentMemory:
                     recorded_at,
                 ),
             )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            raise
         return CaseRevision(
             case_id=case_id,
             revision=revision,
