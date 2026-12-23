@@ -819,6 +819,37 @@ def test_bracket_quoted_write_keywords_do_not_trigger_false_positives():
     assert real_select_into.readonly_eligible is False
 
 
+def test_double_quoted_identifiers_do_not_trigger_false_positives():
+    analysis = analyze_report_sql(
+        'SELECT "delete", "update;drop" FROM dbo.example', guiitem=56
+    )
+
+    assert analysis.write_keywords == ()
+    assert analysis.semicolon_count == 0
+    assert analysis.readonly_eligible is True
+    assert analysis.tables == ("dbo.example",)
+    codes = {finding.code for finding in analysis.findings}
+    assert "write_keyword_detected" not in codes
+    assert "multiple_statements" not in codes
+
+    escaped = analyze_report_sql(
+        'SELECT "a""delete""b" FROM dbo.example', guiitem=56
+    )
+    assert escaped.write_keywords == ()
+    assert escaped.readonly_eligible is True
+
+    unclosed = analyze_report_sql(
+        'SELECT "open FROM dbo.example', guiitem=56
+    )
+    assert unclosed.readonly_eligible is False
+
+    real_delete = analyze_report_sql(
+        'DELETE FROM "dbo"."example" WHERE "Delete" = 1', guiitem=56
+    )
+    assert "DELETE" in real_delete.write_keywords
+    assert real_delete.readonly_eligible is False
+
+
 def test_extract_select_columns_handles_aliases_qualified_ctes_and_union():
     sql = (
         ";WITH cte_base AS (SELECT a, b FROM dbo.source_a), "

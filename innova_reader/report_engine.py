@@ -695,8 +695,8 @@ def _scan_sql(sql: str) -> _ScannedSql:
             blank_comments(index, cursor)
             index = cursor
             continue
-        if char in ("'", "["):
-            delimiter = "]" if char == "[" else "'"
+        if char in ("'", "[", '"'):
+            delimiter = "]" if char == "[" else char
             cursor = index + 1
             while cursor < length:
                 if sql[cursor] == delimiter:
@@ -1108,7 +1108,7 @@ def analyze_report_sql(
     first_token = token_match.group(1).upper() if token_match else ""
     statement_kind = "select" if first_token in {"SELECT", "WITH"} else "other"
 
-    semicolon_count = code.count(";")
+    semicolon_count = keyword_code.count(";")
     write_keywords: set[str] = set()
     for match in _WRITE_KEYWORD_PATTERN.finditer(keyword_code):
         write_keywords.add(match.group(1).upper())
