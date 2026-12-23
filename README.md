@@ -39,6 +39,23 @@ python -m venv .venv
 
 Para conectarlo desde un cliente MCP, use el ejecutable `.venv\Scripts\python.exe` con los argumentos `["-B", "-m", "innova_reader"]` (o agregue `"--demo"` para pruebas sin base de datos).
 
+### CLI independiente (`innova`)
+
+El paquete incluye `pyproject.toml` con el punto de entrada `innova` (también ejecutable con `python -B -m innova_reader.cli`) sin dependencias adicionales (`argparse` estándar):
+
+```powershell
+# Diagnóstico local de variables y stores (no abre SQL ni importa MCP)
+python -B -m innova_reader.cli --demo doctor
+
+# Catálogo de herramientas y anotaciones MCP
+python -B -m innova_reader.cli --describe
+
+# Invocar cualquier herramienta en modo --demo con salida json/jsonl/table/csv
+python -B -m innova_reader.cli --demo --format table call menu_search --arg query=Impresoras
+```
+
+Códigos de salida: `0` éxito, `1` ausencia de dominio/error de fuente, `2` argumentos inválidos, `3` compuerta de política bloqueada (`demo_read_only`, `catalog_unavailable`, etc.), `4` error interno redactado.
+
 ## Herramientas disponibles (33)
 
 | Familia | Herramientas | Función principal |
