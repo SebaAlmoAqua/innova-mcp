@@ -93,6 +93,7 @@ Códigos de salida: `0` éxito, `1` ausencia de dominio/error de fuente, `2` arg
 | `INNOVA_SYSTEM_LOGS=1`, `INNOVA_INTEGRATION_LOGS=1`, `INNOVA_ALARM_LOGS=1` | Habilita `innova_log_errors`, `integration_errors` y `device_alarm_errors`. |
 | `INNOVA_SAP_PACKING=1`, `INNOVA_SCALE_LOGS=1`, `INNOVA_DEVICES=1`, `INNOVA_DEVICE_ADDRESSES=1` | Habilita diagnóstico SAP Packing, logs de balanzas, inventario/estado de dispositivos y exposición validada de IPv4. |
 | `INNOVA_SHIFTS=1` | Habilita la lectura histórica acotada de turnos, perfiles diarios y secciones en `shift_schedule`. |
+| `INNOVA_AUDIT_LOG=1` | Opt-in: escribe en `stderr` una línea JSON compacta y redactada por resultado de herramienta (`event`, `tool`, `ok`), sin argumentos, SQL, rutas, valores de entorno ni texto de excepción. Desactivado por defecto; nunca modifica la respuesta ni falla el resultado. |
 
 ## Construcción offline del Knowledge Graph (`1.2.0`)
 

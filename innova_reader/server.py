@@ -26,6 +26,8 @@ import argparse
 import functools
 import inspect
 import json
+import os
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -151,15 +153,42 @@ _ToolBool = Annotated[Any, WithJsonSchema({"type": "boolean"})]
 _ERROR_STATUSES = frozenset(
     {"source_error", "source_timeout", "source_unavailable", "unavailable", "error"}
 )
+AUDIT_LOG_ENV = "INNOVA_AUDIT_LOG"
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
-def _wrap_tool_result(payload: Any) -> Any:
+def _audit_log_enabled() -> bool:
+    return (os.environ.get(AUDIT_LOG_ENV) or "").strip().lower() in _TRUTHY
+
+
+def _audit_tool_result(tool_name: str, *, ok: bool) -> None:
+    # Fail-open: audit or stderr failures never affect the tool result.
+    try:
+        if not _audit_log_enabled():
+            return
+        safe_name = tool_name if tool_name in TOOL_HINTS else "unknown"
+        line = json.dumps(
+            {"event": "innova_tool_result", "tool": safe_name, "ok": bool(ok)},
+            separators=(",", ":"),
+        )
+        sys.stderr.write(line + "\n")
+    except Exception:
+        return
+
+
+def _payload_is_error(payload: Any) -> bool:
     if not isinstance(payload, dict):
-        return payload
-    is_error = bool(payload.get("error")) or (
+        return False
+    return bool(payload.get("error")) or (
         payload.get("status") in _ERROR_STATUSES
     )
-    if not is_error:
+
+
+def _wrap_tool_result(payload: Any, tool_name: str = "") -> Any:
+    is_error = _payload_is_error(payload)
+    if tool_name:
+        _audit_tool_result(tool_name, ok=not is_error)
+    if not isinstance(payload, dict) or not is_error:
         return payload
     return CallToolResult(
         content=[
@@ -175,7 +204,7 @@ def _wrap_tool_result(payload: Any) -> Any:
 def _tool_result(func: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _wrap_tool_result(func(*args, **kwargs))
+        return _wrap_tool_result(func(*args, **kwargs), func.__name__)
 
     return wrapper
 
