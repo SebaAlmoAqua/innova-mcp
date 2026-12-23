@@ -7043,3 +7043,176 @@ def test_shift_schedule_source_errors_are_redacted(
     assert payload["shifts"] == []
     assert payload["warning"] == shifts.SHIFTS_WARNING
     assert "secret host" not in json.dumps(payload)
+
+
+DB_READ_ONLY_TOOLS = {
+    "menu_list",
+    "menu_search",
+    "form_lookup",
+    "cosecha_definition",
+    "cosecha_run",
+    "sql_tables",
+    "sql_columns",
+    "sql_count",
+    "material_lookup",
+    "order_lookup",
+    "lot_lookup",
+    "product_360",
+    "report_analyze",
+    "lot_cross_report",
+    "scale_incident_search",
+    "scale_incident_context",
+    "device_inventory",
+    "device_status",
+    "sap_packing_incidents",
+    "report_pivot_inspect",
+    "innova_log_errors",
+    "integration_errors",
+    "device_alarm_errors",
+    "shift_schedule",
+    "report_run",
+}
+
+LOCAL_READ_ONLY_TOOLS = {
+    "incident_memory_search",
+    "playbook_search",
+    "innova_graph_status",
+    "innova_graph_search",
+    "innova_graph_neighbors",
+    "innova_graph_impact",
+}
+
+LOCAL_APPEND_TOOLS = {
+    "incident_memory_record",
+    "playbook_record",
+}
+
+
+def test_all_tools_expose_expected_annotations():
+    tools = {
+        tool.name: tool
+        for tool in asyncio.run(build_server(DemoCatalog()).list_tools())
+    }
+
+    assert set(tools) == (
+        DB_READ_ONLY_TOOLS | LOCAL_READ_ONLY_TOOLS | LOCAL_APPEND_TOOLS
+    )
+    for name in DB_READ_ONLY_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is True, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is True, name
+        assert annotations.open_world_hint is True, name
+    for name in LOCAL_READ_ONLY_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is True, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is True, name
+        assert annotations.open_world_hint is False, name
+    for name in LOCAL_APPEND_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations is not None, name
+        assert annotations.read_only_hint is False, name
+        assert annotations.destructive_hint is False, name
+        assert annotations.idempotent_hint is False, name
+        assert annotations.open_world_hint is False, name
+
+
+def test_tool_hints_match_expected_tool_categories():
+    from innova_reader import tool_meta
+
+    assert set(tool_meta.TOOL_HINTS) == (
+        DB_READ_ONLY_TOOLS | LOCAL_READ_ONLY_TOOLS | LOCAL_APPEND_TOOLS
+    )
+    assert len(tool_meta.TOOL_HINTS) == 33
+    for name in DB_READ_ONLY_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        }
+    for name in LOCAL_READ_ONLY_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    for name in LOCAL_APPEND_TOOLS:
+        assert tool_meta.TOOL_HINTS[name] == {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }
+
+
+def test_error_envelopes_preserve_json_payload_with_is_error(monkeypatch):
+    broken = asyncio.run(
+        build_server(BrokenCatalog()).call_tool("menu_list", {})
+    )
+    assert broken.is_error is True
+    assert json.loads(broken.content[0].text) == {
+        "error": "catalog_unavailable",
+        "detail": "INNOVA_SERVER is not set; pass --demo for synthetic data",
+    }
+
+    invalid_form = asyncio.run(
+        build_server(DemoCatalog()).call_tool("form_lookup", {})
+    )
+    assert invalid_form.is_error is True
+    assert json.loads(invalid_form.content[0].text) == {
+        "error": "invalid_request",
+        "detail": "provide guiitem or guinode",
+    }
+
+    refusal = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "incident_memory_record",
+            {
+                "case_id": "case_demo_attempt",
+                "component": "scale_terminal",
+                "operation": "record_unit",
+                "error_code": "sql_datetime_conversion",
+                "evidence_ref": "ev_demo_attempt",
+            },
+        )
+    )
+    assert refusal.is_error is True
+    refusal_payload = json.loads(refusal.content[0].text)
+    assert refusal_payload["status"] == "source_unavailable"
+    assert refusal_payload["demo"] is True
+
+    monkeypatch.delenv("INNOVA_REPORT_RUN", raising=False)
+    report_run = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "report_run", {"guiitem": 285, "lot": 5}
+        )
+    )
+    assert report_run.is_error is True
+    report_payload = json.loads(report_run.content[0].text)
+    assert report_payload["error"] == "execution_disabled"
+    assert "INNOVA_REPORT_RUN=1" in report_payload["detail"]
+
+
+def test_success_and_domain_negative_envelopes_keep_is_error_false():
+    success = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "menu_list", {"page": 1, "page_size": 2}
+        )
+    )
+    assert success.is_error is False
+    assert json.loads(success.content[0].text)["items"][0]["name"] == "Producción"
+
+    domain_negative = asyncio.run(
+        build_server(DemoCatalog()).call_tool(
+            "device_status", {"device_id": 999}
+        )
+    )
+    assert domain_negative.is_error is False
+    payload = json.loads(domain_negative.content[0].text)
+    assert payload["status"] == "not_found"
+    assert payload["error"] is None
