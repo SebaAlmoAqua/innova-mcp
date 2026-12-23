@@ -436,7 +436,7 @@ _SCALE_EVENTS_STATEMENT = (
     " '%Conversion failed when converting date and/or time from character string%'"
     " THEN 'sql_datetime_conversion' ELSE NULL END"
     " FROM dbo.base_log AS b"
-    " WHERE b.regtime >= ? AND b.regtime < ?"
+    " WHERE b.id BETWEEN ? AND ? AND b.regtime >= ? AND b.regtime < ?"
     " AND b.obj LIKE '%M2200TerminalController.%'"
     " AND b.message LIKE '%ScriptingError%'"
     " ORDER BY b.regtime, b.id"
@@ -2476,10 +2476,20 @@ class SqlCatalog:
             raise ValueError(
                 f"limit must be an integer between 1 and {MAX_SCALE_EVENT_LIMIT}"
             )
-        params = (limit, _plant_naive(start), _plant_naive(end))
+        start_naive = _plant_naive(start)
+        end_naive = _plant_naive(end)
 
         def action(cursor: Any) -> tuple[ScaleEvent, ...]:
-            cursor.execute(_SCALE_EVENTS_STATEMENT, list(params))
+            bounds = find_regtime_id_bounds(
+                cursor, "dbo.base_log", start_naive, end_naive
+            )
+            if bounds is None:
+                return ()
+            lower_id, upper_id = bounds
+            cursor.execute(
+                _SCALE_EVENTS_STATEMENT,
+                [limit, lower_id, upper_id, start_naive, end_naive],
+            )
             rows = cursor.fetchmany(limit)
             events: list[ScaleEvent] = []
             for row in rows:

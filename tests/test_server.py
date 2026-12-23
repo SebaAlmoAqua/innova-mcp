@@ -2222,8 +2222,21 @@ def install_fake_scale_pyodbc(monkeypatch, rows):
     class Cursor:
         description = None
 
+        def __init__(self):
+            self._one = None
+
         def execute(self, statement, params=None):
             executed.append((statement, params))
+            if "SELECT MIN(id), MAX(id)" in statement:
+                self._one = (1, 2000)
+            elif "SELECT TOP (1) id, regtime" in statement:
+                probe_id = params[0] if params else 1
+                self._one = (probe_id, datetime(2026, 12, 14, 12, 31))
+            else:
+                self._one = None
+
+        def fetchone(self):
+            return self._one
 
         def fetchmany(self, size):
             fetchmany_limits.append(size)
@@ -2311,10 +2324,12 @@ def test_scale_incident_search_historical_adapter_returns_safe_typed_evidence(
     assert payload["evidence_count"] == 1
     assert payload["unknown_asset_events"] == 1
     assert payload["asset_codes"] == []
-    statement, params = executed[0]
+    statement, params = executed[-1]
     assert "TOP (?)" in statement
-    assert params == [
-        8,
+    assert "b.id BETWEEN ? AND ?" in statement
+    assert params[0] == 8
+    assert params[1] <= params[2]
+    assert params[3:] == [
         datetime(2026, 12, 14, 12, 30),
         datetime(2026, 12, 14, 16, 35),
     ]
