@@ -32,6 +32,7 @@ from .kg_model import (
     ReportField,
     SCHEMA_VERSION,
     canonical_json,
+    resolve_graph_path,
 )
 
 _NON_TRAVERSABLE_SQL = ", ".join(
@@ -483,13 +484,33 @@ def publish_generation(
     return generation_path, pointer_path
 
 
+def _direct_generation_name(directory: Path) -> str | None:
+    """Name of a generation explicitly referenced by INNOVA_GRAPH_DB, if local."""
+    try:
+        configured = resolve_graph_path()
+    except KnowledgeGraphValidationError:
+        return None
+    if configured is None:
+        return None
+    try:
+        if configured.resolve().parent != directory.resolve():
+            return None
+    except OSError:
+        return None
+    return configured.name
+
+
 def _prune_obsolete_generations(directory: Path, keep_name: str) -> None:
+    keep = {keep_name}
+    direct = _direct_generation_name(directory)
+    if direct is not None:
+        keep.add(direct)
     try:
         entries = list(directory.iterdir())
     except OSError:
         return
     for candidate in entries:
-        if candidate.name == keep_name:
+        if candidate.name in keep:
             continue
         if not _GENERATION_FILE_RE.fullmatch(candidate.name):
             continue

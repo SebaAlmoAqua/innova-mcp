@@ -1112,6 +1112,25 @@ def test_publish_generation_prunes_only_stale_generation_files(tmp_path):
     )
 
 
+def test_publish_generation_preserves_direct_graph_path_generation(tmp_path, monkeypatch):
+    snapshot, nodes, edges = sample_graph()
+    directory = tmp_path / "graphs"
+    directory.mkdir()
+    old_generation, _ = kg_sqlite.publish_generation(
+        directory, snapshot, nodes, edges
+    )
+    monkeypatch.setenv(GRAPH_DB_ENV, str(old_generation))
+    new_snapshot = _snapshot_with_hash(snapshot, nodes, edges, "c" * 64)
+    new_generation, pointer = kg_sqlite.publish_generation(
+        directory, new_snapshot, nodes, edges
+    )
+    assert new_generation != old_generation
+    assert old_generation.exists()
+    assert new_generation.exists()
+    manifest = json.loads(pointer.read_text(encoding="utf-8"))
+    assert manifest["file"] == new_generation.name
+
+
 def test_publish_generation_survives_pruning_failure(tmp_path, monkeypatch):
     snapshot, nodes, edges = sample_graph()
     directory = tmp_path / "graphs"
